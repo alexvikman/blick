@@ -441,6 +441,16 @@ impl Framebuffer {
         let dst_stride = (self.width as usize) * 4;
         let base_x = (x as usize) * 4;
 
+        // Single contiguous memcpy when blitting full-width strips.
+        if x == 0 && copy_bytes == dst_stride && src_stride_bytes == dst_stride {
+            let total = ch * dst_stride;
+            let d_off = (y as usize) * dst_stride;
+            if total <= src.len() && d_off + total <= self.pixels.len() {
+                self.pixels[d_off..d_off + total].copy_from_slice(&src[..total]);
+                return;
+            }
+        }
+
         for row in 0..ch {
             let s_off = row * src_stride_bytes;
             if s_off + copy_bytes > src.len() {

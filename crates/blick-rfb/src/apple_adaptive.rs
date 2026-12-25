@@ -221,25 +221,16 @@ struct CodedTile {
     cb_dc: Option<i8>,
 }
 
-#[derive(Clone, Copy)]
-struct TileRecord {
-    coded: CodedTile,
-    update_id: u32,
-    copied_from: Option<(usize, usize)>,
-}
-
-impl TileRecord {
+impl CodedTile {
     const BLANK: Self = Self {
-        coded: CodedTile {
-            precision: 0,
-            y: [0; 64],
-            cr_dc: None,
-            cb_dc: None,
-        },
-        update_id: 0,
-        copied_from: None,
+        precision: 0,
+        y: [0; 64],
+        cr_dc: None,
+        cb_dc: None,
     };
 }
+
+const NO_COPY: u32 = u32::MAX;
 
 struct QuantTables {
     luma: [i32; 64],
@@ -276,7 +267,12 @@ pub struct AppleAdaptiveDecoder {
     width: usize,
     height: usize,
     tiles_across: usize,
-    tiles: Vec<TileRecord>,
+    /// Structure-of-Arrays tile metadata so non-DCT runs only touch compact 4-byte arrays
+    /// instead of striding across 6+ MiB of `CodedTile` structs.
+    tile_update_id: Vec<u32>,
+    tile_copied_src_idx: Vec<u32>,
+    tile_copied_src_pos: Vec<u32>,
+    tile_coded: Vec<CodedTile>,
     /// Internal tightly-packed BGRA8888 pixel mirror (`width * height * 4` bytes) for
     /// cross-tile copies, partial updates, and direct row-slice `memcpy` into [`Framebuffer`].
     pixels: Vec<u8>,
@@ -303,7 +299,10 @@ impl AppleAdaptiveDecoder {
             width: 0,
             height: 0,
             tiles_across: 0,
-            tiles: Vec::new(),
+            tile_update_id: Vec::new(),
+            tile_copied_src_idx: Vec::new(),
+            tile_copied_src_pos: Vec::new(),
+            tile_coded: Vec::new(),
             pixels: Vec::new(),
             tables: None,
             huffman: AcHuffman::jpeg_ac_luma(),
@@ -330,7 +329,11 @@ impl AppleAdaptiveDecoder {
             *px = BGRA_BLACK;
         }
         self.tiles_across = width.div_ceil(8);
-        self.tiles = vec![TileRecord::BLANK; self.tiles_across * height.div_ceil(8)];
+        let tile_count = self.tiles_across * height.div_ceil(8);
+        self.tile_update_id = vec![0; tile_count];
+        self.tile_copied_src_idx = vec![NO_COPY; tile_count];
+        self.tile_copied_src_pos = vec![0; tile_count];
+        self.tile_coded = vec![CodedTile::BLANK; tile_count];
     }
 
     /// Decode one `0x3f3` rectangle body completely lock-free into the internal mirror buffer.
@@ -496,36 +499,203 @@ impl AppleAdaptiveDecoder {
         let mut last_coded_idx: Option<usize> = None;
         let mut prev_pixel_pos = scan.pixel_offset(self.width);
         let mut tile_px = [BGRA_BLACK; 64];
+        let counter = self.update_counter;
+        let fb_width = self.width;
+        let stride = fb_width * 4;
+        let tiles_across = self.tiles_across;
 
         loop {
             if cmds.overrun() {
                 return Err(RfbError::Protocol("0x3f3 command stream overrun".to_string()));
             }
             let cmd = cmds.get(3);
-            let repeat = read_tile_repeat(&mut cmds);
-            for _ in 0..repeat {
+            let mut remaining = read_tile_repeat(&mut cmds) as usize;
+
+            // Fast contiguous row-run paths for solid-white (cmd 0), copy-left (cmd 1),
+            // and copy-above (cmd 2) runs — turns thousands of strided 32-byte tile loops
+            // into contiguous hardware memset/memcpy passes.
+            if cmd == 0 {
+                while remaining > 0 {
+                    let row_tiles = scan.tiles_remaining_in_row();
+                    let run = remaining.min(row_tiles);
+                    let start_idx = scan.index;
+                    let end_idx = start_idx + run;
+                    if end_idx > self.tile_update_id.len() {
+                        return Err(RfbError::Protocol("0x3f3 tile index out of bounds".to_string()));
+                    }
+                    self.tile_update_id[start_idx..end_idx].fill(counter);
+                    self.tile_copied_src_idx[start_idx..end_idx].fill(NO_COPY);
+
+                    let run_w = (run * 8).min(scan.rect.w - scan.dx);
+                    let ch = (scan.rect.h - scan.dy).min(8);
+                    let row_bytes = run_w * 4;
+                    let base_x = scan.x() * 4;
+                    let base_y = scan.y();
+                    for r in 0..ch {
+                        let d = (base_y + r) * stride + base_x;
+                        self.pixels[d..d + row_bytes].fill(0xff);
+                    }
+                    prev_pixel_pos = base_y * fb_width + scan.x() + (run - 1) * 8;
+                    remaining -= run;
+                    if scan.advance_in_row(run) {
+                        let cmd_mark = cmds.get(8);
+                        let data_mark = data.get(8);
+                        if cmd_mark != STREAM_MARK || data_mark != STREAM_MARK {
+                            return Err(RfbError::Protocol(format!(
+                                "0x3f3 full stream end mark mismatch (cmd={cmd_mark:#x}, data={data_mark:#x})"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+
+            if cmd == 2 && scan.y() >= 8 {
+                while remaining > 0 {
+                    let row_tiles = scan.tiles_remaining_in_row();
+                    let run = remaining.min(row_tiles);
+                    let start_idx = scan.index;
+                    let end_idx = start_idx + run;
+                    if end_idx > self.tile_update_id.len() {
+                        return Err(RfbError::Protocol("0x3f3 tile index out of bounds".to_string()));
+                    }
+                    self.tile_update_id[start_idx..end_idx].fill(counter);
+                    let above_y = scan.y() - 8;
+                    let base_x_px = scan.x();
+                    let above_base_px = above_y * fb_width + base_x_px;
+                    for i in 0..run {
+                        let ti = start_idx + i;
+                        self.tile_copied_src_idx[ti] = (ti - tiles_across) as u32;
+                        self.tile_copied_src_pos[ti] = (above_base_px + i * 8) as u32;
+                    }
+                    let run_w = (run * 8).min(scan.rect.w - scan.dx);
+                    let ch = (scan.rect.h - scan.dy).min(8);
+                    let row_bytes = run_w * 4;
+                    let base_x = base_x_px * 4;
+                    let base_y = scan.y();
+                    for r in 0..ch {
+                        let s = (above_y + r) * stride + base_x;
+                        let d = (base_y + r) * stride + base_x;
+                        self.pixels.copy_within(s..s + row_bytes, d);
+                    }
+                    prev_pixel_pos = base_y * fb_width + base_x_px + (run - 1) * 8;
+                    remaining -= run;
+                    if scan.advance_in_row(run) {
+                        let cmd_mark = cmds.get(8);
+                        let data_mark = data.get(8);
+                        if cmd_mark != STREAM_MARK || data_mark != STREAM_MARK {
+                            return Err(RfbError::Protocol(format!(
+                                "0x3f3 full stream end mark mismatch (cmd={cmd_mark:#x}, data={data_mark:#x})"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+
+            if cmd == 1 {
+                while remaining > 0 {
+                    let here = scan.pixel_offset(fb_width);
+                    // Handle horizontal same-row copy-left run (`prev_pixel_pos == here - 8`)
+                    // by repeating the 8-pixel source strip sequentially per row.
+                    if remaining >= 2 && scan.dx > 0 && prev_pixel_pos + 8 == here {
+                        let row_tiles = scan.tiles_remaining_in_row();
+                        let run = remaining.min(row_tiles);
+                        let start_idx = scan.index;
+                        let end_idx = start_idx + run;
+                        if end_idx > self.tile_update_id.len() {
+                            return Err(RfbError::Protocol(
+                                "0x3f3 tile index out of bounds".to_string(),
+                            ));
+                        }
+                        self.tile_update_id[start_idx..end_idx].fill(counter);
+                        for i in 0..run {
+                            let ti = start_idx + i;
+                            self.tile_copied_src_idx[ti] = (ti - 1) as u32;
+                            self.tile_copied_src_pos[ti] = (prev_pixel_pos + i * 8) as u32;
+                        }
+                        let ch = (scan.rect.h - scan.dy).min(8);
+                        let run_w = (run * 8).min(scan.rect.w - scan.dx);
+                        let base_y = scan.y();
+                        let dst_x_bytes = scan.x() * 4;
+                        let src_x_bytes = (scan.x() - 8) * 4;
+                        let full_tiles = run_w / 8;
+                        let tail_bytes = (run_w % 8) * 4;
+                        for r in 0..ch {
+                            let row_off = (base_y + r) * stride;
+                            let mut pat = [0u8; 32];
+                            pat.copy_from_slice(&self.pixels[row_off + src_x_bytes..row_off + src_x_bytes + 32]);
+                            let mut dst = row_off + dst_x_bytes;
+                            for _ in 0..full_tiles {
+                                self.pixels[dst..dst + 32].copy_from_slice(&pat);
+                                dst += 32;
+                            }
+                            if tail_bytes > 0 {
+                                self.pixels[dst..dst + tail_bytes]
+                                    .copy_from_slice(&pat[..tail_bytes]);
+                            }
+                        }
+                        prev_pixel_pos = base_y * fb_width + scan.x() + (run - 1) * 8;
+                        remaining -= run;
+                        if scan.advance_in_row(run) {
+                            let cmd_mark = cmds.get(8);
+                            let data_mark = data.get(8);
+                            if cmd_mark != STREAM_MARK || data_mark != STREAM_MARK {
+                                return Err(RfbError::Protocol(format!(
+                                    "0x3f3 full stream end mark mismatch (cmd={cmd_mark:#x}, data={data_mark:#x})"
+                                )));
+                            }
+                            return Ok(());
+                        }
+                        continue;
+                    }
+
+                    // Single tile step (first tile of row or single repeat)
+                    let tile_idx = scan.index;
+                    if tile_idx >= self.tile_update_id.len() {
+                        return Err(RfbError::Protocol("0x3f3 tile index out of bounds".to_string()));
+                    }
+                    self.tile_update_id[tile_idx] = counter;
+                    if let Some(src) = tile_idx.checked_sub(1) {
+                        self.tile_copied_src_idx[tile_idx] = src as u32;
+                        self.tile_copied_src_pos[tile_idx] = prev_pixel_pos as u32;
+                    } else {
+                        self.tile_copied_src_idx[tile_idx] = NO_COPY;
+                    }
+                    self.copy_8x8_to_scan(&scan, prev_pixel_pos as isize);
+                    prev_pixel_pos = here;
+                    remaining -= 1;
+                    if scan.advance() {
+                        let cmd_mark = cmds.get(8);
+                        let data_mark = data.get(8);
+                        if cmd_mark != STREAM_MARK || data_mark != STREAM_MARK {
+                            return Err(RfbError::Protocol(format!(
+                                "0x3f3 full stream end mark mismatch (cmd={cmd_mark:#x}, data={data_mark:#x})"
+                            )));
+                        }
+                        return Ok(());
+                    }
+                }
+                continue;
+            }
+
+            for _ in 0..remaining {
                 let tile_idx = scan.index;
-                let here = scan.pixel_offset(self.width);
-                let rec = self
-                    .tiles
-                    .get_mut(tile_idx)
-                    .ok_or_else(|| RfbError::Protocol("0x3f3 tile index out of bounds".to_string()))?;
-                rec.update_id = self.update_counter;
-                rec.copied_from = None;
+                let here = scan.pixel_offset(fb_width);
+                if tile_idx >= self.tile_update_id.len() {
+                    return Err(RfbError::Protocol("0x3f3 tile index out of bounds".to_string()));
+                }
+                self.tile_update_id[tile_idx] = counter;
+                self.tile_copied_src_idx[tile_idx] = NO_COPY;
 
                 match cmd {
-                    0 => {
-                        self.fill_tile(&scan, BGRA_WHITE);
-                    }
-                    1 => {
-                        self.tiles[tile_idx].copied_from =
-                            tile_idx.checked_sub(1).map(|src| (src, prev_pixel_pos));
-                        self.copy_8x8_to_scan(&scan, prev_pixel_pos as isize);
-                    }
                     2 => {
-                        let above = here as isize - (8 * self.width) as isize;
-                        if let Some(src) = tile_idx.checked_sub(self.tiles_across) {
-                            self.tiles[tile_idx].copied_from = Some((src, above.max(0) as usize));
+                        let above = here as isize - (8 * fb_width) as isize;
+                        if let Some(src) = tile_idx.checked_sub(tiles_across) {
+                            self.tile_copied_src_idx[tile_idx] = src as u32;
+                            self.tile_copied_src_pos[tile_idx] = above.max(0) as u32;
                         }
                         self.copy_8x8_to_scan(&scan, above);
                     }
@@ -555,11 +725,18 @@ impl AppleAdaptiveDecoder {
                             &prev_block,
                             prev_y_has_ac,
                             precisions,
-                            last_coded_idx.map(|i| self.tiles[i]),
+                            last_coded_idx,
                         )?;
                         match saved {
-                            SavedDct::Coded(c) => self.tiles[tile_idx].coded = c,
-                            SavedDct::Duplicate(prev_tile) => self.tiles[tile_idx] = prev_tile,
+                            SavedDct::Coded(c) => self.tile_coded[tile_idx] = c,
+                            SavedDct::Duplicate(prev_idx) => {
+                                self.tile_coded[tile_idx] = self.tile_coded[prev_idx];
+                                self.tile_update_id[tile_idx] = self.tile_update_id[prev_idx];
+                                self.tile_copied_src_idx[tile_idx] =
+                                    self.tile_copied_src_idx[prev_idx];
+                                self.tile_copied_src_pos[tile_idx] =
+                                    self.tile_copied_src_pos[prev_idx];
+                            }
                             SavedDct::None => {}
                         }
                         prev_block = block;
@@ -662,15 +839,15 @@ impl AppleAdaptiveDecoder {
 
         loop {
             let tile_idx = scan.index;
-            let rec = *self
-                .tiles
-                .get(tile_idx)
-                .ok_or_else(|| RfbError::Protocol("0x3f3 partial tile out of bounds".to_string()))?;
+            if tile_idx >= self.tile_update_id.len() {
+                return Err(RfbError::Protocol("0x3f3 partial tile out of bounds".to_string()));
+            }
             let modified = match bits.get(2) {
                 0 => false,
                 1 => {
+                    let coded = self.tile_coded[tile_idx];
                     let refined =
-                        refine_dct_tile(&mut bits, &rec.coded, cr_count, cb_count, &self.huffman)?;
+                        refine_dct_tile(&mut bits, &coded, cr_count, cb_count, &self.huffman)?;
                     let block = refined.to_block();
                     idct_block_to_bgra(
                         &block,
@@ -685,13 +862,15 @@ impl AppleAdaptiveDecoder {
                     true
                 }
                 2 => {
-                    if let Some((src_idx, src_pos)) = rec.copied_from
+                    let src_idx = self.tile_copied_src_idx[tile_idx];
+                    if src_idx != NO_COPY
                         && self
-                            .tiles
-                            .get(src_idx)
-                            .is_some_and(|src| src.update_id == rec.update_id)
+                            .tile_update_id
+                            .get(src_idx as usize)
+                            .is_some_and(|&u| u == self.tile_update_id[tile_idx])
                     {
-                        self.copy_8x8_to_scan(&scan, src_pos as isize);
+                        let src_pos = self.tile_copied_src_pos[tile_idx] as isize;
+                        self.copy_8x8_to_scan(&scan, src_pos);
                         true
                     } else {
                         false
@@ -952,6 +1131,28 @@ impl TileScan {
     }
 
     #[inline(always)]
+    fn tiles_remaining_in_row(&self) -> usize {
+        (self.rect.w - self.dx).div_ceil(8)
+    }
+
+    #[inline(always)]
+    fn advance_in_row(&mut self, tiles: usize) -> bool {
+        self.dx += tiles * 8;
+        if self.dx < self.rect.w {
+            self.index += tiles;
+            return false;
+        }
+        self.dy += 8;
+        if self.dy >= self.rect.h {
+            return true;
+        }
+        self.dx = 0;
+        self.row_start += self.across;
+        self.index = self.row_start;
+        false
+    }
+
+    #[inline(always)]
     fn advance(&mut self) -> bool {
         self.dx += 8;
         if self.dx < self.rect.w {
@@ -1061,7 +1262,7 @@ fn ycbcr_to_bgra(y: u8, cb: u8, cr: u8) -> [u8; 4] {
 
 enum SavedDct {
     Coded(CodedTile),
-    Duplicate(TileRecord),
+    Duplicate(usize),
     None,
 }
 
@@ -1070,11 +1271,11 @@ fn expand_dct_block(
     prev: &DctBlock,
     prev_y_has_ac: bool,
     precisions: [u8; 2],
-    last_tile: Option<TileRecord>,
+    last_tile_idx: Option<usize>,
 ) -> Result<(DctBlock, bool, SavedDct), RfbError> {
     let mut block = DctBlock::ZERO;
     if data.bit() {
-        let Some(last) = last_tile else {
+        let Some(last) = last_tile_idx else {
             return Ok((block, false, SavedDct::None));
         };
         block.y = prev.y;
@@ -1711,5 +1912,38 @@ mod tests {
         partial_body.extend(ref_bits.finish());
         assert!(!dec.decode_into(0, 0, 16, 8, &partial_body, &mut fb).unwrap());
         assert_eq!(fb.generation(), gen_before);
+    }
+
+    #[test]
+    fn fast_row_runs_for_white_copy_left_and_copy_above_match_exact_pixels() {
+        // Non-multiple-of-8 width (28x16 = 4x2 tiles, rightmost tile clipped to 4px).
+        let mut fb = Framebuffer::new(28, 16);
+        let mut dec = AppleAdaptiveDecoder::new();
+        assert!(!dec.decode_into(0, 0, 0, 0, &unit_tables(), &mut fb).unwrap());
+
+        // Row 0: tile 0 = DCT grey (127), tiles 1..=3 = cmd 1 (copy-left, repeat=3)
+        // Row 1: tiles 0..=2 = cmd 2 (copy-above, repeat=3), tile 3 = cmd 0 (white, repeat=1)
+        let mut cmds = BitWriter::default();
+        cmds.bits("0")
+            .put(5, 3)
+            .bits("0") // repeat 1
+            .put(1, 3)
+            .bits("1")
+            .put(1, 4) // repeat 2 + 1 = 3
+            .put(2, 3)
+            .bits("1")
+            .put(1, 4) // repeat 3
+            .put(0, 3)
+            .bits("0"); // repeat 1
+        let mut data = BitWriter::default();
+        data.bits("0 0 0 00 00 1110 000 0 0 01 0");
+        let body = make_full(&mut cmds, &mut data);
+
+        assert!(dec.decode_into(0, 0, 28, 16, &body, &mut fb).unwrap());
+        assert_eq!(fb.pixel_at(0, 0), [127, 127, 127, 0xff]);
+        assert_eq!(fb.pixel_at(27, 7), [127, 127, 127, 0xff]);
+        assert_eq!(fb.pixel_at(20, 12), [127, 127, 127, 0xff]);
+        assert_eq!(fb.pixel_at(24, 12), [0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(fb.pixel_at(27, 15), [0xff, 0xff, 0xff, 0xff]);
     }
 }
