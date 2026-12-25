@@ -27,6 +27,7 @@ use crate::apple_proto::{
 use crate::auth::{compute_ard_auth, compute_vnc_des_response};
 use crate::decoder::{DecoderState, PixelFormatMode, RectHeader, RectOutcome, enc};
 use crate::framebuffer::Framebuffer;
+use crate::profiler::SessionProfiler;
 use crate::record::{SessionReader, SessionWriter, unwrap_rekey};
 use crate::{ConnectionConfig, QualityProfile, RfbCommand, RfbError, RfbEvent, SessionStats};
 
@@ -73,11 +74,16 @@ pub async fn run_session(
     fb: Arc<Mutex<Framebuffer>>,
     mut cmd_rx: mpsc::UnboundedReceiver<RfbCommand>,
     event_tx: mpsc::UnboundedSender<RfbEvent>,
+    profiler: Arc<SessionProfiler>,
 ) {
-    if let Err(err) = run_session_inner(&config, &fb, &mut cmd_rx, &event_tx).await {
+    if let Err(err) = run_session_inner(&config, &fb, &mut cmd_rx, &event_tx, &profiler).await {
         warn!(host = %config.host, port = config.port, error = %err, "RFB session ended with error");
+        profiler.error(err.to_string());
+        profiler.flush_summary();
         let _ = event_tx.send(RfbEvent::Error(err.to_string()));
     } else {
+        profiler.milestone("disconnected", "clean shutdown");
+        profiler.flush_summary();
         let _ = event_tx.send(RfbEvent::Disconnected);
     }
 }
@@ -87,7 +93,9 @@ async fn run_session_inner(
     fb: &Arc<Mutex<Framebuffer>>,
     cmd_rx: &mut mpsc::UnboundedReceiver<RfbCommand>,
     event_tx: &mpsc::UnboundedSender<RfbEvent>,
+    profiler: &Arc<SessionProfiler>,
 ) -> Result<(), RfbError> {
+    profiler.milestone("connect_start", format!("{}:{}", config.host, config.port));
     let _ = event_tx.send(RfbEvent::Status(format!(
         "Connecting to {}:{}…",
         config.host, config.port
@@ -99,6 +107,7 @@ async fn run_session_inner(
         .map_err(|_| RfbError::Timeout(addr.clone()))?
         .map_err(RfbError::Io)?;
     let _ = stream.set_nodelay(true);
+    profiler.milestone("tcp_connected", &addr);
 
     let (read_half, write_half) = stream.into_split();
     let mut reader = SessionReader::new(BufReader::with_capacity(1024 * 1024, read_half));
@@ -139,6 +148,10 @@ async fn run_session_inner(
         writer.write_all(b"RFB 003.008\n").await?;
     }
     writer.flush().await?;
+    profiler.milestone(
+        "banner_negotiated",
+        format!("server={} apple_889={apple_889}", banner_str.trim()),
+    );
 
     // 2. Security negotiation
     let _ = event_tx.send(RfbEvent::Status("Authenticating…".to_string()));
@@ -226,6 +239,7 @@ async fn run_session_inner(
         };
         return Err(RfbError::AuthFailed(reason));
     }
+    profiler.milestone("auth_ok", format!("security_type={chosen}"));
 
     // 3. ClientInit & ServerInit
     if apple_889 {
@@ -286,6 +300,7 @@ async fn run_session_inner(
             reader.enable_encryption(&key, iv);
             writer.enable_encryption(&key, iv);
             encrypted = true;
+            profiler.milestone("rekey_done", "AES-128-CBC+SHA1 record layer active");
             debug!("Apple RFB 003.889 AES-128-CBC + SHA-1 record layer active");
         } else {
             writer.flush().await?;
@@ -325,6 +340,13 @@ async fn run_session_inner(
     // Create the virtual display directly at the window's exact target size & Retina density
     // with dynamic=true so macOS only spins up ONE virtual display (cuts connect time from ~10s to ~1s).
     if let Some(mode) = initial_vd_mode {
+        profiler.vd_resize_sent(
+            mode.scaled.0,
+            mode.scaled.1,
+            mode.pixels.0,
+            mode.pixels.1,
+            true,
+        );
         writer
             .write_all(&apple_proto::set_display_configuration(mode, true))
             .await?;
@@ -656,6 +678,10 @@ async fn run_session_inner(
     let mut rects_in_window = 0u32;
     let mut last_frame_ms = 0u32;
     let mut last_encoding_name: &'static str = if apple_889 { "ARD 889" } else { "Init" };
+    let mut fbu_seq = 0u64;
+    let mut last_fbu_at: Option<Instant> = None;
+    let mut saw_first_layout = false;
+    let mut saw_first_pixels = false;
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -695,6 +721,13 @@ async fn run_session_inner(
                                         APPLE_AUTO_INTERVAL_ACTIVE_US
                                     };
                                     // Safe 1x1 pre-arm before shrink/resize so ScreensharingAgent never crashes.
+                                    profiler.vd_resize_sent(
+                                        target.scaled.0,
+                                        target.scaled.1,
+                                        target.pixels.0,
+                                        target.pixels.1,
+                                        true,
+                                    );
                                     let _ = wire_tx_ui.send(WireOut::AppleAutoUpdate {
                                         interval_us: interval,
                                         width: 1,
@@ -729,6 +762,9 @@ async fn run_session_inner(
                         let mut resized = false;
                         let mut apple_layout_info: Option<(bool, f32)> = None;
                         let mut drew_pixels = false;
+                        let mut fbu_wire_bytes = 0u64;
+                        let mut fbu_pixels = 0u64;
+                        let mut fbu_detail: &'static str = "";
 
                         for _ in 0..num_rects {
                             let x = reader.read_u16().await?;
@@ -740,11 +776,17 @@ async fn run_session_inner(
                             if let Some(name) = encoding_label(encoding, pixel_format) {
                                 last_encoding_name = name;
                                 drew_pixels = true;
+                                fbu_pixels = fbu_pixels.saturating_add(u64::from(w) * u64::from(h));
                             }
 
                             let outcome = decoder
                                 .decode_rect(&mut reader, fb, RectHeader { x, y, w, h, encoding })
                                 .await?;
+                            fbu_wire_bytes =
+                                fbu_wire_bytes.saturating_add(decoder.last_wire_bytes());
+                            if !decoder.last_detail().is_empty() {
+                                fbu_detail = decoder.last_detail();
+                            }
 
                             let (new_w, new_h, screens_changed) = {
                                 let guard = fb.lock();
@@ -777,14 +819,55 @@ async fn run_session_inner(
                                     ..
                                 } => {
                                     apple_layout_info = Some((is_virtual, density));
+                                    profiler.display_layout(
+                                        cur_width,
+                                        cur_height,
+                                        is_virtual,
+                                        density,
+                                        last_screens.len(),
+                                    );
+                                    if !saw_first_layout {
+                                        saw_first_layout = true;
+                                        profiler.milestone(
+                                            "first_layout",
+                                            format!(
+                                                "{cur_width}x{cur_height} virtual={is_virtual} density={density:.1}x"
+                                            ),
+                                        );
+                                    }
                                 }
                                 RectOutcome::Continue => {}
                             }
                         }
 
                         if drew_pixels {
-                            last_frame_ms = frame_t0.elapsed().as_millis().min(9999) as u32;
+                            let fbu_us = frame_t0.elapsed().as_micros() as u64;
+                            let inter_ms = last_fbu_at
+                                .map(|prev| prev.elapsed().as_millis() as u64)
+                                .unwrap_or(0);
+                            last_fbu_at = Some(Instant::now());
+                            fbu_seq = fbu_seq.saturating_add(1);
+                            last_frame_ms = (fbu_us / 1000).min(9999) as u32;
                             frames_in_window = frames_in_window.saturating_add(1);
+                            if !saw_first_pixels && fbu_pixels > 0 {
+                                saw_first_pixels = true;
+                                profiler.milestone(
+                                    "first_frame_decoded",
+                                    format!(
+                                        "{last_encoding_name}/{fbu_detail} {fbu_pixels}px in {fbu_us}us ({fbu_wire_bytes}B)"
+                                    ),
+                                );
+                            }
+                            profiler.frame_decoded(
+                                fbu_seq,
+                                inter_ms,
+                                fbu_us,
+                                fbu_wire_bytes,
+                                u32::from(num_rects),
+                                fbu_pixels,
+                                last_encoding_name,
+                                fbu_detail,
+                            );
                         }
 
                         if resized {

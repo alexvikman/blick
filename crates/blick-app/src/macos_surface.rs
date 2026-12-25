@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::ptr::{self, NonNull};
+use std::time::Instant;
 
 use blick_rfb::{RemoteCursor, RfbSession};
 use objc2_core_foundation::{CFDictionary, CFRetained, CFString, CFType, kCFBooleanTrue};
@@ -60,7 +61,7 @@ impl MetalSurface {
     }
 
     /// Convert the latest framebuffer crop directly into the back `CVPixelBuffer`, swap it to
-    /// the front, and return `(fb_width, fb_height, cursor)`.
+    /// the front, and return `(fb_width, fb_height, cursor, nv12_us)`.
     pub fn update_from_session(
         &mut self,
         session: &RfbSession,
@@ -68,7 +69,8 @@ impl MetalSurface {
         src_y: u32,
         src_w: u32,
         src_h: u32,
-    ) -> (u32, u32, Option<RemoteCursor>) {
+    ) -> (u32, u32, Option<RemoteCursor>, u64) {
+        let t0 = Instant::now();
         // NV12 requires dimensions >= 2; clamp odd edges down by 1 only when > 2 if needed,
         // while keeping full coverage on even dimensions (standard macOS resolutions are even).
         let target_w = src_w.max(2);
@@ -81,7 +83,7 @@ impl MetalSurface {
         let write_idx = self.current_idx ^ 1;
         let Some(ref pixel_buf) = self.buffers[write_idx] else {
             let (fw, fh) = session.dimensions();
-            return (fw, fh, session.cursor());
+            return (fw, fh, session.cursor(), t0.elapsed().as_micros() as u64);
         };
 
         unsafe {
@@ -89,7 +91,7 @@ impl MetalSurface {
             if lock_status != kCVReturnSuccess {
                 warn!(lock_status, "CVPixelBufferLockBaseAddress failed");
                 let (fw, fh) = session.dimensions();
-                return (fw, fh, session.cursor());
+                return (fw, fh, session.cursor(), t0.elapsed().as_micros() as u64);
             }
 
             let y_ptr = CVPixelBufferGetBaseAddressOfPlane(pixel_buf, 0) as *mut u8;
@@ -100,22 +102,23 @@ impl MetalSurface {
             let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buf, 1);
             let uv_height = CVPixelBufferGetHeightOfPlane(pixel_buf, 1);
 
-            let res = if !y_ptr.is_null() && !uv_ptr.is_null() && y_height > 0 && uv_height > 0 {
-                let y_plane = std::slice::from_raw_parts_mut(y_ptr, y_stride * y_height);
-                let uv_plane = std::slice::from_raw_parts_mut(uv_ptr, uv_stride * uv_height);
-                let out = session.copy_crop_to_nv12(
-                    src_x, src_y, target_w, target_h, y_plane, y_stride, uv_plane, uv_stride,
-                );
-                self.current_idx = write_idx;
-                self.has_frame = true;
-                out
-            } else {
-                let (fw, fh) = session.dimensions();
-                (fw, fh, session.cursor())
-            };
+            let (fw, fh, cur) =
+                if !y_ptr.is_null() && !uv_ptr.is_null() && y_height > 0 && uv_height > 0 {
+                    let y_plane = std::slice::from_raw_parts_mut(y_ptr, y_stride * y_height);
+                    let uv_plane = std::slice::from_raw_parts_mut(uv_ptr, uv_stride * uv_height);
+                    let out = session.copy_crop_to_nv12(
+                        src_x, src_y, target_w, target_h, y_plane, y_stride, uv_plane, uv_stride,
+                    );
+                    self.current_idx = write_idx;
+                    self.has_frame = true;
+                    out
+                } else {
+                    let (fw, fh) = session.dimensions();
+                    (fw, fh, session.cursor())
+                };
 
             CVPixelBufferUnlockBaseAddress(pixel_buf, CVPixelBufferLockFlags(0));
-            res
+            (fw, fh, cur, t0.elapsed().as_micros() as u64)
         }
     }
 

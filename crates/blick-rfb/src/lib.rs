@@ -10,6 +10,7 @@ pub mod client;
 pub mod decoder;
 pub mod framebuffer;
 pub mod keysym;
+pub mod profiler;
 pub mod record;
 
 use std::fmt;
@@ -24,6 +25,7 @@ use zeroize::Zeroize;
 
 pub use framebuffer::{DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE};
 pub use keysym::{ModifierState, char_to_keysym, gpui_key_to_keysym, x11};
+pub use profiler::SessionProfiler;
 
 /// Quality / compression profile negotiated with the remote Mac.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -220,6 +222,7 @@ pub struct RfbSession {
     fb: Arc<Mutex<Framebuffer>>,
     fb_gen: Arc<AtomicU64>,
     cmd_tx: mpsc::UnboundedSender<RfbCommand>,
+    profiler: Arc<SessionProfiler>,
 }
 
 impl RfbSession {
@@ -233,13 +236,31 @@ impl RfbSession {
         )));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let profiler = Arc::new(SessionProfiler::start(&format!(
+            "{}:{}",
+            config.host, config.port
+        )));
 
         let fb_bg = Arc::clone(&fb);
+        let prof_bg = Arc::clone(&profiler);
         shared_runtime().spawn(async move {
-            client::run_session(config, fb_bg, cmd_rx, event_tx).await;
+            client::run_session(config, fb_bg, cmd_rx, event_tx, prof_bg).await;
         });
 
-        (Self { fb, fb_gen, cmd_tx }, event_rx)
+        (
+            Self {
+                fb,
+                fb_gen,
+                cmd_tx,
+                profiler,
+            },
+            event_rx,
+        )
+    }
+
+    /// Access the session's flight-recorder profiler (for UI presentation & input instrumentation).
+    pub fn profiler(&self) -> &Arc<SessionProfiler> {
+        &self.profiler
     }
 
     /// Lock-free generation counter bumped whenever the framebuffer or cursor changes.

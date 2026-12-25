@@ -855,6 +855,17 @@ impl ScreenView {
 
         // Unless Keyboard Capture is enabled, let local app shortcuts (Cmd+W, Cmd+T, Cmd+K, Cmd+Q, Cmd+0) bubble.
         if !effective_capture && is_local_app_shortcut(mods, key) {
+            if let Some(ref session) = self.session {
+                session.profiler().input(
+                    "key_down",
+                    format!(
+                        "cmd={} ctrl={} alt={} shift={} key={}",
+                        mods.platform, mods.control, mods.alt, mods.shift, key
+                    ),
+                    false,
+                    false,
+                );
+            }
             return;
         }
 
@@ -871,10 +882,23 @@ impl ScreenView {
         }
 
         self.sync_modifiers(mods);
-        if let Some(ks) = gpui_key_to_keysym(key, event.keystroke.key_char.as_deref())
-            && let Some(ref session) = self.session
-        {
-            session.send_key(ks, true);
+        let mapped = gpui_key_to_keysym(key, event.keystroke.key_char.as_deref());
+        if let Some(ref session) = self.session {
+            if let Some(ks) = mapped {
+                session.send_key(ks, true);
+            }
+            // Log shortcut chords (with Cmd/Ctrl/Alt) so we can verify exact routing without logging typed text.
+            if mods.platform || mods.control || mods.alt {
+                session.profiler().input(
+                    "key_down",
+                    format!(
+                        "cmd={} ctrl={} alt={} shift={} key={} ks={:?}",
+                        mods.platform, mods.control, mods.alt, mods.shift, key, mapped
+                    ),
+                    effective_capture,
+                    mapped.is_some(),
+                );
+            }
         }
         cx.stop_propagation();
     }
@@ -1297,6 +1321,19 @@ impl Render for ScreenView {
                             cx.listener(|this, _, _, cx| this.sync_local_clipboard_to_remote(cx)),
                         ))
                         .child(toolbar_pill(
+                            "sk-profile-flush",
+                            "Save Profile",
+                            false,
+                            theme,
+                            cx.listener(|this, _, _, cx| {
+                                if let Some(ref s) = this.session {
+                                    s.profiler().flush_summary();
+                                    let path = s.profiler().summary_path().display().to_string();
+                                    cx.write_to_clipboard(ClipboardItem::new_string(path));
+                                }
+                            }),
+                        ))
+                        .child(toolbar_pill(
                             "sk-refresh",
                             "Refresh",
                             false,
@@ -1541,10 +1578,20 @@ impl Element for ScreenCanvasElement {
                             view.fb_width = fw;
                             view.fb_height = fh;
                             let (sx, sy, sw, sh) = view.active_source_rect();
-                            let (_w, _h, cursor_opt) = view.metal_surface.update_from_session(
-                                session,
-                                sx as u32,
-                                sy as u32,
+                            let (fb_w, fb_h, cursor_opt, nv12_us) = view
+                                .metal_surface
+                                .update_from_session(
+                                    session,
+                                    sx as u32,
+                                    sy as u32,
+                                    sw as u32,
+                                    sh as u32,
+                                );
+                            session.profiler().frame_presented(
+                                cur_gen,
+                                nv12_us,
+                                fb_w,
+                                fb_h,
                                 sw as u32,
                                 sh as u32,
                             );
@@ -1595,6 +1642,14 @@ impl Element for ScreenCanvasElement {
                         if let Some(cur) = delta.cursor {
                             upload_cursor_if_changed(view, cur, window);
                         }
+                        session.profiler().frame_presented(
+                            cur_gen,
+                            0,
+                            delta.fb_width,
+                            delta.fb_height,
+                            delta.fb_width,
+                            delta.fb_height,
+                        );
                     }
                 }
             }

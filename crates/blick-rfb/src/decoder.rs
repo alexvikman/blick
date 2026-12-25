@@ -122,6 +122,8 @@ pub struct DecoderState {
     cursor_cache: HashMap<u32, CachedAppleCursor>,
     scratch_in: Vec<u8>,
     scratch_out: Vec<u8>,
+    last_wire_bytes: u64,
+    last_detail: &'static str,
 }
 
 impl Default for DecoderState {
@@ -147,7 +149,19 @@ impl DecoderState {
             cursor_cache: HashMap::new(),
             scratch_in: Vec::new(),
             scratch_out: Vec::new(),
+            last_wire_bytes: 0,
+            last_detail: "",
         }
+    }
+
+    /// Compressed/wire bytes consumed by the most recent [`Self::decode_rect`] call.
+    pub fn last_wire_bytes(&self) -> u64 {
+        self.last_wire_bytes
+    }
+
+    /// Sub-encoding detail string from the most recent [`Self::decode_rect`] call (e.g. `"full"`/`"partial"`).
+    pub fn last_detail(&self) -> &'static str {
+        self.last_detail
     }
 
     /// Decode a single rectangle from `reader` into `fb`.
@@ -158,6 +172,8 @@ impl DecoderState {
         fb: &Arc<Mutex<Framebuffer>>,
         rect: RectHeader,
     ) -> Result<RectOutcome, RfbError> {
+        self.last_wire_bytes = 0;
+        self.last_detail = "";
         let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
         match rect.encoding {
             enc::LAST_RECT => Ok(RectOutcome::StopRects),
@@ -295,6 +311,13 @@ impl DecoderState {
         }
         self.scratch_in.resize(body_len, 0);
         reader.read_exact(&mut self.scratch_in).await?;
+        self.last_wire_bytes = (body_len as u64) + 4;
+        self.last_detail = match self.scratch_in.first().copied() {
+            Some(0) => "full",
+            Some(1) => "partial",
+            Some(2) => "tables",
+            _ => "other",
+        };
         let mut guard = fb.lock();
         self.apple_adaptive
             .decode_into(x, y, w, h, &self.scratch_in, &mut guard)?;
@@ -319,6 +342,7 @@ impl DecoderState {
         let expected = checked_pixel_bytes(w, h, 2)?;
         self.scratch_in.resize(comp_len, 0);
         reader.read_exact(&mut self.scratch_in).await?;
+        self.last_wire_bytes = (comp_len as u64) + 4;
 
         self.scratch_out.clear();
         inflate_exact(
@@ -403,6 +427,7 @@ impl DecoderState {
         let byte_len = checked_pixel_bytes(w, h, bpp)?;
         self.scratch_in.resize(byte_len, 0);
         reader.read_exact(&mut self.scratch_in).await?;
+        self.last_wire_bytes = byte_len as u64;
         match self.pixel_format {
             PixelFormatMode::Bgrx32 => fb.lock().blit_bgrx(x, y, w, h, &self.scratch_in),
             PixelFormatMode::Rgb565Le16 => fb.lock().blit_rgb565_le(x, y, w, h, &self.scratch_in),
@@ -625,6 +650,7 @@ impl DecoderState {
         let expected = checked_pixel_bytes(w, h, bpp)?;
         self.scratch_in.resize(comp_len, 0);
         reader.read_exact(&mut self.scratch_in).await?;
+        self.last_wire_bytes = (comp_len as u64) + 4;
 
         self.scratch_out.clear();
         inflate_exact(
@@ -663,6 +689,7 @@ impl DecoderState {
         }
         self.scratch_in.resize(comp_len, 0);
         reader.read_exact(&mut self.scratch_in).await?;
+        self.last_wire_bytes = (comp_len as u64) + 4;
 
         self.scratch_out.clear();
         inflate_exact(&mut self.zrle_stream, &self.scratch_in, &mut self.scratch_out, None)?;
