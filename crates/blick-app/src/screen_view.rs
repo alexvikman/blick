@@ -185,6 +185,10 @@ impl ScreenView {
                 .clamp(600.0, 2160.0) as u16;
             config.initial_viewport = Some((w_pts, h_pts, window.scale_factor()));
         }
+        let initial_viewport_key = config.initial_viewport.map(|(w, h, s)| {
+            let d: u8 = if s >= 1.5 { 2 } else { 1 };
+            (w, h, d)
+        });
 
         let initial_name = config.host.clone();
         let quality = config.quality;
@@ -217,13 +221,14 @@ impl ScreenView {
             encrypted: false,
             supports_virtual_display: false,
             on_virtual_display: false,
-            last_requested_viewport: None,
+            last_requested_viewport: initial_viewport_key,
             fullscreen_hud_visible: false,
             stats: SessionStats::default(),
             scaling,
             quality,
             observe_only,
-            keyboard_capture: false,
+            // Capture Mac shortcuts (Cmd+W, Cmd+T, Cmd+Q, Cmd+Space, etc.) by default when focused on the remote Mac.
+            keyboard_capture: true,
             curtain_active: false,
             special_keys_open: false,
             sync_clipboard,
@@ -334,12 +339,17 @@ impl ScreenView {
         cx: &mut Context<Self>,
     ) {
         let density_key: u8 = if scale_factor >= 1.5 { 2 } else { 1 };
-        let key = (width_pts, height_pts, density_key);
-        if self.last_requested_viewport == Some(key) {
+        let clamped_w = width_pts.clamp(800, 3840);
+        let clamped_h = height_pts.clamp(600, 2160);
+        if let Some((pw, ph, pd)) = self.last_requested_viewport
+            && pd == density_key
+            && (clamped_w as i32 - pw as i32).abs() < 8
+            && (clamped_h as i32 - ph as i32).abs() < 8
+        {
             return;
         }
-        self.last_requested_viewport = Some(key);
-        self.config.initial_viewport = Some((width_pts, height_pts, scale_factor));
+        self.last_requested_viewport = Some((clamped_w, clamped_h, density_key));
+        self.config.initial_viewport = Some((clamped_w, clamped_h, scale_factor));
 
         self._resize_debounce_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
@@ -349,7 +359,7 @@ impl ScreenView {
                 if let Some(entity) = weak.upgrade() {
                     entity.update(cx, |this, _| {
                         if let Some(ref session) = this.session {
-                            session.resize_virtual_display(width_pts, height_pts, scale_factor);
+                            session.resize_virtual_display(clamped_w, clamped_h, scale_factor);
                         }
                     });
                 }
@@ -1156,6 +1166,9 @@ impl Render for ScreenView {
         let entity = cx.entity().clone();
         let overlay = self.render_status_overlay(cx);
         let is_fullscreen = window.is_fullscreen();
+        let capture_context_active = self.state == ConnectionState::Connected
+            && !self.observe_only
+            && (self.keyboard_capture || is_fullscreen);
         let stats_summary = format!(
             "{}×{} · {:.0}× · {} fps · {} ms · {}",
             self.fb_width,
@@ -1172,6 +1185,7 @@ impl Render for ScreenView {
             .flex()
             .flex_col()
             .bg(self.theme.canvas_bg)
+            .when(capture_context_active, |el| el.key_context("RemoteSession"))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
@@ -1214,7 +1228,7 @@ impl Render for ScreenView {
                         .child(chord_btn(
                             "sk-forcequit",
                             "⌘ ⌥ Esc",
-                            &[x11::SUPER_L, x11::ALT_L, x11::ESCAPE],
+                            &[x11::SUPER_L, x11::META_L, x11::ESCAPE],
                             theme,
                             cx,
                         ))

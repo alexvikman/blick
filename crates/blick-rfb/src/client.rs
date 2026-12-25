@@ -300,8 +300,18 @@ async fn run_session_inner(
         guard.resize(fb_width, fb_height);
     }
 
-    // 4. Negotiate pixel format + encodings + virtual display (if requested) + update arming
+    // 4. Negotiate pixel format + encodings + single-step virtual display + update arming
     let use_virtual_display = apple_889 && config.virtual_display && supports_virtual_display;
+    let initial_vd_mode = if use_virtual_display {
+        Some(
+            config
+                .initial_viewport
+                .map(|(w, h, s)| compute_virtual_display_mode(w, h, s))
+                .unwrap_or(VIRTUAL_OPENING_MODE),
+        )
+    } else {
+        None
+    };
     let pixel_format = if !apple_889
         && matches!(
             config.quality,
@@ -312,12 +322,11 @@ async fn run_session_inner(
         PixelFormatMode::Bgrx32
     };
 
-    if use_virtual_display {
+    // Create the virtual display directly at the window's exact target size & Retina density
+    // with dynamic=true so macOS only spins up ONE virtual display (cuts connect time from ~10s to ~1s).
+    if let Some(mode) = initial_vd_mode {
         writer
-            .write_all(&apple_proto::set_display_configuration(
-                VIRTUAL_OPENING_MODE,
-                false,
-            ))
+            .write_all(&apple_proto::set_display_configuration(mode, true))
             .await?;
     }
 
@@ -330,11 +339,15 @@ async fn run_session_inner(
         } else {
             APPLE_AUTO_INTERVAL_ACTIVE_US
         };
-        if use_virtual_display {
-            // Safe 1x1 arming while macOS spins up the virtual display and sends its first layout.
+        if let Some(mode) = initial_vd_mode {
             writer
-                .write_all(&apple_proto::auto_framebuffer_update(interval, 1, 1))
+                .write_all(&apple_proto::auto_framebuffer_update(
+                    interval,
+                    mode.pixels.0,
+                    mode.pixels.1,
+                ))
                 .await?;
+            send_fb_update_request(&mut writer, false, mode.pixels.0, mode.pixels.1).await?;
         } else {
             writer
                 .write_all(&apple_proto::auto_framebuffer_update(
@@ -629,16 +642,14 @@ async fn run_session_inner(
     let mut last_screens: Vec<crate::RemoteScreen> = Vec::new();
 
     // Virtual Display (0x1d) state machine: at most 1 configuration in flight, safe 1x1 pre-arming.
-    let mut vd_opening_pending = use_virtual_display;
-    let mut vd_resize_in_flight: Option<Instant> = None;
-    let mut vd_active_mode: Option<VirtualDisplayMode> = None;
-    let mut vd_queued_mode: Option<VirtualDisplayMode> = if use_virtual_display {
-        config
-            .initial_viewport
-            .map(|(w, h, s)| compute_virtual_display_mode(w, h, s))
+    let mut vd_opening_pending = false;
+    let mut vd_resize_in_flight: Option<Instant> = if initial_vd_mode.is_some() {
+        Some(Instant::now())
     } else {
         None
     };
+    let mut vd_active_mode: Option<VirtualDisplayMode> = initial_vd_mode;
+    let mut vd_queued_mode: Option<VirtualDisplayMode> = None;
     let mut pasteboard_req_seq = 0u32;
 
     let mut frames_in_window = 0u32;

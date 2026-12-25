@@ -3,6 +3,7 @@
 //! Host Editor, Quick Connect modal, and standalone popped-out session windows.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use blick_net::{
     DiscoveredMac, LanDiscovery, SshConnectConfig, parse_mac_address, send_wol_packet,
@@ -20,9 +21,9 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::actions::{
-    AddHost, CloseTab, LockVault, NextTab, OpenCommandPalette, OpenObserveGrid, OpenSettings,
-    PopOutSession, PrevTab, QuickConnect, ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling,
-    ToggleSidebar, ToggleTheme,
+    AddHost, CheckForUpdates, CloseTab, LockVault, NextTab, OpenCommandPalette, OpenObserveGrid,
+    OpenSettings, PopOutSession, PrevTab, QuickConnect, ToggleKeyboardCapture, ToggleObserveOnly,
+    ToggleScaling, ToggleSidebar, ToggleTheme,
 };
 use crate::command_palette::{CommandPalette, CommandPaletteEvent, PaletteAction};
 use crate::file_transfer::{FileTransferEvent, FileTransferModal};
@@ -32,6 +33,10 @@ use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::screen_view::{ConnectionState, ScreenView, ScreenViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::theme::Theme;
+use crate::updater::{
+    self, InstallTarget, UpdateChannel, UpdateState, can_self_install, open_release_url,
+    relaunch_installed_app,
+};
 use crate::url_handler::BlickUrlAction;
 use crate::vault_modal::{VaultModal, VaultModalEvent, VaultModalMode};
 
@@ -94,12 +99,14 @@ pub struct Workspace {
     _discovery_task: Option<Task<()>>,
     discovered_macs: Vec<DiscoveredMac>,
 
-    // Tabs, Observe Grid, Settings view, active modal, and toast notification
+    // Tabs, Observe Grid, Settings view, active modal, updater state, and toast notification
     tabs: Vec<SessionTab>,
     active_tab: ActiveTab,
     observe_grid: Option<(Entity<ObserveGridView>, Subscription)>,
     settings_view: Option<(Entity<SettingsView>, Subscription)>,
     modal: Option<ActiveModal>,
+    update_state: UpdateState,
+    _update_task: Option<Task<()>>,
     toast: Option<String>,
 }
 
@@ -146,10 +153,13 @@ impl Workspace {
             observe_grid: None,
             settings_view: None,
             modal: None,
+            update_state: UpdateState::Idle,
+            _update_task: None,
             toast: None,
         };
         ws.start_bonjour_discovery(cx);
         ws.restart_vault_watcher(cx);
+        ws.schedule_startup_update_check(cx);
         ws
     }
 
@@ -183,6 +193,8 @@ impl Workspace {
             observe_grid: None,
             settings_view: None,
             modal: None,
+            update_state: UpdateState::Idle,
+            _update_task: None,
             toast: None,
         };
         ws.open_session_tab(initial_conn, ssh_tunnel, window, cx);
@@ -398,13 +410,156 @@ impl Workspace {
         cx.notify();
     }
 
+    fn schedule_startup_update_check(&mut self, cx: &mut Context<Self>) {
+        let channel = UpdateChannel::from_name(&self.config.update_channel);
+        self._update_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(updater::check_for_update(channel));
+            });
+            let Ok(res) = rx.await else {
+                return;
+            };
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        if let Ok(Some(release)) = res {
+                            this.set_update_state(UpdateState::Available { release }, cx);
+                        }
+                    });
+                }
+            });
+        }));
+    }
+
+    fn set_update_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update_state = state.clone();
+        if let Some((ref view, _)) = self.settings_view {
+            view.update(cx, |v, cx| v.set_update_state(state, cx));
+        }
+        cx.notify();
+    }
+
+    fn check_for_updates(&mut self, channel: UpdateChannel, cx: &mut Context<Self>) {
+        self.set_update_state(UpdateState::Checking, cx);
+        self._update_task = Some(cx.spawn(async move |weak, cx| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send(updater::check_for_update(channel));
+            });
+            let Ok(res) = rx.await else {
+                return;
+            };
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| match res {
+                        Ok(Some(release)) => {
+                            this.set_update_state(UpdateState::Available { release }, cx);
+                        }
+                        Ok(None) => {
+                            this.set_update_state(
+                                UpdateState::UpToDate {
+                                    checked_channel: channel,
+                                },
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            this.set_update_state(UpdateState::Error(err), cx);
+                        }
+                    });
+                }
+            });
+        }));
+    }
+
+    fn install_available_update(&mut self, cx: &mut Context<Self>) {
+        let release = match &self.update_state {
+            UpdateState::Available { release, .. } => release.clone(),
+            _ => return,
+        };
+        let Some(target) = InstallTarget::detect() else {
+            open_release_url(&release.html_url, cx);
+            return;
+        };
+
+        self.set_update_state(
+            UpdateState::Downloading {
+                release: release.clone(),
+                progress: 0.02,
+            },
+            cx,
+        );
+
+        let rel_bg = release.clone();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<f32, String>>();
+        std::thread::spawn(move || {
+            let tx_prog = tx.clone();
+            let res = updater::download_and_install(&rel_bg, &target, move |pct| {
+                let _ = tx_prog.send(Ok(pct));
+            });
+            if let Err(err) = res {
+                let _ = tx.send(Err(err));
+            }
+        });
+
+        self._update_task = Some(cx.spawn(async move |weak, cx| {
+            let mut failed = false;
+            while let Some(msg) = rx.recv().await {
+                let keep = cx.update(|cx| {
+                    let Some(entity) = weak.upgrade() else {
+                        return false;
+                    };
+                    entity.update(cx, |this, cx| match msg {
+                        Ok(progress) => {
+                            this.set_update_state(
+                                UpdateState::Downloading {
+                                    release: release.clone(),
+                                    progress,
+                                },
+                                cx,
+                            );
+                        }
+                        Err(err) => {
+                            failed = true;
+                            this.set_update_state(UpdateState::Error(err), cx);
+                        }
+                    });
+                    true
+                });
+                if !keep || failed {
+                    return;
+                }
+            }
+            if !failed {
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.set_update_state(
+                                UpdateState::Installed {
+                                    release: release.clone(),
+                                },
+                                cx,
+                            );
+                            if relaunch_installed_app().is_ok() {
+                                cx.quit();
+                            }
+                        });
+                    }
+                });
+            }
+        }));
+    }
+
     fn sync_settings_view(&self, cx: &mut Context<Self>) {
         if let Some((ref view, _)) = self.settings_view {
             let cfg = self.config.clone();
             let exists = self.vault.exists();
             let unlocked = self.vault.is_unlocked();
+            let upd = self.update_state.clone();
             let theme = self.theme.clone();
-            view.update(cx, |v, cx| v.sync_state(cfg, exists, unlocked, theme, cx));
+            view.update(cx, |v, cx| v.sync_state(cfg, exists, unlocked, upd, theme, cx));
         }
     }
 
@@ -416,8 +571,9 @@ impl Workspace {
             let cfg = self.config.clone();
             let exists = self.vault.exists();
             let unlocked = self.vault.is_unlocked();
+            let upd = self.update_state.clone();
             let theme = self.theme.clone();
-            let view = cx.new(|cx| SettingsView::new(cfg, exists, unlocked, theme, cx));
+            let view = cx.new(|cx| SettingsView::new(cfg, exists, unlocked, upd, theme, cx));
             let sub = cx.subscribe_in(
                 &view,
                 window,
@@ -440,6 +596,17 @@ impl Workspace {
                     }
                     SettingsEvent::RequestVaultLock => {
                         this.lock_vault(cx);
+                    }
+                    SettingsEvent::CheckUpdates(channel) => {
+                        this.check_for_updates(*channel, cx);
+                    }
+                    SettingsEvent::InstallUpdate(_channel) => {
+                        this.install_available_update(cx);
+                    }
+                    SettingsEvent::RestartToApplyUpdate => {
+                        if relaunch_installed_app().is_ok() {
+                            cx.quit();
+                        }
                     }
                 },
             );
@@ -1010,6 +1177,73 @@ impl Workspace {
             .as_ref()
             .map(|v| v.read(cx).toolbar_snapshot());
 
+        let update_pill = match &self.update_state {
+            UpdateState::Available { release, .. } => {
+                let label = format!("↑ Update {}", release.display_version());
+                let self_install = can_self_install();
+                Some(
+                    div()
+                        .id("titlebar-update-btn")
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .text_size(px(11.0))
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.accent).text_color(theme.accent_fg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if self_install {
+                                this.install_available_update(cx);
+                            } else {
+                                this.open_settings_tab(window, cx);
+                            }
+                        }))
+                        .child(SharedString::from(label))
+                        .into_any_element(),
+                )
+            }
+            UpdateState::Downloading { progress, .. } => Some(
+                div()
+                    .id("titlebar-updating-badge")
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(theme.accent_soft)
+                    .text_size(px(11.0))
+                    .text_color(theme.accent)
+                    .child(SharedString::from(format!(
+                        "Updating {:.0}%…",
+                        (progress * 100.0).clamp(0.0, 100.0)
+                    )))
+                    .into_any_element(),
+            ),
+            UpdateState::Installed { .. } => Some(
+                div()
+                    .id("titlebar-restart-update-btn")
+                    .flex_shrink_0()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(theme.status_connected)
+                    .text_size(px(11.0))
+                    .text_color(theme.accent_fg)
+                    .cursor_pointer()
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        if relaunch_installed_app().is_ok() {
+                            cx.quit();
+                        }
+                    }))
+                    .child("Restart to Update")
+                    .into_any_element(),
+            ),
+            _ => None,
+        };
+
         div()
             .id("titlebar")
             .w_full()
@@ -1371,6 +1605,7 @@ impl Workspace {
                             ))
                         })
                     })
+                    .when_some(update_pill, |el, pill| el.child(pill))
                     .when(!in_session && !self.is_standalone_window, |el| {
                         el.child(
                             div()
@@ -2300,6 +2535,11 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
                 this.open_settings_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                let channel = UpdateChannel::from_name(&this.config.update_channel);
+                this.open_settings_tab(window, cx);
+                this.check_for_updates(channel, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
                 this.toggle_sidebar(cx);

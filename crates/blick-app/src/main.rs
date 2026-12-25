@@ -15,6 +15,7 @@ mod screen_view;
 mod settings_view;
 mod text_input;
 mod theme;
+mod updater;
 mod url_handler;
 mod vault_modal;
 mod workspace;
@@ -28,9 +29,10 @@ use gpui::{
 use tracing::warn;
 
 use crate::actions::{
-    AddHost, CloseTab, CloseWindow, LockVault, NewWindow, NextTab, OpenCommandPalette,
-    OpenObserveGrid, OpenSettings, PopOutSession, PrevTab, QuickConnect, Quit, ToggleFullScreen,
-    ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleSidebar, ToggleTheme,
+    AddHost, CheckForUpdates, CloseTab, CloseWindow, LockVault, NewWindow, NextTab,
+    OpenCommandPalette, OpenObserveGrid, OpenSettings, PopOutSession, PrevTab, QuickConnect, Quit,
+    ToggleFullScreen, ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleSidebar,
+    ToggleTheme,
 };
 use crate::url_handler::{BlickUrlAction, parse_blick_url};
 use crate::workspace::Workspace;
@@ -180,6 +182,7 @@ fn configure_menus(cx: &mut App) {
             name: "Blick".into(),
             items: vec![
                 MenuItem::action("Settings…", OpenSettings),
+                MenuItem::action("Check for Updates…", CheckForUpdates),
                 MenuItem::action("Toggle Light / Dark Theme", ToggleTheme),
                 MenuItem::separator(),
                 MenuItem::action("Lock Vault", LockVault),

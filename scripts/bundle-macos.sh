@@ -175,6 +175,12 @@ for sz in 16 32 128 256 512; do
 done
 iconutil -c icns "$ICONSET" -o "$RESOURCES_DIR/Blick.icns"
 
+NIGHTLY_PLIST_BLOCK=""
+if [[ -n "${BLICK_NIGHTLY_COMMIT:-}" ]]; then
+    NIGHTLY_PLIST_BLOCK="    <key>BlickNightlyCommit</key>
+    <string>${BLICK_NIGHTLY_COMMIT}</string>"
+fi
+
 cat > "$CONTENTS_DIR/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -200,6 +206,7 @@ cat > "$CONTENTS_DIR/Info.plist" <<PLIST
     <string>${VERSION}</string>
     <key>CFBundleVersion</key>
     <string>${VERSION}</string>
+${NIGHTLY_PLIST_BLOCK}
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.utilities</string>
     <key>LSMinimumSystemVersion</key>

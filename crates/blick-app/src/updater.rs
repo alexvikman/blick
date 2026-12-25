@@ -1,0 +1,1007 @@
+//! Built-in Blick updater supporting Stable (`vX.Y.Z`) and Nightly (`nightly-YYYYMMDD-HHMMSS-<sha>`) channels.
+//!
+//! Fetches GitHub Releases over HTTPS with ETag conditional caching, verifies downloaded
+//! archives against `SHA256SUMS.txt` + monotonic build sequence anti-rollback checks, validates
+//! zip integrity and macOS bundle identity/codesign, and applies in-place upgrades with clean relaunch.
+
+use std::fs::{self, OpenOptions};
+use std::io::{Cursor, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
+
+use serde::Deserialize;
+use sha2::{Digest, Sha256};
+
+/// GitHub repository serving Blick releases.
+pub const REPOSITORY: &str = "alexvikman/blick";
+#[cfg(target_os = "macos")]
+const EXPECTED_BUNDLE_ID: &str = "io.github.alexvikman.blick";
+const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SUMS_BYTES: usize = 1024 * 1024;
+const MAX_PACKAGE_BYTES: usize = 256 * 1024 * 1024;
+const MAX_ETAG_BYTES: usize = 256;
+
+/// Allowed HTTPS hosts for GitHub API and release asset downloads.
+const ALLOWED_HOSTS: &[&str] = &[
+    "api.github.com",
+    "github.com",
+    "objects.githubusercontent.com",
+    "release-assets.githubusercontent.com",
+];
+
+/// Update channel selectable in Settings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UpdateChannel {
+    Stable,
+    Nightly,
+}
+
+impl UpdateChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Stable => "stable",
+            Self::Nightly => "nightly",
+        }
+    }
+
+    pub fn from_name(name: &str) -> Self {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "stable" => Self::Stable,
+            _ => Self::Nightly,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Stable => "Stable",
+            Self::Nightly => "Nightly",
+        }
+    }
+}
+
+/// Commit SHA baked into CI nightly builds via `BLICK_NIGHTLY_COMMIT`.
+pub fn current_nightly_commit() -> Option<&'static str> {
+    option_env!("BLICK_NIGHTLY_COMMIT")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Monotonic CI run sequence baked into nightly builds via `BLICK_NIGHTLY_BUILD_SEQ`.
+pub fn current_nightly_build_seq() -> Option<u64> {
+    option_env!("BLICK_NIGHTLY_BUILD_SEQ")
+        .map(str::trim)
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&seq| seq > 0)
+}
+
+/// Current Cargo semantic version.
+pub fn current_semver() -> &'static str {
+    env!("CARGO_PKG_VERSION")
+}
+
+/// Human-readable label for the running build (`"0.1.0"` or `"nightly-3f9f582"`).
+pub fn current_version_label() -> String {
+    match current_nightly_commit().and_then(short_sha) {
+        Some(short) => format!("nightly-{short}"),
+        None => format!("v{}", current_semver()),
+    }
+}
+
+/// First 7 lowercase hex characters of a commit SHA, if valid.
+pub fn short_sha(sha: &str) -> Option<String> {
+    let sha = sha.trim();
+    (sha.len() >= 7 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        .then(|| sha[..7].to_ascii_lowercase())
+}
+
+/// Parse an immutable nightly tag (`nightly-YYYYMMDD-HHMMSS-<sha>`) or legacy `nightly` tag
+/// into `(sort_key, short_sha)`.
+pub fn parse_nightly_tag(tag: &str, target_commitish: &str) -> Option<(String, String)> {
+    if tag == "nightly" {
+        return short_sha(target_commitish).map(|sha| ("0".to_string(), sha));
+    }
+    let rest = tag.strip_prefix("nightly-")?;
+    let mut parts = rest.split('-');
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let commit_part = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    if time.len() != 6 || !time.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let commit = short_sha(commit_part)?;
+    Some((format!("1-{date}-{time}"), commit))
+}
+
+fn parse_semver_tag(tag: &str) -> Option<&str> {
+    let ver = tag.strip_prefix('v')?;
+    let parts: Vec<&str> = ver.split('.').collect();
+    if parts.len() != 3 || !parts.iter().all(|p| !p.is_empty() && p.parse::<u32>().is_ok()) {
+        return None;
+    }
+    Some(ver)
+}
+
+fn semver_tuple(ver: &str) -> (u32, u32, u32) {
+    let clean = ver.trim().trim_start_matches('v');
+    let mut parts = clean.split('.');
+    let major = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let minor = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    let patch = parts.next().and_then(|p| p.parse().ok()).unwrap_or(0);
+    (major, minor, patch)
+}
+
+fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    semver_tuple(candidate) > semver_tuple(current)
+}
+
+/// Release metadata returned by GitHub Releases API.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseInfo {
+    pub tag_name: String,
+    #[serde(default)]
+    pub target_commitish: String,
+    #[serde(default)]
+    pub draft: bool,
+    #[serde(default)]
+    pub prerelease: bool,
+    pub html_url: String,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// A single downloadable file attached to a GitHub Release.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+}
+
+impl ReleaseInfo {
+    pub fn is_nightly(&self) -> bool {
+        self.tag_name == "nightly" || self.tag_name.starts_with("nightly-")
+    }
+
+    pub fn nightly_short_sha(&self) -> Option<String> {
+        parse_nightly_tag(&self.tag_name, &self.target_commitish).map(|(_, sha)| sha)
+    }
+
+    pub fn asset_version(&self) -> String {
+        if self.is_nightly() {
+            match self.nightly_short_sha() {
+                Some(sha) if self.tag_name != "nightly" => format!("nightly-{sha}"),
+                _ => "nightly".to_string(),
+            }
+        } else {
+            parse_semver_tag(&self.tag_name)
+                .unwrap_or(&self.tag_name)
+                .to_string()
+        }
+    }
+
+    pub fn display_version(&self) -> String {
+        if self.is_nightly() {
+            match self.nightly_short_sha() {
+                Some(sha) => format!("nightly-{sha}"),
+                None => "nightly".to_string(),
+            }
+        } else {
+            format!("v{}", self.asset_version())
+        }
+    }
+
+    pub fn is_update_for(
+        &self,
+        running_semver: &str,
+        running_nightly_commit: Option<&str>,
+        channel: UpdateChannel,
+    ) -> bool {
+        let running_short = running_nightly_commit.and_then(short_sha);
+        match channel {
+            UpdateChannel::Stable => {
+                if self.is_nightly()
+                    || self.prerelease
+                    || parse_semver_tag(&self.tag_name).is_none()
+                {
+                    return false;
+                }
+                if running_short.is_some() {
+                    return semver_tuple(&self.asset_version()) >= semver_tuple(running_semver);
+                }
+                is_newer_semver(&self.asset_version(), running_semver)
+            }
+            UpdateChannel::Nightly => {
+                if self.is_nightly() {
+                    match (self.nightly_short_sha(), running_short) {
+                        (Some(avail), Some(running)) => avail != running,
+                        (Some(_), None) => true,
+                        (None, _) => false,
+                    }
+                } else {
+                    is_newer_semver(&self.asset_version(), running_semver)
+                }
+            }
+        }
+    }
+
+    pub fn find_asset(&self, name: &str) -> Option<&ReleaseAsset> {
+        self.assets.iter().find(|a| a.name == name)
+    }
+}
+
+/// Live state of the built-in updater displayed in Settings and the titlebar.
+#[derive(Debug, Clone)]
+pub enum UpdateState {
+    Idle,
+    Checking,
+    UpToDate {
+        checked_channel: UpdateChannel,
+    },
+    Available {
+        release: ReleaseInfo,
+    },
+    Downloading {
+        release: ReleaseInfo,
+        progress: f32,
+    },
+    Installed {
+        release: ReleaseInfo,
+    },
+    Error(String),
+}
+
+/// Detected on-disk installation target for in-place upgrades.
+#[derive(Debug, Clone)]
+pub enum InstallTarget {
+    #[cfg(target_os = "macos")]
+    MacApp(PathBuf),
+    #[cfg(target_os = "windows")]
+    WindowsPortable(PathBuf),
+}
+
+impl InstallTarget {
+    /// Detect whether the currently running binary is an installed app bundle / portable folder.
+    pub fn detect() -> Option<Self> {
+        let exe = std::env::current_exe().ok()?;
+        let exe = fs::canonicalize(&exe).unwrap_or(exe);
+
+        #[cfg(target_os = "macos")]
+        {
+            // .../Blick.app/Contents/MacOS/blick-app -> .../Blick.app
+            let macos_dir = exe.parent()?;
+            let contents_dir = macos_dir.parent()?;
+            let app_bundle = contents_dir.parent()?;
+            if macos_dir.file_name()? == "MacOS"
+                && contents_dir.file_name()? == "Contents"
+                && app_bundle
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("app"))
+            {
+                return Some(Self::MacApp(app_bundle.to_path_buf()));
+            }
+            None
+        }
+
+        #[cfg(target_os = "windows")]
+        {
+            let dir = exe.parent()?;
+            if can_write_dir(dir) {
+                Some(Self::WindowsPortable(exe))
+            } else {
+                None
+            }
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            let _ = exe;
+            None
+        }
+    }
+
+    pub fn asset_name(&self, release: &ReleaseInfo) -> String {
+        let ver = release.asset_version();
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacApp(_) => format!("Blick-{ver}-macos-arm64.app.zip"),
+            #[cfg(target_os = "windows")]
+            Self::WindowsPortable(_) => format!("Blick-{ver}-windows-x86_64.zip"),
+        }
+    }
+
+    fn install_verified_package(&self, release: &ReleaseInfo, bytes: &[u8]) -> Result<(), String> {
+        match self {
+            #[cfg(target_os = "macos")]
+            Self::MacApp(app) => install_mac_app(app, release, bytes),
+            #[cfg(target_os = "windows")]
+            Self::WindowsPortable(exe) => {
+                let _ = release;
+                install_windows_portable_zip(exe, bytes)
+            }
+        }
+    }
+}
+
+/// Returns true when the running binary supports one-click in-app self-updates.
+pub fn can_self_install() -> bool {
+    InstallTarget::detect().is_some()
+}
+
+/// Relaunch the newly installed Blick binary/app bundle. Caller should call `cx.quit()` right after.
+pub fn relaunch_installed_app() -> Result<(), String> {
+    let Some(target) = InstallTarget::detect() else {
+        return Err("could not detect installed Blick bundle to relaunch".to_string());
+    };
+    match target {
+        #[cfg(target_os = "macos")]
+        InstallTarget::MacApp(app) => {
+            Command::new("/usr/bin/open")
+                .arg("-n")
+                .arg(&app)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to relaunch Blick.app: {e}"))?;
+            Ok(())
+        }
+        #[cfg(target_os = "windows")]
+        InstallTarget::WindowsPortable(exe) => {
+            Command::new(&exe)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .map_err(|e| format!("failed to relaunch blick.exe: {e}"))?;
+            Ok(())
+        }
+    }
+}
+
+/// Open a validated GitHub release URL in the default browser.
+pub fn open_release_url(url: &str, cx: &mut gpui::App) {
+    if validate_https_url(url).is_ok() {
+        cx.open_url(url);
+    }
+}
+
+#[derive(Default)]
+struct FeedCache {
+    etag: Option<String>,
+    releases: Vec<ReleaseInfo>,
+}
+
+fn feed_cache() -> &'static Mutex<FeedCache> {
+    static CACHE: OnceLock<Mutex<FeedCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(FeedCache::default()))
+}
+
+fn http_agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(60)))
+        .http_status_as_error(false)
+        .user_agent(format!("Blick/{}", current_semver()))
+        .build()
+        .into()
+}
+
+fn validate_https_url(url: &str) -> Result<(), String> {
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| format!("refusing non-HTTPS update URL: {url}"))?;
+    let host = rest
+        .split(['/', ':', '?'])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if ALLOWED_HOSTS.contains(&host.as_str()) {
+        Ok(())
+    } else {
+        Err(format!("refusing untrusted update host `{host}`"))
+    }
+}
+
+enum HttpBody {
+    NotModified,
+    Ok {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+    },
+}
+
+fn http_get_bytes(
+    agent: &ureq::Agent,
+    url: &str,
+    etag: Option<&str>,
+    max_bytes: usize,
+    mut on_progress: impl FnMut(usize, Option<usize>),
+) -> Result<HttpBody, String> {
+    validate_https_url(url)?;
+    let mut req = agent
+        .get(url)
+        .header("Accept", "application/vnd.github+json");
+    if let Some(tag) = etag {
+        req = req.header("If-None-Match", tag);
+    }
+
+    let mut resp = req
+        .call()
+        .map_err(|e| format!("network error contacting GitHub Releases: {e}"))?;
+
+    let status = resp.status().as_u16();
+    if status == 304 {
+        return Ok(HttpBody::NotModified);
+    }
+    if !(200..300).contains(&status) {
+        return Err(format!("GitHub Releases returned HTTP {status}"));
+    }
+
+    let new_etag = resp
+        .headers()
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .filter(|s| s.len() <= MAX_ETAG_BYTES)
+        .map(ToString::to_string);
+
+    let total_len = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+    if let Some(total) = total_len
+        && total > max_bytes
+    {
+        return Err(format!("download size ({total} bytes) exceeds limit"));
+    }
+
+    let mut reader = resp.body_mut().as_reader();
+    let mut out = Vec::with_capacity(total_len.unwrap_or(16 * 1024).min(max_bytes));
+    let mut buf = [0u8; 32 * 1024];
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading update stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len() + n > max_bytes {
+            return Err("update payload exceeded maximum allowed size".to_string());
+        }
+        out.extend_from_slice(&buf[..n]);
+        on_progress(out.len(), total_len);
+    }
+    Ok(HttpBody::Ok {
+        bytes: out,
+        etag: new_etag,
+    })
+}
+
+/// Select the best candidate release for `channel`.
+pub fn select_release_for_channel(
+    releases: &[ReleaseInfo],
+    channel: UpdateChannel,
+) -> Option<ReleaseInfo> {
+    let stable = releases
+        .iter()
+        .filter(|r| !r.draft && !r.prerelease && parse_semver_tag(&r.tag_name).is_some())
+        .max_by_key(|r| semver_tuple(&r.asset_version()))
+        .cloned();
+
+    if channel == UpdateChannel::Stable {
+        return stable;
+    }
+
+    let nightlies: Vec<&ReleaseInfo> = releases
+        .iter()
+        .filter(|r| !r.draft && r.is_nightly())
+        .collect();
+    if !nightlies.is_empty() {
+        return nightlies
+            .into_iter()
+            .filter_map(|r| {
+                let (order, _) = parse_nightly_tag(&r.tag_name, &r.target_commitish)?;
+                Some((order, r))
+            })
+            .max_by(|(a, _), (b, _)| a.cmp(b))
+            .map(|(_, r)| r.clone());
+    }
+    stable
+}
+
+/// Query GitHub Releases for an update on `channel`.
+pub fn check_for_update(channel: UpdateChannel) -> Result<Option<ReleaseInfo>, String> {
+    let agent = http_agent();
+    let url = format!("https://api.github.com/repos/{REPOSITORY}/releases?per_page=30");
+    let cached_etag = feed_cache().lock().ok().and_then(|c| c.etag.clone());
+
+    let releases = match http_get_bytes(&agent, &url, cached_etag.as_deref(), MAX_FEED_BYTES, |_, _| {})? {
+        HttpBody::NotModified => feed_cache()
+            .lock()
+            .map_err(|_| "feed cache poisoned".to_string())?
+            .releases
+            .clone(),
+        HttpBody::Ok {
+            bytes: body,
+            etag: new_etag,
+        } => {
+            let parsed: Vec<ReleaseInfo> = serde_json::from_slice(&body)
+                .map_err(|e| format!("failed to parse GitHub Releases JSON: {e}"))?;
+            if let Ok(mut cache) = feed_cache().lock() {
+                cache.etag = new_etag;
+                cache.releases = parsed.clone();
+            }
+            parsed
+        }
+    };
+
+    let candidate = select_release_for_channel(&releases, channel);
+    let running_semver = current_semver();
+    let running_nightly = current_nightly_commit();
+    Ok(candidate.filter(|r| r.is_update_for(running_semver, running_nightly, channel)))
+}
+
+/// Parse `SHA256SUMS.txt` (`<64-hex>  <filename>`) and return the expected lowercase hex digest.
+pub fn parse_sha256_for_asset(sums_text: &str, asset_name: &str) -> Result<String, String> {
+    for raw_line in sums_text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(hash), Some(file)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if file.trim_start_matches('*') == asset_name {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(format!("malformed SHA-256 digest for {asset_name}"));
+            }
+            return Ok(hash.to_ascii_lowercase());
+        }
+    }
+    Err(format!("SHA256SUMS.txt does not list {asset_name}"))
+}
+
+/// Parse `# blick-meta: channel=nightly seq=<u64>` from `SHA256SUMS.txt`.
+pub fn parse_nightly_seq(sums_text: &str) -> Option<u64> {
+    for raw_line in sums_text.lines() {
+        let Some(rest) = raw_line.trim().strip_prefix("# blick-meta:") else {
+            continue;
+        };
+        let mut is_nightly = false;
+        let mut seq = None;
+        for token in rest.split_whitespace() {
+            if token == "channel=nightly" {
+                is_nightly = true;
+            } else if let Some(v) = token.strip_prefix("seq=") {
+                seq = v.parse::<u64>().ok().filter(|&n| n > 0);
+            }
+        }
+        if is_nightly {
+            return seq;
+        }
+    }
+    None
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Download `release`, verify SHA-256 + anti-rollback metadata, and install in place.
+pub fn download_and_install(
+    release: &ReleaseInfo,
+    target: &InstallTarget,
+    mut on_progress: impl FnMut(f32),
+) -> Result<(), String> {
+    let asset_name = target.asset_name(release);
+    let pkg_asset = release
+        .find_asset(&asset_name)
+        .ok_or_else(|| format!("release {} does not contain {asset_name}", release.tag_name))?;
+    let sums_asset = release
+        .find_asset("SHA256SUMS.txt")
+        .ok_or_else(|| format!("release {} is missing SHA256SUMS.txt", release.tag_name))?;
+
+    let agent = http_agent();
+    on_progress(0.03);
+
+    let HttpBody::Ok {
+        bytes: sums_bytes, ..
+    } = http_get_bytes(
+        &agent,
+        &sums_asset.browser_download_url,
+        None,
+        MAX_SUMS_BYTES,
+        |_, _| {},
+    )?
+    else {
+        return Err("unexpected empty SHA256SUMS.txt response".to_string());
+    };
+    let sums_text =
+        std::str::from_utf8(&sums_bytes).map_err(|_| "SHA256SUMS.txt is not UTF-8".to_string())?;
+
+    // Enforce anti-rollback on nightly builds when running a sequenced CI nightly.
+    if release.is_nightly()
+        && let (Some(running_seq), Some(avail_seq)) =
+            (current_nightly_build_seq(), parse_nightly_seq(sums_text))
+        && avail_seq <= running_seq
+    {
+        return Err(format!(
+            "refusing nightly rollback (build seq {avail_seq} <= running {running_seq})"
+        ));
+    }
+
+    let expected_hash = parse_sha256_for_asset(sums_text, &asset_name)?;
+    let HttpBody::Ok {
+        bytes: pkg_bytes, ..
+    } = http_get_bytes(
+        &agent,
+        &pkg_asset.browser_download_url,
+        None,
+        MAX_PACKAGE_BYTES,
+        |done, total| {
+            let pct = match total {
+                Some(t) if t > 0 => 0.05 + 0.85 * (done as f32 / t as f32).clamp(0.0, 1.0),
+                _ => 0.30,
+            };
+            on_progress(pct);
+        },
+    )?
+    else {
+        return Err("unexpected empty package response".to_string());
+    };
+
+    on_progress(0.92);
+    let actual_hash = sha256_hex(&pkg_bytes);
+    if actual_hash != expected_hash {
+        return Err(format!(
+            "SHA-256 mismatch for {asset_name} (expected {expected_hash}, got {actual_hash})"
+        ));
+    }
+
+    on_progress(0.96);
+    target.install_verified_package(release, &pkg_bytes)?;
+    on_progress(1.0);
+    Ok(())
+}
+
+fn sibling_hidden(path: &Path, suffix: &str) -> Result<PathBuf, String> {
+    let name = path.file_name().ok_or("path has no filename")?;
+    let parent = path.parent().ok_or("path has no parent directory")?;
+    Ok(parent.join(format!(".{}.{suffix}", name.to_string_lossy())))
+}
+
+#[cfg(target_os = "windows")]
+fn can_write_dir(dir: &Path) -> bool {
+    let probe = dir.join(format!(".blick-update-probe-{}", std::process::id()));
+    match OpenOptions::new().write(true).create_new(true).open(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
+    }
+    let _ = fs::remove_file(path);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed creating {}: {e}", path.display()))?;
+    file.write_all(bytes)
+        .map_err(|e| format!("failed writing {}: {e}", path.display()))?;
+    let _ = file.sync_all();
+    Ok(())
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn plist_string_value(xml: &str, key: &str) -> Option<String> {
+    let mut depth: usize = 0;
+    let mut pos: usize = 0;
+    let mut want_val = false;
+    while pos < xml.len() {
+        let rel = xml[pos..].find('<')?;
+        let tag_start = pos + rel;
+        let rel_end = xml[tag_start..].find('>')?;
+        let tag_end = tag_start + rel_end + 1;
+        let tag = xml[tag_start..tag_end].trim();
+        pos = tag_end;
+        if tag.starts_with("<!--") {
+            continue;
+        }
+        if tag == "<dict>" {
+            depth += 1;
+            want_val = false;
+        } else if tag == "</dict>" {
+            depth = depth.saturating_sub(1);
+            want_val = false;
+        } else if depth == 1 && tag == "<key>" {
+            let close = xml[pos..].find("</key>")?;
+            let found = xml[pos..pos + close].trim();
+            pos += close + "</key>".len();
+            want_val = found == key;
+        } else if depth == 1 && want_val {
+            if tag == "<string>" {
+                let close = xml[pos..].find("</string>")?;
+                let val = xml[pos..pos + close].trim();
+                return (!val.is_empty()).then(|| val.to_string());
+            }
+            want_val = false;
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn validate_mac_app_zip(zip_bytes: &[u8]) -> Result<(), String> {
+    const MAX_ENTRIES: usize = 512;
+    const MAX_UNCOMPRESSED: u64 = 512 * 1024 * 1024;
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("invalid macOS update zip archive: {e}"))?;
+    if archive.is_empty() || archive.len() > MAX_ENTRIES {
+        return Err(format!("unexpected zip entry count: {}", archive.len()));
+    }
+    let mut total: u64 = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("corrupt zip entry: {e}"))?;
+        if entry.is_symlink() {
+            return Err("refusing symlink inside update zip".to_string());
+        }
+        let Some(enclosed) = entry.enclosed_name() else {
+            return Err("refusing unsafe path inside update zip".to_string());
+        };
+        if enclosed.components().next()
+            != Some(std::path::Component::Normal(std::ffi::OsStr::new("Blick.app")))
+        {
+            return Err("refusing zip entry outside Blick.app/".to_string());
+        }
+        total = total.saturating_add(entry.size());
+        if total > MAX_UNCOMPRESSED {
+            return Err("update archive exceeds 512 MiB limit".to_string());
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Result<(), String> {
+    validate_mac_app_zip(zip_bytes)?;
+
+    let nonce = format!("update-{}-{}", std::process::id(), uuid::Uuid::new_v4().simple());
+    let staging = sibling_hidden(app, &nonce)?;
+    let old = sibling_hidden(app, &format!("old-{nonce}"))?;
+    let archive = sibling_hidden(app, &format!("{nonce}.zip"))?;
+
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&old);
+    let _ = fs::remove_file(&archive);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&staging)
+            .map_err(|e| format!("failed creating update staging dir: {e}"))?;
+    }
+
+    write_private_file(&archive, zip_bytes)?;
+
+    let unpack = Command::new("/usr/bin/ditto")
+        .args(["-x", "-k"])
+        .arg(&archive)
+        .arg(&staging)
+        .status()
+        .map_err(|e| format!("failed running ditto: {e}"))?;
+    let _ = fs::remove_file(&archive);
+    if !unpack.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("ditto failed to unpack update ({unpack})"));
+    }
+
+    let new_app = staging.join("Blick.app");
+    if !new_app.is_dir() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("update archive did not contain Blick.app".to_string());
+    }
+
+    let verify = Command::new("/usr/bin/codesign")
+        .args(["--verify", "--deep", "--strict"])
+        .arg(&new_app)
+        .status()
+        .map_err(|e| format!("codesign verify failed: {e}"))?;
+    if !verify.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("updated Blick.app failed codesign verification".to_string());
+    }
+
+    // Verify Info.plist bundle identity.
+    let plist_path = new_app.join("Contents").join("Info.plist");
+    let plist_out = Command::new("/usr/bin/plutil")
+        .args(["-convert", "xml1", "-o", "-"])
+        .arg(&plist_path)
+        .output()
+        .map_err(|e| format!("plutil failed: {e}"))?;
+    if !plist_out.status.success() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("failed reading updated Info.plist".to_string());
+    }
+    let xml = String::from_utf8(plist_out.stdout).map_err(|_| "Info.plist not UTF-8".to_string())?;
+    let bid = plist_string_value(&xml, "CFBundleIdentifier").unwrap_or_default();
+    if bid != EXPECTED_BUNDLE_ID {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("unexpected CFBundleIdentifier `{bid}`"));
+    }
+    if release.is_nightly()
+        && let (Some(expected), Some(actual)) = (
+            release.nightly_short_sha(),
+            plist_string_value(&xml, "BlickNightlyCommit").and_then(|s| short_sha(&s)),
+        )
+        && actual != expected
+    {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!(
+            "nightly commit mismatch (expected {expected}, got {actual})"
+        ));
+    }
+
+    // Remove quarantine attribute on the freshly extracted bundle so macOS launches smoothly.
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(&new_app)
+        .status();
+
+    fs::rename(app, &old).map_err(|e| format!("failed moving current Blick.app aside: {e}"))?;
+    if let Err(err) = fs::rename(&new_app, app) {
+        let _ = fs::rename(&old, app);
+        let _ = fs::remove_dir_all(&staging);
+        return Err(format!("failed installing updated Blick.app: {err}"));
+    }
+    let _ = fs::remove_dir_all(&staging);
+    let _ = fs::remove_dir_all(&old);
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<(), String> {
+    const ALLOWLIST: &[&str] = &["blick.exe", "README.md", "LICENSE"];
+    let dir = exe.parent().ok_or("executable has no parent directory")?;
+    let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
+        .map_err(|e| format!("invalid Windows update zip: {e}"))?;
+
+    let mut extracted: Vec<(&'static str, Vec<u8>)> = Vec::new();
+    let mut total_bytes: usize = 0;
+    for i in 0..archive.len() {
+        let entry = archive
+            .by_index(i)
+            .map_err(|e| format!("corrupt zip entry: {e}"))?;
+        if entry.is_dir() {
+            continue;
+        }
+        if entry.is_symlink() {
+            return Err("refusing symlink in Windows update archive".to_string());
+        }
+        let raw_name = entry.name().to_string();
+        let Some(&allowed) = ALLOWLIST
+            .iter()
+            .find(|&&ok| ok.eq_ignore_ascii_case(&raw_name))
+        else {
+            continue;
+        };
+        let remaining = MAX_PACKAGE_BYTES.saturating_sub(total_bytes);
+        let mut buf = Vec::new();
+        entry
+            .take((remaining + 1) as u64)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("failed reading {allowed}: {e}"))?;
+        if buf.len() > remaining {
+            return Err("Windows update archive exceeded size limit".to_string());
+        }
+        total_bytes = total_bytes.saturating_add(buf.len());
+        extracted.push((allowed, buf));
+    }
+
+    if !extracted.iter().any(|(name, _)| *name == "blick.exe") {
+        return Err("Windows update archive did not contain blick.exe".to_string());
+    }
+
+    let old_exe = sibling_hidden(exe, "old")?;
+    let _ = fs::remove_file(&old_exe);
+
+    for (name, data) in &extracted {
+        let dest = dir.join(name);
+        let tmp = dir.join(format!(".{name}.new"));
+        write_private_file(&tmp, data)?;
+        if *name == "blick.exe" {
+            fs::rename(exe, &old_exe)
+                .map_err(|e| format!("failed moving running blick.exe aside: {e}"))?;
+            if let Err(err) = fs::rename(&tmp, &dest) {
+                let _ = fs::rename(&old_exe, exe);
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("failed placing updated blick.exe: {err}"));
+            }
+        } else {
+            let _ = fs::remove_file(&dest);
+            fs::rename(&tmp, &dest)
+                .map_err(|e| format!("failed placing {name}: {e}"))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_nightly_tag_and_compares_channels() {
+        let (order, sha) = parse_nightly_tag("nightly-20261225-214443-3f9f582", "").unwrap();
+        assert_eq!(order, "1-20261225-214443");
+        assert_eq!(sha, "3f9f582");
+
+        let rel = ReleaseInfo {
+            tag_name: "nightly-20261225-214443-3f9f582".to_string(),
+            target_commitish: "3f9f5829caf5".to_string(),
+            draft: false,
+            prerelease: true,
+            html_url: "https://github.com/alexvikman/blick/releases/tag/nightly-20261225-214443-3f9f582".to_string(),
+            assets: Vec::new(),
+        };
+        assert!(rel.is_update_for("0.1.0", Some("0c11c0a"), UpdateChannel::Nightly));
+        assert!(!rel.is_update_for("0.1.0", Some("3f9f582"), UpdateChannel::Nightly));
+        assert!(!rel.is_update_for("0.1.0", Some("0c11c0a"), UpdateChannel::Stable));
+    }
+
+    #[test]
+    fn parses_sha256_sums_and_nightly_seq_meta() {
+        let sums = "# blick-meta: channel=nightly seq=42\n0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef  Blick-nightly-3f9f582-macos-arm64.app.zip\n";
+        assert_eq!(parse_nightly_seq(sums), Some(42));
+        assert_eq!(
+            parse_sha256_for_asset(sums, "Blick-nightly-3f9f582-macos-arm64.app.zip").unwrap(),
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn parses_top_level_plist_values_only() {
+        let xml = r#"<plist><dict>
+            <key>CFBundleIdentifier</key>
+            <string>io.github.alexvikman.blick</string>
+            <key>BlickNightlyCommit</key>
+            <string>3f9f582</string>
+        </dict></plist>"#;
+        assert_eq!(
+            plist_string_value(xml, "CFBundleIdentifier").as_deref(),
+            Some("io.github.alexvikman.blick")
+        );
+        assert_eq!(
+            plist_string_value(xml, "BlickNightlyCommit").as_deref(),
+            Some("3f9f582")
+        );
+    }
+}

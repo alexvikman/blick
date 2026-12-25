@@ -96,6 +96,7 @@ jobs:
       - name: Build Blick.app, DMG installer, and app archive
         env:
           BLICK_NIGHTLY_COMMIT: ${{ github.sha }}
+          BLICK_NIGHTLY_BUILD_SEQ: ${{ github.run_number }}
         run: |
           short="$(printf '%s' "$BLICK_NIGHTLY_COMMIT" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
           mkdir -p nightly-artifacts
@@ -141,6 +142,7 @@ jobs:
         shell: pwsh
         env:
           BLICK_NIGHTLY_COMMIT: ${{ github.sha }}
+          BLICK_NIGHTLY_BUILD_SEQ: ${{ github.run_number }}
         run: |
           $Short = $env:BLICK_NIGHTLY_COMMIT.Substring(0, 7).ToLowerInvariant()
           New-Item -ItemType Directory -Force -Path nightly-artifacts | Out-Null

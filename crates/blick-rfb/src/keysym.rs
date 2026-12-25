@@ -84,7 +84,7 @@ impl ModifierState {
             events.push((x11::CONTROL_L, next.control));
         }
         if prev.alt != next.alt {
-            events.push((x11::ALT_L, next.alt));
+            events.push((x11::META_L, next.alt));
         }
         if prev.super_key != next.super_key {
             events.push((x11::SUPER_L, next.super_key));

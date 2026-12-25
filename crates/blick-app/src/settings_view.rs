@@ -10,6 +10,9 @@ use gpui::{
 
 use crate::text_input::TextField;
 use crate::theme::Theme;
+use crate::updater::{
+    UpdateChannel, UpdateState, can_self_install, current_version_label, open_release_url,
+};
 
 /// Events emitted from [`SettingsView`] to the owning [`Workspace`].
 #[derive(Debug, Clone)]
@@ -18,6 +21,9 @@ pub enum SettingsEvent {
     VaultPathChanged(PathBuf),
     RequestVaultUnlockOrSetup,
     RequestVaultLock,
+    CheckUpdates(UpdateChannel),
+    InstallUpdate(UpdateChannel),
+    RestartToApplyUpdate,
 }
 
 pub struct SettingsView {
@@ -28,6 +34,7 @@ pub struct SettingsView {
     vault_exists: bool,
     vault_dir_field: TextField,
     editing_vault_dir: bool,
+    update_state: UpdateState,
     status_note: Option<String>,
 }
 
@@ -44,6 +51,7 @@ impl SettingsView {
         config: LocalAppConfig,
         vault_exists: bool,
         vault_unlocked: bool,
+        update_state: UpdateState,
         theme: Theme,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -56,6 +64,7 @@ impl SettingsView {
             vault_exists,
             vault_dir_field: TextField::with_text(vault_str, false),
             editing_vault_dir: false,
+            update_state,
             status_note: None,
         }
     }
@@ -65,13 +74,20 @@ impl SettingsView {
         config: LocalAppConfig,
         vault_exists: bool,
         vault_unlocked: bool,
+        update_state: UpdateState,
         theme: Theme,
         cx: &mut Context<Self>,
     ) {
         self.config = config;
         self.vault_exists = vault_exists;
         self.vault_unlocked = vault_unlocked;
+        self.update_state = update_state;
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_update_state(&mut self, state: UpdateState, cx: &mut Context<Self>) {
+        self.update_state = state;
         cx.notify();
     }
 
@@ -109,6 +125,292 @@ impl SettingsView {
             }
         }
     }
+    fn render_updates_card(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let selected_channel = UpdateChannel::from_name(&self.config.update_channel);
+        let version_label = current_version_label();
+        let self_install = can_self_install();
+
+        let status_row = match &self.update_state {
+            UpdateState::Idle => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.text_secondary)
+                        .child("Check GitHub Releases for a newer Stable or Nightly build."),
+                )
+                .child(choice_chip(
+                    "updates-check-btn",
+                    "Check for Updates",
+                    true,
+                    theme,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.emit(SettingsEvent::CheckUpdates(selected_channel));
+                    }),
+                ))
+                .into_any_element(),
+            UpdateState::Checking => div()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .child(SharedString::from(format!(
+                    "Checking GitHub Releases ({} channel)…",
+                    selected_channel.label()
+                )))
+                .into_any_element(),
+            UpdateState::UpToDate { checked_channel } => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .w(px(7.0))
+                                .h(px(7.0))
+                                .rounded_full()
+                                .bg(theme.status_connected),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(format!(
+                                    "You are up to date on the {} channel.",
+                                    checked_channel.label()
+                                ))),
+                        ),
+                )
+                .child(choice_chip(
+                    "updates-recheck-btn",
+                    "Check Again",
+                    false,
+                    theme,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.emit(SettingsEvent::CheckUpdates(selected_channel));
+                    }),
+                ))
+                .into_any_element(),
+            UpdateState::Available { release, .. } => {
+                let rel_ver = release.display_version();
+                let rel_tag = release.tag_name.clone();
+                let rel_url = release.html_url.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.accent)
+                                    .child(SharedString::from(format!(
+                                        "Update available: {rel_ver}"
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(format!(
+                                        "Tag {rel_tag} · SHA-256 verified"
+                                    ))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(choice_chip(
+                                "updates-release-notes",
+                                "Release Notes",
+                                false,
+                                theme,
+                                cx.listener(move |_, _, _, cx| {
+                                    open_release_url(&rel_url, cx);
+                                }),
+                            ))
+                            .child(choice_chip(
+                                "updates-install-btn",
+                                if self_install {
+                                    "Update & Restart"
+                                } else {
+                                    "Download Release"
+                                },
+                                true,
+                                theme,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.emit(SettingsEvent::InstallUpdate(selected_channel));
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Downloading { release, progress } => {
+                let pct = (*progress * 100.0).clamp(0.0, 100.0);
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_size(px(12.0))
+                            .child(
+                                div()
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(format!(
+                                        "Downloading {} & verifying SHA-256…",
+                                        release.display_version()
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .text_color(theme.accent)
+                                    .child(SharedString::from(format!("{pct:.0}%"))),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.0))
+                            .rounded(px(3.0))
+                            .bg(theme.input_bg)
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative((pct / 100.0).clamp(0.02, 1.0)))
+                                    .bg(theme.accent),
+                            ),
+                    )
+                    .into_any_element()
+            }
+            UpdateState::Installed { release } => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(theme.status_connected)
+                        .child(SharedString::from(format!(
+                            "Installed {} — restart Blick to apply.",
+                            release.display_version()
+                        ))),
+                )
+                .child(choice_chip(
+                    "updates-restart-btn",
+                    "Restart Now",
+                    true,
+                    theme,
+                    cx.listener(|_, _, _, cx| {
+                        cx.emit(SettingsEvent::RestartToApplyUpdate);
+                    }),
+                ))
+                .into_any_element(),
+            UpdateState::Error(msg) => div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(12.0))
+                        .text_color(theme.status_error)
+                        .child(SharedString::from(msg.clone())),
+                )
+                .child(choice_chip(
+                    "updates-retry-btn",
+                    "Retry",
+                    false,
+                    theme,
+                    cx.listener(move |_, _, _, cx| {
+                        cx.emit(SettingsEvent::CheckUpdates(selected_channel));
+                    }),
+                ))
+                .into_any_element(),
+        };
+
+        section_card(theme, "Updates")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(format!(
+                                        "Current version: {version_label}"
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(if self_install {
+                                        "In-app updates enabled (SHA-256 verified)"
+                                    } else {
+                                        "Development binary (updates open GitHub Releases)"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(6.0))
+                            .child(choice_chip(
+                                "chan-nightly",
+                                "Nightly",
+                                selected_channel == UpdateChannel::Nightly,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.config.update_channel =
+                                        UpdateChannel::Nightly.as_str().to_string();
+                                    this.emit_save(cx);
+                                    cx.emit(SettingsEvent::CheckUpdates(UpdateChannel::Nightly));
+                                }),
+                            ))
+                            .child(choice_chip(
+                                "chan-stable",
+                                "Stable",
+                                selected_channel == UpdateChannel::Stable,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.config.update_channel =
+                                        UpdateChannel::Stable.as_str().to_string();
+                                    this.emit_save(cx);
+                                    cx.emit(SettingsEvent::CheckUpdates(UpdateChannel::Stable));
+                                }),
+                            )),
+                    ),
+            )
+            .child(status_row)
+    }
 }
 
 impl Render for SettingsView {
@@ -118,6 +420,7 @@ impl Render for SettingsView {
         div()
             .id("settings-root")
             .size_full()
+            .overflow_y_scroll()
             .bg(theme.surface_bg)
             .p(px(28.0))
             .flex()
@@ -138,6 +441,8 @@ impl Render for SettingsView {
                             .text_color(theme.text_primary)
                             .child("Settings"),
                     )
+                    // Updates card
+                    .child(self.render_updates_card(cx))
                     // Vault & Sync card
                     .child(
                         section_card(theme, "Vault & Cross-Device Sync")

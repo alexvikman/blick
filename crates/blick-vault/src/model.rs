@@ -284,6 +284,7 @@ pub struct LocalAppConfig {
     pub sync_clipboard: bool,
     pub sidebar_open: bool,
     pub use_keychain_unlock: bool,
+    pub update_channel: String,
     pub recent_hosts: Vec<RecentHost>,
 }
 
@@ -298,6 +299,7 @@ impl Default for LocalAppConfig {
             sync_clipboard: true,
             sidebar_open: true,
             use_keychain_unlock: true,
+            update_channel: "nightly".to_string(),
             recent_hosts: Vec::new(),
         }
     }
