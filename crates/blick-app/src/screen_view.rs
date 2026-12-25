@@ -1674,9 +1674,6 @@ impl Element for ScreenCanvasElement {
                             }
                         }
 
-                        if let Some(cur) = delta.cursor {
-                            upload_cursor_if_changed(view, cur, window);
-                        }
                         session.profiler().frame_presented(
                             cur_gen,
                             0,
@@ -1685,6 +1682,9 @@ impl Element for ScreenCanvasElement {
                             delta.fb_width,
                             delta.fb_height,
                         );
+                        if let Some(cur) = delta.cursor {
+                            upload_cursor_if_changed(view, cur, window);
+                        }
                     }
                 }
             }
