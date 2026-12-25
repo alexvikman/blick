@@ -68,7 +68,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Lint shell scripts
-        run: shellcheck scripts/*.sh
+        run: shellcheck ci/*.sh scripts/*.sh
 
   nightly-macos:
     name: Nightly build (macOS)

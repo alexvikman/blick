@@ -5,6 +5,7 @@
 
 mod actions;
 mod command_palette;
+mod file_transfer;
 mod host_editor;
 mod observe_grid;
 mod quick_connect;
@@ -12,20 +13,24 @@ mod screen_view;
 mod settings_view;
 mod text_input;
 mod theme;
+mod url_handler;
 mod vault_modal;
 mod workspace;
 
+use blick_net::SshConnectConfig;
 use blick_rfb::ConnectionConfig;
 use gpui::{
     App, Bounds, Menu, MenuItem, QuitMode, TitlebarOptions, WindowBounds, WindowOptions, point,
     prelude::*, px, size,
 };
+use tracing::warn;
 
 use crate::actions::{
     AddHost, CloseTab, CloseWindow, LockVault, NewWindow, NextTab, OpenCommandPalette,
     OpenObserveGrid, OpenSettings, PopOutSession, PrevTab, QuickConnect, Quit, ToggleFullScreen,
     ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleSidebar, ToggleTheme,
 };
+use crate::url_handler::{BlickUrlAction, parse_blick_url};
 use crate::workspace::Workspace;
 
 fn main() {
@@ -36,9 +41,37 @@ fn main() {
         )
         .init();
 
-    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    // Optional initial `blick://` URL passed on the CLI
+    let initial_url_action: Option<BlickUrlAction> = std::env::args()
+        .skip(1)
+        .find(|a| a.starts_with("blick://"))
+        .and_then(|raw| match parse_blick_url(&raw) {
+            Ok(act) => Some(act),
+            Err(err) => {
+                warn!(url = %raw, %err, "Ignoring invalid CLI blick:// URL");
+                None
+            }
+        });
 
-    app.run(|cx: &mut App| {
+    let (url_tx, mut url_rx) = tokio::sync::mpsc::unbounded_channel::<BlickUrlAction>();
+    if let Some(act) = initial_url_action {
+        let _ = url_tx.send(act);
+    }
+
+    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    let url_tx_open = url_tx.clone();
+    app.on_open_urls(move |urls| {
+        for raw in urls {
+            match parse_blick_url(&raw) {
+                Ok(act) => {
+                    let _ = url_tx_open.send(act);
+                }
+                Err(err) => warn!(url = %raw, %err, "Ignoring invalid blick:// URL"),
+            }
+        }
+    });
+
+    app.run(move |cx: &mut App| {
         actions::bind_default_keys(cx);
         configure_menus(cx);
 
@@ -59,6 +92,30 @@ fn main() {
 
         open_main_window(cx);
         cx.activate(true);
+
+        // Dispatch incoming `blick://` URL actions into the active workspace window.
+        cx.spawn(async move |cx| {
+            while let Some(action) = url_rx.recv().await {
+                cx.update(|cx| {
+                    let target = cx
+                        .active_window()
+                        .and_then(|w| w.downcast::<Workspace>())
+                        .or_else(|| {
+                            cx.windows()
+                                .into_iter()
+                                .find_map(|w| w.downcast::<Workspace>())
+                        });
+                    if let Some(handle) = target {
+                        let _ = handle.update(cx, |ws, window, cx| {
+                            cx.activate(true);
+                            window.activate_window();
+                            ws.handle_url_action(action, window, cx);
+                        });
+                    }
+                });
+            }
+        })
+        .detach();
     });
 }
 
@@ -86,7 +143,11 @@ pub fn open_main_window(cx: &mut App) {
 }
 
 /// Open a dedicated standalone window for a single remote Mac session (Pop Out / New Window).
-pub fn open_session_window(cx: &mut App, config: ConnectionConfig) {
+pub fn open_session_window(
+    cx: &mut App,
+    config: ConnectionConfig,
+    ssh_tunnel: Option<SshConnectConfig>,
+) {
     let title = config.host.clone();
     let bounds = Bounds::centered(None, size(px(1280.0), px(820.0)), cx);
     let options = WindowOptions {
@@ -105,7 +166,8 @@ pub fn open_session_window(cx: &mut App, config: ConnectionConfig) {
 
     cx.open_window(options, move |window, cx| {
         let cfg = config.clone();
-        cx.new(|cx| Workspace::new_standalone(cfg, window, cx))
+        let ssh = ssh_tunnel.clone();
+        cx.new(|cx| Workspace::new_standalone(cfg, ssh, window, cx))
     })
     .detach_and_log_err(cx);
 }

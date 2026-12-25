@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
     ConnectionConfig, ModifierState, QualityProfile, RemoteScreen, RfbEvent, RfbSession,
     SessionStats, gpui_key_to_keysym, x11,
@@ -22,6 +23,10 @@ use crate::theme::Theme;
 #[derive(Debug, Clone)]
 pub enum ScreenViewEvent {
     TitleChanged(String),
+    OpenFileTransfer {
+        host_label: String,
+        ssh: SshConnectConfig,
+    },
     PopOutRequested,
     CloseRequested,
 }
@@ -55,6 +60,8 @@ struct CursorTexture {
 /// Active remote Mac screen session view.
 pub struct ScreenView {
     config: ConnectionConfig,
+    ssh_tunnel_cfg: Option<SshConnectConfig>,
+    _ssh_tunnel: Option<SshTunnel>,
     session: Option<RfbSession>,
     _event_task: Option<Task<()>>,
     focus_handle: FocusHandle,
@@ -102,6 +109,7 @@ impl ScreenView {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: ConnectionConfig,
+        ssh_tunnel_cfg: Option<SshConnectConfig>,
         scaling: ScalingMode,
         sync_clipboard: bool,
         windows_modifier_map: WindowsModifierMap,
@@ -125,6 +133,8 @@ impl ScreenView {
 
         let mut view = Self {
             config,
+            ssh_tunnel_cfg,
+            _ssh_tunnel: None,
             session: None,
             _event_task: None,
             focus_handle,
@@ -159,12 +169,12 @@ impl ScreenView {
         view
     }
 
-    /// Extract a clone of the connection config (e.g. when popping out to a separate window).
-    pub fn connection_config(&self) -> ConnectionConfig {
+    /// Extract a clone of the connection config + optional SSH tunnel config (for Pop Out).
+    pub fn connection_config(&self) -> (ConnectionConfig, Option<SshConnectConfig>) {
         let mut cfg = self.config.clone();
         cfg.quality = self.quality;
         cfg.observe_only = self.observe_only;
-        cfg
+        (cfg, self.ssh_tunnel_cfg.clone())
     }
 
     pub fn host_label(&self) -> String {
@@ -268,12 +278,13 @@ impl ScreenView {
         }
     }
 
-    /// Disconnect the active RFB session cleanly.
+    /// Disconnect the active RFB session and any encrypted SSH tunnel cleanly.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.release_all_modifiers();
         if let Some(session) = self.session.take() {
             session.disconnect();
         }
+        self._ssh_tunnel = None;
         self._event_task = None;
         self.state = ConnectionState::Disconnected;
         cx.notify();
@@ -292,6 +303,52 @@ impl ScreenView {
         cfg.quality = self.quality;
         cfg.observe_only = self.observe_only;
 
+        if let Some(ssh_cfg) = self.ssh_tunnel_cfg.clone() {
+            self.state = ConnectionState::Connecting(format!(
+                "Opening encrypted SSH tunnel via {}…",
+                ssh_cfg.host
+            ));
+            let target_host = if ssh_cfg.host.eq_ignore_ascii_case(&cfg.host) {
+                "127.0.0.1".to_string()
+            } else {
+                cfg.host.clone()
+            };
+            let target_port = cfg.port;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            net_runtime().spawn(async move {
+                let res = SshTunnel::start(ssh_cfg, target_host, target_port).await;
+                let _ = tx.send(res);
+            });
+            let task = cx.spawn(async move |weak, cx| {
+                let Ok(tunnel_res) = rx.await else {
+                    return;
+                };
+                cx.update(|cx| {
+                    let Some(entity) = weak.upgrade() else {
+                        return;
+                    };
+                    entity.update(cx, |this, cx| match tunnel_res {
+                        Ok(tunnel) => {
+                            let mut tunneled_cfg = cfg.clone();
+                            tunneled_cfg.host = "127.0.0.1".to_string();
+                            tunneled_cfg.port = tunnel.local_port();
+                            this._ssh_tunnel = Some(tunnel);
+                            this.start_rfb_direct(tunneled_cfg, cx);
+                        }
+                        Err(err) => {
+                            this.state = ConnectionState::Error(err.to_string());
+                            cx.notify();
+                        }
+                    });
+                });
+            });
+            self._event_task = Some(task);
+        } else {
+            self.start_rfb_direct(cfg, cx);
+        }
+    }
+
+    fn start_rfb_direct(&mut self, cfg: ConnectionConfig, cx: &mut Context<Self>) {
         let (session, mut event_rx) = RfbSession::connect(cfg);
         self.session = Some(session);
 
@@ -654,6 +711,18 @@ impl ScreenView {
                             .text_color(theme.text_primary)
                             .child(SharedString::from(self.desktop_name.clone())),
                     )
+                    .when(self.ssh_tunnel_cfg.is_some(), |el| {
+                        el.child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.accent_soft)
+                                .text_size(px(10.0))
+                                .text_color(theme.accent)
+                                .child("SSH"),
+                        )
+                    })
                     .child(
                         div()
                             .text_size(px(11.0))
@@ -730,6 +799,29 @@ impl ScreenView {
                         self.curtain_active,
                         theme,
                         cx.listener(|this, _, _, cx| this.toggle_curtain(cx)),
+                    ))
+                    .child(toolbar_pill(
+                        "open-files",
+                        "Files",
+                        false,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            let ssh = this.ssh_tunnel_cfg.clone().unwrap_or_else(|| {
+                                SshConnectConfig::new(
+                                    this.config.host.clone(),
+                                    22,
+                                    this.config
+                                        .username
+                                        .clone()
+                                        .unwrap_or_else(|| "root".to_string()),
+                                    this.config.password.clone(),
+                                )
+                            });
+                            cx.emit(ScreenViewEvent::OpenFileTransfer {
+                                host_label: this.desktop_name.clone(),
+                                ssh,
+                            });
+                        }),
                     ))
                     .child(toolbar_pill(
                         "send-clipboard",

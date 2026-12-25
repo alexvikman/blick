@@ -14,6 +14,7 @@ runtime-shaders = ["gpui_platform/runtime_shaders"]
 blick-net = { path = "../blick-net" }
 blick-rfb = { path = "../blick-rfb" }
 blick-vault = { path = "../blick-vault" }
+dirs.workspace = true
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 image.workspace = true

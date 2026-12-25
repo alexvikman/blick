@@ -1,20 +1,28 @@
-//! Networking helpers for Blick: Wake-on-LAN, mDNS/Bonjour LAN discovery, and SSH tunneling.
+//! Networking helpers for Blick: Wake-on-LAN, mDNS/Bonjour LAN discovery, SSH tunneling, and SFTP.
 
 #![forbid(unsafe_code)]
 
 pub mod discovery;
+pub mod sftp;
+pub mod ssh;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use thiserror::Error;
 
 pub use discovery::{DiscoveredMac, LanDiscovery};
+pub use sftp::{SftpClient, SftpEntry};
+pub use ssh::{SshConnectConfig, SshTunnel, net_runtime};
 
 /// Errors returned by networking utilities.
 #[derive(Debug, Error)]
 pub enum NetError {
     #[error("invalid MAC address `{0}` (expected 6 hex octets like aa:bb:cc:dd:ee:ff)")]
     InvalidMacAddress(String),
+    #[error("SSH error: {0}")]
+    Ssh(String),
+    #[error("SFTP error: {0}")]
+    Sftp(String),
     #[error("network I/O error: {0}")]
     Io(#[from] std::io::Error),
 }

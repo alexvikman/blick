@@ -7,7 +7,10 @@ repository.workspace = true
 publish = false
 
 [dependencies]
+dirs.workspace = true
 mdns-sd.workspace = true
+russh.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+zeroize.workspace = true

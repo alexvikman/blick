@@ -4,7 +4,9 @@
 
 use std::path::PathBuf;
 
-use blick_net::{DiscoveredMac, LanDiscovery, parse_mac_address, send_wol_packet};
+use blick_net::{
+    DiscoveredMac, LanDiscovery, SshConnectConfig, parse_mac_address, send_wol_packet,
+};
 use blick_rfb::{ConnectionConfig, QualityProfile};
 use blick_vault::{
     LocalAppConfig, MacHost, QualityPreset, RecentHost, VaultSnapshot, VaultStore, keychain,
@@ -23,12 +25,14 @@ use crate::actions::{
     ToggleSidebar, ToggleTheme,
 };
 use crate::command_palette::{CommandPalette, CommandPaletteEvent, PaletteAction};
+use crate::file_transfer::{FileTransferEvent, FileTransferModal};
 use crate::host_editor::{HostEditorEvent, HostEditorModal};
 use crate::observe_grid::{ObserveGridEvent, ObserveGridView};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::screen_view::{ConnectionState, ScreenView, ScreenViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::theme::Theme;
+use crate::url_handler::BlickUrlAction;
 use crate::vault_modal::{VaultModal, VaultModalEvent, VaultModalMode};
 
 struct SessionTab {
@@ -61,6 +65,10 @@ enum ActiveModal {
     },
     Vault {
         view: Entity<VaultModal>,
+        _sub: Subscription,
+    },
+    FileTransfer {
+        view: Entity<FileTransferModal>,
         _sub: Subscription,
     },
 }
@@ -144,6 +152,7 @@ impl Workspace {
 
     pub fn new_standalone(
         initial_conn: ConnectionConfig,
+        ssh_tunnel: Option<SshConnectConfig>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -172,8 +181,86 @@ impl Workspace {
             modal: None,
             toast: None,
         };
-        ws.open_session_tab(initial_conn, window, cx);
+        ws.open_session_tab(initial_conn, ssh_tunnel, window, cx);
         ws
+    }
+
+    /// Dispatch a parsed `blick://` automation URL into this workspace.
+    pub fn handle_url_action(
+        &mut self,
+        action: BlickUrlAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            BlickUrlAction::OpenObserveGrid => self.open_observe_grid(window, cx),
+            BlickUrlAction::Connect {
+                host,
+                port,
+                username,
+                observe_only,
+                new_window,
+            } => {
+                let _ = (observe_only, new_window);
+                self.open_quick_connect(Some(&host), Some(port), username.as_deref(), window, cx);
+            }
+            BlickUrlAction::SavedHost {
+                query,
+                use_vpn,
+                new_window,
+            } => {
+                let matched = self
+                    .vault_snapshot
+                    .hosts
+                    .iter()
+                    .find(|h| {
+                        h.id.to_string().eq_ignore_ascii_case(&query)
+                            || h.name.eq_ignore_ascii_case(&query)
+                            || h.hostname.eq_ignore_ascii_case(&query)
+                    })
+                    .cloned();
+                if let Some(host) = matched {
+                    if new_window {
+                        let (conn, ssh) = build_host_connection(&host, use_vpn, false);
+                        crate::open_session_window(cx, conn, ssh);
+                    } else {
+                        self.connect_saved_host(&host, use_vpn, false, window, cx);
+                    }
+                } else {
+                    self.toast = Some(format!(
+                        "No saved Mac matched `{query}` (unlock your vault first if locked)."
+                    ));
+                    cx.notify();
+                }
+            }
+        }
+    }
+
+    fn open_file_transfer(
+        &mut self,
+        host_label: String,
+        ssh: SshConnectConfig,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let modal =
+            cx.new(|cx| FileTransferModal::new(host_label, ssh, self.theme.clone(), window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _m, event: &FileTransferEvent, window, cx| match event {
+                FileTransferEvent::Close => {
+                    this.modal = None;
+                    this.focus_active_view(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.modal = Some(ActiveModal::FileTransfer {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
     }
 
     fn start_bonjour_discovery(&mut self, cx: &mut Context<Self>) {
@@ -279,14 +366,8 @@ impl Workspace {
                             .cloned()
                         {
                             if *pop_out {
-                                let mut conn = ConnectionConfig::new(
-                                    host.hostname.clone(),
-                                    host.port,
-                                    host.username.clone(),
-                                    host.password.clone(),
-                                );
-                                conn.quality = map_quality_preset(host.default_quality);
-                                crate::open_session_window(cx, conn);
+                                let (conn, ssh) = build_host_connection(&host, false, false);
+                                crate::open_session_window(cx, conn, ssh);
                             } else {
                                 this.connect_saved_host(&host, false, false, window, cx);
                             }
@@ -643,20 +724,11 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let addr = host.display_address(use_vpn).to_string();
-        let mut conn = ConnectionConfig::new(
-            addr.clone(),
-            host.port,
-            host.username.clone(),
-            host.password.clone(),
-        );
-        conn.quality = map_quality_preset(host.default_quality);
-        conn.observe_only = observe_only;
-
+        let (conn, ssh) = build_host_connection(host, use_vpn, observe_only);
         self.config
-            .record_recent(&addr, host.port, host.username.as_deref());
+            .record_recent(&conn.host, conn.port, conn.username.as_deref());
         let _ = self.config.save();
-        self.open_session_tab(conn, window, cx);
+        self.open_session_tab(conn, ssh, window, cx);
     }
 
     fn send_wol_for_host(&mut self, host: &MacHost, cx: &mut Context<Self>) {
@@ -705,9 +777,9 @@ impl Workspace {
                     let _ = this.config.save();
 
                     if *open_in_new_window {
-                        crate::open_session_window(cx, config.clone());
+                        crate::open_session_window(cx, config.clone(), None);
                     } else {
-                        this.open_session_tab(config.clone(), window, cx);
+                        this.open_session_tab(config.clone(), None, window, cx);
                     }
                     cx.notify();
                 }
@@ -728,6 +800,7 @@ impl Workspace {
     fn open_session_tab(
         &mut self,
         conn: ConnectionConfig,
+        ssh_tunnel: Option<SshConnectConfig>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -742,6 +815,7 @@ impl Workspace {
         let view = cx.new(|cx| {
             ScreenView::new(
                 conn,
+                ssh_tunnel,
                 scaling,
                 sync_clipboard,
                 win_map,
@@ -761,6 +835,9 @@ impl Workspace {
                         tab.title = new_title.clone();
                     }
                     cx.notify();
+                }
+                ScreenViewEvent::OpenFileTransfer { host_label, ssh } => {
+                    this.open_file_transfer(host_label.clone(), ssh.clone(), window, cx);
                 }
                 ScreenViewEvent::PopOutRequested => {
                     this.pop_out_tab(id, window, cx);
@@ -784,11 +861,11 @@ impl Workspace {
     fn pop_out_tab(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(pos) = self.tabs.iter().position(|t| t.id == id) {
             let tab = self.tabs.remove(pos);
-            let cfg = tab.view.update(cx, |v, cx| {
-                let cfg = v.connection_config();
+            let (cfg, ssh) = tab.view.update(cx, |v, cx| {
+                let pair = v.connection_config();
                 v.release_gpu_textures(window);
                 v.disconnect(cx);
-                cfg
+                pair
             });
             if self.active_tab == ActiveTab::Session(id) {
                 self.active_tab = self
@@ -797,7 +874,7 @@ impl Workspace {
                     .map(|t| ActiveTab::Session(t.id))
                     .unwrap_or(ActiveTab::Home);
             }
-            crate::open_session_window(cx, cfg);
+            crate::open_session_window(cx, cfg, ssh);
             cx.notify();
         }
     }
@@ -1968,6 +2045,7 @@ impl Render for Workspace {
             ActiveModal::CommandPalette { view, .. } => view.clone().into_any_element(),
             ActiveModal::HostEditor { view, .. } => view.clone().into_any_element(),
             ActiveModal::Vault { view, .. } => view.clone().into_any_element(),
+            ActiveModal::FileTransfer { view, .. } => view.clone().into_any_element(),
         });
 
         div()
@@ -2077,4 +2155,46 @@ fn map_quality_preset(preset: QualityPreset) -> QualityProfile {
         QualityPreset::VpnBalanced => QualityProfile::VpnBalanced,
         QualityPreset::LowBandwidth => QualityProfile::LowBandwidth,
     }
+}
+
+fn build_host_connection(
+    host: &MacHost,
+    use_vpn: bool,
+    observe_only: bool,
+) -> (ConnectionConfig, Option<SshConnectConfig>) {
+    let addr = host.display_address(use_vpn).to_string();
+    let mut conn = ConnectionConfig::new(
+        addr.clone(),
+        host.port,
+        host.username.clone(),
+        host.password.clone(),
+    );
+    conn.quality = map_quality_preset(host.default_quality);
+    conn.observe_only = observe_only;
+
+    let ssh = if host.use_ssh_tunnel {
+        let ssh_host = host
+            .ssh_host
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(&addr)
+            .to_string();
+        let ssh_user = host
+            .ssh_username
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or(host.username.as_deref())
+            .unwrap_or("root")
+            .to_string();
+        Some(SshConnectConfig::new(
+            ssh_host,
+            host.ssh_port,
+            ssh_user,
+            host.password.clone(),
+        ))
+    } else {
+        None
+    };
+
+    (conn, ssh)
 }
