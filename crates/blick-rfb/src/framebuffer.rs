@@ -59,7 +59,28 @@ pub struct FrameDelta {
     pub cursor: Option<RemoteCursor>,
 }
 
-/// CPU-side BGRA8888 framebuffer with dirty-tile tracking.
+/// Pixel bounding box (`[x0, x1) x [y0, y1)`) accumulated per double-buffered surface slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DirtyRect {
+    pub x0: u32,
+    pub y0: u32,
+    pub x1: u32,
+    pub y1: u32,
+}
+
+impl DirtyRect {
+    #[inline]
+    fn union(self, other: Self) -> Self {
+        Self {
+            x0: self.x0.min(other.x0),
+            y0: self.y0.min(other.y0),
+            x1: self.x1.max(other.x1),
+            y1: self.y1.max(other.y1),
+        }
+    }
+}
+
+/// CPU-side BGRA8888 framebuffer with dirty-tile and dual-slot NV12 dirty-rect tracking.
 pub struct Framebuffer {
     width: u32,
     height: u32,
@@ -68,6 +89,8 @@ pub struct Framebuffer {
     tiles_x: u32,
     tiles_y: u32,
     dirty_tiles: Vec<bool>,
+    /// Independent dirty bounding boxes for double-buffered GPU surfaces (slots 0 and 1).
+    surface_dirty: [Option<DirtyRect>; 2],
     generation: u64,
     shared_gen: Arc<AtomicU64>,
     last_pulled_width: u32,
@@ -90,6 +113,7 @@ impl Framebuffer {
             tiles_x: 0,
             tiles_y: 0,
             dirty_tiles: Vec::new(),
+            surface_dirty: [None, None],
             generation: 0,
             shared_gen,
             last_pulled_width: 0,
@@ -149,23 +173,30 @@ impl Framebuffer {
         self.tiles_x = w.div_ceil(TILE_SIZE);
         self.tiles_y = h.div_ceil(TILE_SIZE);
         self.dirty_tiles = vec![true; (self.tiles_x * self.tiles_y) as usize];
+        let full = DirtyRect {
+            x0: 0,
+            y0: 0,
+            x1: w,
+            y1: h,
+        };
+        self.surface_dirty = [Some(full), Some(full)];
         self.bump_gen();
     }
 
-    /// Mark all tiles overlapping the given pixel rectangle as dirty.
+    /// Mark all tiles and both double-buffered surface slots overlapping `(x, y, w, h)` as dirty.
     pub fn mark_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
         if w == 0 || h == 0 || self.width == 0 || self.height == 0 {
             return;
         }
         let x0 = x.min(self.width - 1);
         let y0 = y.min(self.height - 1);
-        let x1 = x.saturating_add(w).min(self.width).saturating_sub(1);
-        let y1 = y.saturating_add(h).min(self.height).saturating_sub(1);
+        let x1_incl = x.saturating_add(w).min(self.width).saturating_sub(1);
+        let y1_incl = y.saturating_add(h).min(self.height).saturating_sub(1);
 
         let tx0 = x0 / TILE_SIZE;
         let ty0 = y0 / TILE_SIZE;
-        let tx1 = x1 / TILE_SIZE;
-        let ty1 = y1 / TILE_SIZE;
+        let tx1 = x1_incl / TILE_SIZE;
+        let ty1 = y1_incl / TILE_SIZE;
 
         for ty in ty0..=ty1 {
             let row_off = (ty * self.tiles_x) as usize;
@@ -173,12 +204,31 @@ impl Framebuffer {
                 self.dirty_tiles[row_off + tx as usize] = true;
             }
         }
+        let rect = DirtyRect {
+            x0,
+            y0,
+            x1: x1_incl + 1,
+            y1: y1_incl + 1,
+        };
+        for slot in &mut self.surface_dirty {
+            *slot = Some(match *slot {
+                Some(prev) => prev.union(rect),
+                None => rect,
+            });
+        }
         self.bump_gen();
     }
 
-    /// Force every tile to be re-uploaded on the next pull (e.g. after switching windows/tabs).
+    /// Force every tile and both surface slots to be re-uploaded on the next pull.
     pub fn mark_all_dirty(&mut self) {
         self.dirty_tiles.fill(true);
+        let full = DirtyRect {
+            x0: 0,
+            y0: 0,
+            x1: self.width,
+            y1: self.height,
+        };
+        self.surface_dirty = [Some(full), Some(full)];
         self.bump_gen();
     }
 
@@ -309,9 +359,65 @@ impl Framebuffer {
         self.mark_dirty(x, y, cw as u32, ch as u32);
     }
 
+    /// Incrementally convert ONLY the dirty sub-rectangle for double-buffer `slot_idx` (`0` or `1`)
+    /// (or the full crop when `force_full` is true) into ITU-R BT.601 Full-Range NV12 planes.
+    ///
+    /// Returns the number of pixels converted (`0` when `slot_idx` has no pending pixel changes).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_dirty_crop_to_nv12(
+        &mut self,
+        slot_idx: usize,
+        force_full: bool,
+        src_x: u32,
+        src_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        y_plane: &mut [u8],
+        y_stride: usize,
+        uv_plane: &mut [u8],
+        uv_stride: usize,
+    ) -> u64 {
+        let slot = slot_idx & 1;
+        let dirty = self.surface_dirty[slot].take();
+        if dst_w == 0 || dst_h == 0 || self.width == 0 || self.height == 0 {
+            return 0;
+        }
+        let fb_w = self.width as usize;
+        let fb_h = self.height as usize;
+        let sx = (src_x as usize).min(fb_w.saturating_sub(1));
+        let sy = (src_y as usize).min(fb_h.saturating_sub(1));
+        let w = (dst_w as usize).min(fb_w - sx);
+        let h = (dst_h as usize).min(fb_h - sy);
+
+        let (rx0, ry0, rx1, ry1) = if force_full {
+            (0usize, 0usize, w, h)
+        } else {
+            let Some(rect) = dirty else {
+                return 0;
+            };
+            let cx0 = (rect.x0 as usize).max(sx).min(sx + w) - sx;
+            let cy0 = (rect.y0 as usize).max(sy).min(sy + h) - sy;
+            let cx1 = (rect.x1 as usize).max(sx).min(sx + w) - sx;
+            let cy1 = (rect.y1 as usize).max(sy).min(sy + h) - sy;
+            if cx0 >= cx1 || cy0 >= cy1 {
+                return 0;
+            }
+            // Align outward to even 2x2 NV12 chroma boundaries.
+            let ax0 = cx0 & !1;
+            let ay0 = cy0 & !1;
+            let ax1 = (cx1.saturating_add(1) & !1).min(w);
+            let ay1 = (cy1.saturating_add(1) & !1).min(h);
+            (ax0, ay0, ax1, ay1)
+        };
+
+        self.convert_subrect_to_nv12(
+            sx, sy, rx0, ry0, rx1, ry1, y_plane, y_stride, uv_plane, uv_stride,
+        );
+        ((rx1 - rx0) as u64) * ((ry1 - ry0) as u64)
+    }
+
     /// Convert a rectangular crop `(src_x, src_y, dst_w, dst_h)` of the BGRA8888 framebuffer into
-    /// ITU-R BT.601 Full-Range NV12 (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) planes
-    /// for zero-copy Metal surface presentation.
+    /// ITU-R BT.601 Full-Range NV12 (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) planes.
     #[allow(clippy::too_many_arguments)]
     pub fn copy_crop_to_nv12(
         &self,
@@ -329,31 +435,48 @@ impl Framebuffer {
         }
         let fb_w = self.width as usize;
         let fb_h = self.height as usize;
-        let fb_stride = fb_w * 4;
         let sx = (src_x as usize).min(fb_w.saturating_sub(1));
         let sy = (src_y as usize).min(fb_h.saturating_sub(1));
         let w = (dst_w as usize).min(fb_w - sx);
         let h = (dst_h as usize).min(fb_h - sy);
-        let even_w = w & !1;
-        let even_h = h & !1;
+        self.convert_subrect_to_nv12(sx, sy, 0, 0, w, h, y_plane, y_stride, uv_plane, uv_stride);
+    }
 
-        // Process 2x2 pixel blocks so Y is written at full resolution and CbCr is 2x2 averaged.
-        let mut row = 0usize;
-        while row < even_h {
+    #[allow(clippy::too_many_arguments)]
+    fn convert_subrect_to_nv12(
+        &self,
+        sx: usize,
+        sy: usize,
+        rx0: usize,
+        ry0: usize,
+        rx1: usize,
+        ry1: usize,
+        y_plane: &mut [u8],
+        y_stride: usize,
+        uv_plane: &mut [u8],
+        uv_stride: usize,
+    ) {
+        let fb_stride = (self.width as usize) * 4;
+        let even_x1 = rx1 & !1;
+        let even_y1 = ry1 & !1;
+
+        let mut row = ry0;
+        while row < even_y1 {
             let s_row0 = (sy + row) * fb_stride + sx * 4;
             let s_row1 = (sy + row + 1) * fb_stride + sx * 4;
             let y_row0 = row * y_stride;
             let uv_row = (row >> 1) * uv_stride;
 
-            let src0 = &self.pixels[s_row0..s_row0 + w * 4];
-            let src1 = &self.pixels[s_row1..s_row1 + w * 4];
-            let (y_slice0, y_slice1) = y_plane[y_row0..y_row0 + y_stride + w].split_at_mut(y_stride);
-            let dst_y0 = &mut y_slice0[..w];
-            let dst_y1 = &mut y_slice1[..w];
-            let dst_uv = &mut uv_plane[uv_row..uv_row + even_w];
+            let src0 = &self.pixels[s_row0..s_row0 + rx1 * 4];
+            let src1 = &self.pixels[s_row1..s_row1 + rx1 * 4];
+            let (y_slice0, y_slice1) =
+                y_plane[y_row0..y_row0 + y_stride + rx1].split_at_mut(y_stride);
+            let dst_y0 = &mut y_slice0[..rx1];
+            let dst_y1 = &mut y_slice1[..rx1];
+            let dst_uv = &mut uv_plane[uv_row..uv_row + even_x1];
 
-            let mut col = 0usize;
-            while col < even_w {
+            let mut col = rx0;
+            while col < even_x1 {
                 let o0 = col * 4;
                 let o1 = o0 + 4;
 
@@ -392,14 +515,14 @@ impl Framebuffer {
                 col += 2;
             }
 
-            if w > even_w {
-                let o = even_w * 4;
-                dst_y0[even_w] = ((77 * i32::from(src0[o + 2])
+            if rx1 > even_x1 {
+                let o = even_x1 * 4;
+                dst_y0[even_x1] = ((77 * i32::from(src0[o + 2])
                     + 150 * i32::from(src0[o + 1])
                     + 29 * i32::from(src0[o])
                     + 128)
                     >> 8) as u8;
-                dst_y1[even_w] = ((77 * i32::from(src1[o + 2])
+                dst_y1[even_x1] = ((77 * i32::from(src1[o + 2])
                     + 150 * i32::from(src1[o + 1])
                     + 29 * i32::from(src1[o])
                     + 128)
@@ -408,12 +531,12 @@ impl Framebuffer {
             row += 2;
         }
 
-        if h > even_h {
-            let s_row = (sy + even_h) * fb_stride + sx * 4;
-            let y_row = even_h * y_stride;
-            let src = &self.pixels[s_row..s_row + w * 4];
-            let dst_y = &mut y_plane[y_row..y_row + w];
-            for (col, y_slot) in dst_y.iter_mut().enumerate().take(w) {
+        if ry1 > even_y1 {
+            let s_row = (sy + even_y1) * fb_stride + sx * 4;
+            let y_row = even_y1 * y_stride;
+            let src = &self.pixels[s_row..s_row + rx1 * 4];
+            let dst_y = &mut y_plane[y_row..y_row + rx1];
+            for (col, y_slot) in dst_y.iter_mut().enumerate().take(rx1).skip(rx0) {
                 let o = col * 4;
                 *y_slot = ((77 * i32::from(src[o + 2])
                     + 150 * i32::from(src[o + 1])
@@ -706,6 +829,23 @@ mod tests {
         assert_eq!(y_plane[0], 255);
         assert_eq!(uv_plane[0], 128);
         assert_eq!(uv_plane[1], 128);
+
+        // Dual-slot dirty-rect NV12 conversion only converts touched pixels per slot.
+        let mut y0 = vec![0u8; 16];
+        let mut uv0 = vec![0u8; 8];
+        let mut y1 = vec![0u8; 16];
+        let mut uv1 = vec![0u8; 8];
+        // Initial full drain on both slots
+        assert_eq!(fb.copy_dirty_crop_to_nv12(0, true, 0, 0, 4, 4, &mut y0, 4, &mut uv0, 4), 16);
+        assert_eq!(fb.copy_dirty_crop_to_nv12(1, true, 0, 0, 4, 4, &mut y1, 4, &mut uv1, 4), 16);
+        // Clean slots convert 0 pixels
+        assert_eq!(fb.copy_dirty_crop_to_nv12(0, false, 0, 0, 4, 4, &mut y0, 4, &mut uv0, 4), 0);
+        // Touch a 2x2 rect at (2, 2): both slots must convert exactly 4 pixels
+        fb.fill_rect(2, 2, 2, 2, [255, 255, 255, 255]);
+        assert_eq!(fb.copy_dirty_crop_to_nv12(0, false, 0, 0, 4, 4, &mut y0, 4, &mut uv0, 4), 4);
+        assert_eq!(fb.copy_dirty_crop_to_nv12(1, false, 0, 0, 4, 4, &mut y1, 4, &mut uv1, 4), 4);
+        assert_eq!(y0[2 * 4 + 2], 255);
+        assert_eq!(y1[2 * 4 + 2], 255);
     }
 
     #[test]

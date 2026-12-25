@@ -45,6 +45,11 @@ fn main() {
         )
         .init();
 
+    // Opt-in flight-recorder profiler via `--profile` CLI flag (or `BLICK_PROFILE=1` env var).
+    if std::env::args().skip(1).any(|a| a == "--profile") {
+        blick_rfb::profiler::set_global_profiling_enabled(true);
+    }
+
     // Optional initial `blick://` URL passed on the CLI
     let initial_url_action: Option<BlickUrlAction> = std::env::args()
         .skip(1)

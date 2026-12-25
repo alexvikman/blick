@@ -112,6 +112,7 @@ pub struct ScreenView {
     encrypted: bool,
     supports_virtual_display: bool,
     on_virtual_display: bool,
+    received_first_frame: bool,
     last_requested_viewport: Option<(u16, u16, u8)>,
     fullscreen_hud_visible: bool,
     stats: SessionStats,
@@ -221,6 +222,7 @@ impl ScreenView {
             encrypted: false,
             supports_virtual_display: false,
             on_virtual_display: false,
+            received_first_frame: false,
             last_requested_viewport: initial_viewport_key,
             fullscreen_hud_visible: false,
             stats: SessionStats::default(),
@@ -554,6 +556,7 @@ impl ScreenView {
 
     fn start_rfb_direct(&mut self, cfg: ConnectionConfig, cx: &mut Context<Self>) {
         self.last_pulled_gen = u64::MAX;
+        self.received_first_frame = false;
         let (session, mut event_rx) = RfbSession::connect(cfg);
         self.session = Some(session);
 
@@ -591,7 +594,6 @@ impl ScreenView {
                 encrypted,
                 supports_virtual_display,
             } => {
-                self.state = ConnectionState::Connected;
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
                     cx.emit(ScreenViewEvent::TitleChanged(desktop_name));
@@ -604,6 +606,13 @@ impl ScreenView {
                 self.supports_virtual_display = supports_virtual_display;
                 self.on_virtual_display =
                     apple_889 && self.config.virtual_display && supports_virtual_display;
+                // Keep a clean status overlay while macOS creates the Retina virtual display
+                // until the first real decoded frame arrives (eliminates empty black screen).
+                self.state = if self.on_virtual_display {
+                    ConnectionState::Connecting("Starting Retina Virtual Display…".to_string())
+                } else {
+                    ConnectionState::Connected
+                };
                 #[cfg(target_os = "macos")]
                 {
                     self.surface_dirty = true;
@@ -641,6 +650,13 @@ impl ScreenView {
                 cx.notify();
             }
             RfbEvent::FrameUpdated => {
+                if !self.received_first_frame {
+                    self.received_first_frame = true;
+                    if matches!(self.state, ConnectionState::Connecting(_)) {
+                        self.state = ConnectionState::Connected;
+                        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                    }
+                }
                 cx.notify();
             }
             RfbEvent::ClipboardText(text) => {
@@ -1320,19 +1336,35 @@ impl Render for ScreenView {
                             theme,
                             cx.listener(|this, _, _, cx| this.sync_local_clipboard_to_remote(cx)),
                         ))
-                        .child(toolbar_pill(
-                            "sk-profile-flush",
-                            "Save Profile",
-                            false,
-                            theme,
-                            cx.listener(|this, _, _, cx| {
-                                if let Some(ref s) = this.session {
-                                    s.profiler().flush_summary();
-                                    let path = s.profiler().summary_path().display().to_string();
-                                    cx.write_to_clipboard(ClipboardItem::new_string(path));
-                                }
-                            }),
-                        ))
+                        .child({
+                            let prof_on = self
+                                .session
+                                .as_ref()
+                                .is_some_and(|s| s.profiler().is_enabled());
+                            toolbar_pill(
+                                "sk-profile-toggle",
+                                if prof_on {
+                                    "● Stop Profile"
+                                } else {
+                                    "Record Profile"
+                                },
+                                prof_on,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    if let Some(ref s) = this.session {
+                                        let p = s.profiler();
+                                        if p.is_enabled() {
+                                            p.stop_recording();
+                                            let path = p.summary_path().display().to_string();
+                                            cx.write_to_clipboard(ClipboardItem::new_string(path));
+                                        } else {
+                                            p.start_recording();
+                                        }
+                                        cx.notify();
+                                    }
+                                }),
+                            )
+                        })
                         .child(toolbar_pill(
                             "sk-refresh",
                             "Refresh",
@@ -1565,10 +1597,13 @@ impl Element for ScreenCanvasElement {
                 );
             }
 
-            // Pull updated framebuffer data ONLY when the RFB generation counter actually advanced.
+            // Pull updated framebuffer data ONLY after the first decoded frame arrives and
+            // ONLY when the RFB generation counter actually advanced.
             #[cfg(target_os = "macos")]
             {
-                if let Some(ref session) = view.session {
+                if view.received_first_frame
+                    && let Some(ref session) = view.session
+                {
                     let cur_gen = session.generation();
                     if cur_gen != view.last_pulled_gen || view.surface_dirty {
                         view.last_pulled_gen = cur_gen;

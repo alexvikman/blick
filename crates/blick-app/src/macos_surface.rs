@@ -21,9 +21,11 @@ use tracing::warn;
 /// Double-buffered `IOSurface`-backed NV12 `CVPixelBuffer` pair for tear-free Metal presentation.
 pub struct MetalSurface {
     buffers: [Option<CFRetained<CVPixelBuffer>>; 2],
+    slot_initialized: [bool; 2],
     current_idx: usize,
     width: u32,
     height: u32,
+    last_src_origin: (u32, u32),
     has_frame: bool,
 }
 
@@ -37,9 +39,11 @@ impl MetalSurface {
     pub fn new() -> Self {
         Self {
             buffers: [None, None],
+            slot_initialized: [false, false],
             current_idx: 0,
             width: 0,
             height: 0,
+            last_src_origin: (0, 0),
             has_frame: false,
         }
     }
@@ -47,6 +51,7 @@ impl MetalSurface {
     /// Release both CoreVideo buffers (e.g. when closing a tab).
     pub fn clear(&mut self) {
         self.buffers = [None, None];
+        self.slot_initialized = [false, false];
         self.width = 0;
         self.height = 0;
         self.has_frame = false;
@@ -60,8 +65,8 @@ impl MetalSurface {
         self.buffers[self.current_idx].clone()
     }
 
-    /// Convert the latest framebuffer crop directly into the back `CVPixelBuffer`, swap it to
-    /// the front, and return `(fb_width, fb_height, cursor, nv12_us)`.
+    /// Incrementally convert ONLY the dirty sub-rectangle for the back `CVPixelBuffer` slot,
+    /// swap it to the front, and return `(fb_width, fb_height, cursor, nv12_us)`.
     pub fn update_from_session(
         &mut self,
         session: &RfbSession,
@@ -71,16 +76,19 @@ impl MetalSurface {
         src_h: u32,
     ) -> (u32, u32, Option<RemoteCursor>, u64) {
         let t0 = Instant::now();
-        // NV12 requires dimensions >= 2; clamp odd edges down by 1 only when > 2 if needed,
-        // while keeping full coverage on even dimensions (standard macOS resolutions are even).
         let target_w = src_w.max(2);
         let target_h = src_h.max(2);
 
         if self.width != target_w || self.height != target_h || self.buffers[0].is_none() {
             self.reallocate(target_w, target_h);
         }
+        if self.last_src_origin != (src_x, src_y) {
+            self.last_src_origin = (src_x, src_y);
+            self.slot_initialized = [false, false];
+        }
 
         let write_idx = self.current_idx ^ 1;
+        let force_full = !self.slot_initialized[write_idx];
         let Some(ref pixel_buf) = self.buffers[write_idx] else {
             let (fw, fh) = session.dimensions();
             return (fw, fh, session.cursor(), t0.elapsed().as_micros() as u64);
@@ -106,12 +114,16 @@ impl MetalSurface {
                 if !y_ptr.is_null() && !uv_ptr.is_null() && y_height > 0 && uv_height > 0 {
                     let y_plane = std::slice::from_raw_parts_mut(y_ptr, y_stride * y_height);
                     let uv_plane = std::slice::from_raw_parts_mut(uv_ptr, uv_stride * uv_height);
-                    let out = session.copy_crop_to_nv12(
-                        src_x, src_y, target_w, target_h, y_plane, y_stride, uv_plane, uv_stride,
+                    let (fw, fh, cur, converted_px) = session.copy_dirty_crop_to_nv12(
+                        write_idx, force_full, src_x, src_y, target_w, target_h, y_plane, y_stride,
+                        uv_plane, uv_stride,
                     );
-                    self.current_idx = write_idx;
-                    self.has_frame = true;
-                    out
+                    if converted_px > 0 || force_full {
+                        self.slot_initialized[write_idx] = true;
+                        self.current_idx = write_idx;
+                        self.has_frame = true;
+                    }
+                    (fw, fh, cur)
                 } else {
                     let (fw, fh) = session.dimensions();
                     (fw, fh, session.cursor())
@@ -127,6 +139,7 @@ impl MetalSurface {
             create_nv12_pixel_buffer(width as usize, height as usize),
             create_nv12_pixel_buffer(width as usize, height as usize),
         ];
+        self.slot_initialized = [false, false];
         self.width = width;
         self.height = height;
         self.current_idx = 0;

@@ -946,7 +946,7 @@ async fn run_session_inner(
                             });
                         }
 
-                        if drew_pixels || resized {
+                        if drew_pixels {
                             let _ = event_tx.send(RfbEvent::FrameUpdated);
                         }
                     }

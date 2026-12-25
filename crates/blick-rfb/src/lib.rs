@@ -273,8 +273,33 @@ impl RfbSession {
         self.fb.lock().pull_delta()
     }
 
-    /// Copy a crop of the current framebuffer into caller-provided BT.601 full-range NV12 planes
-    /// (zero intermediate allocations; used by macOS zero-copy `CVPixelBuffer` presentation).
+    /// Incrementally convert ONLY the dirty sub-rectangle for double-buffered surface slot
+    /// `slot_idx` (`0` or `1`) into caller-provided BT.601 full-range NV12 planes.
+    ///
+    /// Returns `(fb_width, fb_height, cursor, converted_pixels)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_dirty_crop_to_nv12(
+        &self,
+        slot_idx: usize,
+        force_full: bool,
+        src_x: u32,
+        src_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        y_plane: &mut [u8],
+        y_stride: usize,
+        uv_plane: &mut [u8],
+        uv_stride: usize,
+    ) -> (u32, u32, Option<RemoteCursor>, u64) {
+        let mut guard = self.fb.lock();
+        let pixels = guard.copy_dirty_crop_to_nv12(
+            slot_idx, force_full, src_x, src_y, dst_w, dst_h, y_plane, y_stride, uv_plane,
+            uv_stride,
+        );
+        (guard.width(), guard.height(), guard.cursor(), pixels)
+    }
+
+    /// Copy a crop of the current framebuffer into caller-provided BT.601 full-range NV12 planes.
     #[allow(clippy::too_many_arguments)]
     pub fn copy_crop_to_nv12(
         &self,

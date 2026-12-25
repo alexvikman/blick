@@ -14,7 +14,26 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use parking_lot::Mutex;
 use serde::Serialize;
+
+/// Process-wide opt-in flag set via `--profile` CLI argument or `BLICK_PROFILE=1` env var.
+static GLOBAL_PROFILING: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable automatic session profiling for newly created sessions.
+pub fn set_global_profiling_enabled(enabled: bool) {
+    GLOBAL_PROFILING.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns true when profiling is enabled via CLI flag (`--profile`) or `BLICK_PROFILE=1`.
+pub fn is_global_profiling_enabled() -> bool {
+    if GLOBAL_PROFILING.load(Ordering::Relaxed) {
+        return true;
+    }
+    std::env::var("BLICK_PROFILE")
+        .ok()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "on" | "yes"))
+}
 
 /// Maximum events recorded per session (~6–8 MB JSONL cap).
 const MAX_EVENTS_PER_SESSION: usize = 60_000;
@@ -83,11 +102,15 @@ enum ProfilerMsg {
     FlushSummary,
 }
 
-/// Thread-safe handle to a session's background flight-recorder profiler.
+/// Thread-safe handle to a session's opt-in background flight-recorder profiler.
+///
+/// Off by default (spawns no thread and touches no files) unless enabled via `--profile`,
+/// `BLICK_PROFILE=1`, or [`Self::start_recording`] from the UI.
 pub struct SessionProfiler {
+    host_label: String,
     started_at: Instant,
     enabled: AtomicBool,
-    tx: Option<SyncSender<ProfilerMsg>>,
+    tx: Mutex<Option<SyncSender<ProfilerMsg>>>,
     last_decoded_t_ms: AtomicU64,
     first_frame_painted: AtomicBool,
     jsonl_path: PathBuf,
@@ -103,43 +126,52 @@ impl SessionProfiler {
             .join("profiles")
     }
 
-    /// Create and start a new background profiler for a session (disabled only if `BLICK_PROFILE=0`).
+    /// Create a session profiler. Only starts the background writer thread immediately if
+    /// `--profile` or `BLICK_PROFILE=1` is active; otherwise stays completely dormant until
+    /// [`Self::start_recording`] is called.
     pub fn start(host_label: &str) -> Self {
-        let disabled_env = std::env::var("BLICK_PROFILE")
-            .ok()
-            .is_some_and(|v| matches!(v.trim(), "0" | "false" | "off" | "no"));
         let dir = Self::profiles_dir();
         let jsonl_path = dir.join("latest.jsonl");
         let summary_path = dir.join("latest-summary.txt");
-
-        if disabled_env {
-            return Self {
-                started_at: Instant::now(),
-                enabled: AtomicBool::new(false),
-                tx: None,
-                last_decoded_t_ms: AtomicU64::new(0),
-                first_frame_painted: AtomicBool::new(false),
-                jsonl_path,
-                summary_path,
-            };
-        }
-
-        let (tx, rx) = mpsc::sync_channel::<ProfilerMsg>(4096);
-        let host = host_label.to_string();
-        let j_path = jsonl_path.clone();
-        let s_path = summary_path.clone();
-        let _ = std::thread::Builder::new()
-            .name("blick-profiler".to_string())
-            .spawn(move || run_writer_thread(host, j_path, s_path, rx));
-
-        Self {
+        let profiler = Self {
+            host_label: host_label.to_string(),
             started_at: Instant::now(),
-            enabled: AtomicBool::new(true),
-            tx: Some(tx),
+            enabled: AtomicBool::new(false),
+            tx: Mutex::new(None),
             last_decoded_t_ms: AtomicU64::new(0),
             first_frame_painted: AtomicBool::new(false),
             jsonl_path,
             summary_path,
+        };
+        if is_global_profiling_enabled() {
+            profiler.start_recording();
+        }
+        profiler
+    }
+
+    /// Start recording this session to `latest.jsonl` + `latest-summary.txt`.
+    pub fn start_recording(&self) {
+        let mut guard = self.tx.lock();
+        if guard.is_none() {
+            let (tx, rx) = mpsc::sync_channel::<ProfilerMsg>(4096);
+            let host = self.host_label.clone();
+            let j_path = self.jsonl_path.clone();
+            let s_path = self.summary_path.clone();
+            let _ = std::thread::Builder::new()
+                .name("blick-profiler".to_string())
+                .spawn(move || run_writer_thread(host, j_path, s_path, rx));
+            *guard = Some(tx);
+        }
+        self.enabled.store(true, Ordering::Release);
+    }
+
+    /// Stop recording, flush `latest-summary.txt`, and shut down the background writer thread.
+    pub fn stop_recording(&self) {
+        self.enabled.store(false, Ordering::Release);
+        let mut guard = self.tx.lock();
+        if let Some(tx) = guard.take() {
+            let _ = tx.try_send(ProfilerMsg::FlushSummary);
+            drop(tx);
         }
     }
 
@@ -154,11 +186,15 @@ impl SessionProfiler {
     }
 
     pub fn is_enabled(&self) -> bool {
-        self.enabled.load(Ordering::Relaxed)
+        self.enabled.load(Ordering::Acquire)
     }
 
     pub fn set_enabled(&self, enabled: bool) {
-        self.enabled.store(enabled, Ordering::Relaxed);
+        if enabled {
+            self.start_recording();
+        } else {
+            self.stop_recording();
+        }
     }
 
     #[inline]
@@ -286,17 +322,20 @@ impl SessionProfiler {
 
     /// Ask the background writer to flush the summary file right now.
     pub fn flush_summary(&self) {
-        if let Some(ref tx) = self.tx {
+        if !self.enabled.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(ref tx) = *self.tx.lock() {
             let _ = tx.try_send(ProfilerMsg::FlushSummary);
         }
     }
 
     fn emit(&self, ev: ProfileEvent) {
-        if !self.enabled.load(Ordering::Relaxed) {
+        // Fast lock-free exit when profiling is disabled (single atomic load).
+        if !self.enabled.load(Ordering::Acquire) {
             return;
         }
-        if let Some(ref tx) = self.tx {
-            // Never block the hot network or UI thread if the disk writer is busy.
+        if let Some(ref tx) = *self.tx.lock() {
             let _ = tx.try_send(ProfilerMsg::Event(ev));
         }
     }
@@ -304,7 +343,7 @@ impl SessionProfiler {
 
 impl Drop for SessionProfiler {
     fn drop(&mut self) {
-        if let Some(ref tx) = self.tx {
+        if let Some(tx) = self.tx.get_mut().take() {
             let _ = tx.try_send(ProfilerMsg::FlushSummary);
         }
     }
