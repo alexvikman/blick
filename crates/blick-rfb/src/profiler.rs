@@ -68,6 +68,9 @@ pub enum ProfileEvent {
         fbu_id: u64,
         inter_frame_ms: u64,
         fbu_us: u64,
+        read_us: u64,
+        decode_us: u64,
+        blit_us: u64,
         wire_bytes: u64,
         rects: u32,
         pixels: u64,
@@ -249,6 +252,9 @@ impl SessionProfiler {
         fbu_id: u64,
         inter_frame_ms: u64,
         fbu_us: u64,
+        read_us: u64,
+        decode_us: u64,
+        blit_us: u64,
         wire_bytes: u64,
         rects: u32,
         pixels: u64,
@@ -262,6 +268,9 @@ impl SessionProfiler {
             fbu_id,
             inter_frame_ms,
             fbu_us,
+            read_us,
+            decode_us,
+            blit_us,
             wire_bytes,
             rects,
             pixels,
@@ -355,6 +364,9 @@ struct Aggregator {
     layouts: Vec<(u64, u32, u32, bool, f32, usize)>,
     vd_resizes: Vec<(u64, u16, u16, u16, u16, bool)>,
     fbu_us: Vec<u64>,
+    read_us: Vec<u64>,
+    decode_us: Vec<u64>,
+    blit_us: Vec<u64>,
     inter_frame_ms: Vec<u64>,
     wire_bytes_total: u64,
     wire_bytes_per_frame: Vec<u64>,
@@ -409,6 +421,9 @@ impl Aggregator {
                 t_ms,
                 inter_frame_ms,
                 fbu_us,
+                read_us,
+                decode_us,
+                blit_us,
                 wire_bytes,
                 pixels,
                 encoding,
@@ -417,6 +432,9 @@ impl Aggregator {
             } => {
                 self.last_t_ms = self.last_t_ms.max(*t_ms);
                 self.fbu_us.push(*fbu_us);
+                self.read_us.push(*read_us);
+                self.decode_us.push(*decode_us);
+                self.blit_us.push(*blit_us);
                 if *inter_frame_ms > 0 {
                     self.inter_frame_ms.push(*inter_frame_ms);
                 }
@@ -517,8 +535,23 @@ impl Aggregator {
         let _ = writeln!(s, "\n--- Frame Timing Percentiles ---");
         let _ = writeln!(
             s,
-            "  FBU read+decode (us) : {}",
+            "  FBU total (us)       : {}",
             percentiles_str(&self.fbu_us)
+        );
+        let _ = writeln!(
+            s,
+            "    wire read+aes (us) : {}",
+            percentiles_str(&self.read_us)
+        );
+        let _ = writeln!(
+            s,
+            "    CPU decode (us)    : {}",
+            percentiles_str(&self.decode_us)
+        );
+        let _ = writeln!(
+            s,
+            "    fb lock+blit (us)  : {}",
+            percentiles_str(&self.blit_us)
         );
         let _ = writeln!(
             s,
@@ -656,6 +689,9 @@ mod tests {
                 fbu_id: i,
                 inter_frame_ms: 16,
                 fbu_us: i * 100,
+                read_us: i * 40,
+                decode_us: i * 50,
+                blit_us: i * 10,
                 wire_bytes: 2048,
                 rects: 1,
                 pixels: 64_000,

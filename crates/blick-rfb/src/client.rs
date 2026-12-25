@@ -764,6 +764,9 @@ async fn run_session_inner(
                         let mut drew_pixels = false;
                         let mut fbu_wire_bytes = 0u64;
                         let mut fbu_pixels = 0u64;
+                        let mut fbu_read_us = 0u64;
+                        let mut fbu_decode_us = 0u64;
+                        let mut fbu_blit_us = 0u64;
                         let mut fbu_detail: &'static str = "";
 
                         for _ in 0..num_rects {
@@ -778,6 +781,10 @@ async fn run_session_inner(
                                 .await?;
                             fbu_wire_bytes =
                                 fbu_wire_bytes.saturating_add(decoder.last_wire_bytes());
+                            let (r_us, d_us, b_us) = decoder.last_stage_us();
+                            fbu_read_us = fbu_read_us.saturating_add(r_us);
+                            fbu_decode_us = fbu_decode_us.saturating_add(d_us);
+                            fbu_blit_us = fbu_blit_us.saturating_add(b_us);
                             if !decoder.last_detail().is_empty() {
                                 fbu_detail = decoder.last_detail();
                             }
@@ -872,6 +879,9 @@ async fn run_session_inner(
                                 fbu_seq,
                                 inter_ms,
                                 fbu_us,
+                                fbu_read_us,
+                                fbu_decode_us,
+                                fbu_blit_us,
                                 fbu_wire_bytes,
                                 u32::from(num_rects),
                                 fbu_pixels,

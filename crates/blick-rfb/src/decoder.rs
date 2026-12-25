@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Instant;
 
 use flate2::{Decompress, FlushDecompress};
 use image::ImageFormat;
@@ -125,6 +126,9 @@ pub struct DecoderState {
     last_wire_bytes: u64,
     last_detail: &'static str,
     last_wrote_pixels: bool,
+    last_read_us: u64,
+    last_decode_us: u64,
+    last_blit_us: u64,
 }
 
 impl Default for DecoderState {
@@ -153,6 +157,9 @@ impl DecoderState {
             last_wire_bytes: 0,
             last_detail: "",
             last_wrote_pixels: false,
+            last_read_us: 0,
+            last_decode_us: 0,
+            last_blit_us: 0,
         }
     }
 
@@ -171,6 +178,11 @@ impl DecoderState {
         self.last_wrote_pixels
     }
 
+    /// Split timing `(read_us, decode_us, blit_us)` from the most recent [`Self::decode_rect`] call.
+    pub fn last_stage_us(&self) -> (u64, u64, u64) {
+        (self.last_read_us, self.last_decode_us, self.last_blit_us)
+    }
+
     /// Decode a single rectangle from `reader` into `fb`.
     /// Network reads happen completely lock-free; `fb` is locked only for synchronous blitting.
     pub async fn decode_rect<R: AsyncRead + Unpin>(
@@ -182,6 +194,9 @@ impl DecoderState {
         self.last_wire_bytes = 0;
         self.last_detail = "";
         self.last_wrote_pixels = false;
+        self.last_read_us = 0;
+        self.last_decode_us = 0;
+        self.last_blit_us = 0;
         let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
         match rect.encoding {
             enc::LAST_RECT => Ok(RectOutcome::StopRects),
@@ -319,6 +334,7 @@ impl DecoderState {
         w: u16,
         h: u16,
     ) -> Result<(), RfbError> {
+        let t_read = Instant::now();
         let body_len = reader.read_u32().await? as usize;
         if body_len > MAX_RECT_PAYLOAD {
             return Err(RfbError::Protocol(format!(
@@ -327,6 +343,7 @@ impl DecoderState {
         }
         self.scratch_in.resize(body_len, 0);
         reader.read_exact(&mut self.scratch_in).await?;
+        self.last_read_us = t_read.elapsed().as_micros() as u64;
         self.last_wire_bytes = (body_len as u64) + 4;
         self.last_detail = match self.scratch_in.first().copied() {
             Some(0) => "full",
@@ -338,13 +355,17 @@ impl DecoderState {
             let guard = fb.lock();
             (guard.width() as usize, guard.height() as usize)
         };
+        let t_dec = Instant::now();
         let blit = self
             .apple_adaptive
             .decode_lockfree(fb_w, fb_h, x, y, w, h, &self.scratch_in)?;
+        self.last_decode_us = t_dec.elapsed().as_micros() as u64;
         self.last_wrote_pixels = blit.has_pixels();
         if self.last_wrote_pixels {
+            let t_blit = Instant::now();
             let mut guard = fb.lock();
             self.apple_adaptive.blit_to_fb(&blit, &mut guard);
+            self.last_blit_us = t_blit.elapsed().as_micros() as u64;
         }
         Ok(())
     }
