@@ -3,8 +3,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-/// Tile edge length in pixels for incremental GPU texture uploads.
-pub const TILE_SIZE: u32 = 128;
+/// Tile edge length in pixels for incremental GPU texture uploads (non-macOS tile renderer).
+pub const TILE_SIZE: u32 = 256;
 
 /// Maximum framebuffer dimension accepted from a remote server (16K guard).
 pub const MAX_FB_DIMENSION: u32 = 16_384;
@@ -236,6 +236,194 @@ impl Framebuffer {
         }
     }
 
+    /// Blit a single row of BGRA8888 pixels without marking dirty (caller marks dirty once).
+    pub fn blit_bgra_row_nodirty(&mut self, x: u32, y: u32, row_pixels: &[[u8; 4]]) {
+        if y >= self.height || x >= self.width || row_pixels.is_empty() {
+            return;
+        }
+        let cw = row_pixels.len().min((self.width - x) as usize);
+        let d_off = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
+        let dst = &mut self.pixels[d_off..d_off + cw * 4];
+        for (d_px, s_px) in dst.as_chunks_mut::<4>().0.iter_mut().zip(&row_pixels[..cw]) {
+            *d_px = *s_px;
+        }
+    }
+
+    /// Blit tightly-packed little-endian 16-bit RGB565 rows without marking dirty.
+    pub fn blit_rgb565_le_nodirty(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cw = w.min(self.width - x) as usize;
+        let ch = h.min(self.height - y) as usize;
+        let src_stride = (w as usize) * 2;
+        let dst_stride = (self.width as usize) * 4;
+
+        for row in 0..ch {
+            let s_off = row * src_stride;
+            if s_off + cw * 2 > src.len() {
+                break;
+            }
+            let d_off = (y as usize + row) * dst_stride + (x as usize) * 4;
+            let s_row = &src[s_off..s_off + cw * 2];
+            let d_row = &mut self.pixels[d_off..d_off + cw * 4];
+            for (d_px, s_px) in d_row.as_chunks_mut::<4>().0.iter_mut().zip(s_row.as_chunks::<2>().0) {
+                *d_px = rgb565_le_to_bgra(*s_px);
+            }
+        }
+    }
+
+    /// Blit tightly-packed little-endian 16-bit RGB565 rows and mark the region dirty.
+    pub fn blit_rgb565_le(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cw = w.min(self.width - x);
+        let ch = h.min(self.height - y);
+        self.blit_rgb565_le_nodirty(x, y, w, h, src);
+        self.mark_dirty(x, y, cw, ch);
+    }
+
+    /// Blit tightly-packed big-endian 16-bit RGB555 rows (Apple `0x3ea`) and mark dirty.
+    pub fn blit_rgb555_be(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cw = w.min(self.width - x) as usize;
+        let ch = h.min(self.height - y) as usize;
+        let src_stride = (w as usize) * 2;
+        let dst_stride = (self.width as usize) * 4;
+
+        for row in 0..ch {
+            let s_off = row * src_stride;
+            if s_off + cw * 2 > src.len() {
+                break;
+            }
+            let d_off = (y as usize + row) * dst_stride + (x as usize) * 4;
+            let s_row = &src[s_off..s_off + cw * 2];
+            let d_row = &mut self.pixels[d_off..d_off + cw * 4];
+            for (d_px, s_px) in d_row.as_chunks_mut::<4>().0.iter_mut().zip(s_row.as_chunks::<2>().0) {
+                *d_px = rgb555_be_to_bgra(*s_px);
+            }
+        }
+        self.mark_dirty(x, y, cw as u32, ch as u32);
+    }
+
+    /// Convert a rectangular crop `(src_x, src_y, dst_w, dst_h)` of the BGRA8888 framebuffer into
+    /// ITU-R BT.601 Full-Range NV12 (`kCVPixelFormatType_420YpCbCr8BiPlanarFullRange`) planes
+    /// for zero-copy Metal surface presentation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_crop_to_nv12(
+        &self,
+        src_x: u32,
+        src_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        y_plane: &mut [u8],
+        y_stride: usize,
+        uv_plane: &mut [u8],
+        uv_stride: usize,
+    ) {
+        if dst_w == 0 || dst_h == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        let fb_w = self.width as usize;
+        let fb_h = self.height as usize;
+        let fb_stride = fb_w * 4;
+        let sx = (src_x as usize).min(fb_w.saturating_sub(1));
+        let sy = (src_y as usize).min(fb_h.saturating_sub(1));
+        let w = (dst_w as usize).min(fb_w - sx);
+        let h = (dst_h as usize).min(fb_h - sy);
+        let even_w = w & !1;
+        let even_h = h & !1;
+
+        // Process 2x2 pixel blocks so Y is written at full resolution and CbCr is 2x2 averaged.
+        let mut row = 0usize;
+        while row < even_h {
+            let s_row0 = (sy + row) * fb_stride + sx * 4;
+            let s_row1 = (sy + row + 1) * fb_stride + sx * 4;
+            let y_row0 = row * y_stride;
+            let uv_row = (row >> 1) * uv_stride;
+
+            let src0 = &self.pixels[s_row0..s_row0 + w * 4];
+            let src1 = &self.pixels[s_row1..s_row1 + w * 4];
+            let (y_slice0, y_slice1) = y_plane[y_row0..y_row0 + y_stride + w].split_at_mut(y_stride);
+            let dst_y0 = &mut y_slice0[..w];
+            let dst_y1 = &mut y_slice1[..w];
+            let dst_uv = &mut uv_plane[uv_row..uv_row + even_w];
+
+            let mut col = 0usize;
+            while col < even_w {
+                let o0 = col * 4;
+                let o1 = o0 + 4;
+
+                let b00 = i32::from(src0[o0]);
+                let g00 = i32::from(src0[o0 + 1]);
+                let r00 = i32::from(src0[o0 + 2]);
+
+                let b01 = i32::from(src0[o1]);
+                let g01 = i32::from(src0[o1 + 1]);
+                let r01 = i32::from(src0[o1 + 2]);
+
+                let b10 = i32::from(src1[o0]);
+                let g10 = i32::from(src1[o0 + 1]);
+                let r10 = i32::from(src1[o0 + 2]);
+
+                let b11 = i32::from(src1[o1]);
+                let g11 = i32::from(src1[o1 + 1]);
+                let r11 = i32::from(src1[o1 + 2]);
+
+                dst_y0[col] = ((77 * r00 + 150 * g00 + 29 * b00 + 128) >> 8) as u8;
+                dst_y0[col + 1] = ((77 * r01 + 150 * g01 + 29 * b01 + 128) >> 8) as u8;
+                dst_y1[col] = ((77 * r10 + 150 * g10 + 29 * b10 + 128) >> 8) as u8;
+                dst_y1[col + 1] = ((77 * r11 + 150 * g11 + 29 * b11 + 128) >> 8) as u8;
+
+                let r_avg = (r00 + r01 + r10 + r11 + 2) >> 2;
+                let g_avg = (g00 + g01 + g10 + g11 + 2) >> 2;
+                let b_avg = (b00 + b01 + b10 + b11 + 2) >> 2;
+
+                let cb = (((-43 * r_avg - 85 * g_avg + 128 * b_avg + 128) >> 8) + 128).clamp(0, 255)
+                    as u8;
+                let cr = (((128 * r_avg - 107 * g_avg - 21 * b_avg + 128) >> 8) + 128).clamp(0, 255)
+                    as u8;
+
+                dst_uv[col] = cb;
+                dst_uv[col + 1] = cr;
+                col += 2;
+            }
+
+            if w > even_w {
+                let o = even_w * 4;
+                dst_y0[even_w] = ((77 * i32::from(src0[o + 2])
+                    + 150 * i32::from(src0[o + 1])
+                    + 29 * i32::from(src0[o])
+                    + 128)
+                    >> 8) as u8;
+                dst_y1[even_w] = ((77 * i32::from(src1[o + 2])
+                    + 150 * i32::from(src1[o + 1])
+                    + 29 * i32::from(src1[o])
+                    + 128)
+                    >> 8) as u8;
+            }
+            row += 2;
+        }
+
+        if h > even_h {
+            let s_row = (sy + even_h) * fb_stride + sx * 4;
+            let y_row = even_h * y_stride;
+            let src = &self.pixels[s_row..s_row + w * 4];
+            let dst_y = &mut y_plane[y_row..y_row + w];
+            for (col, y_slot) in dst_y.iter_mut().enumerate().take(w) {
+                let o = col * 4;
+                *y_slot = ((77 * i32::from(src[o + 2])
+                    + 150 * i32::from(src[o + 1])
+                    + 29 * i32::from(src[o])
+                    + 128)
+                    >> 8) as u8;
+            }
+        }
+    }
+
     /// Write a single opaque BGRA pixel without immediately marking dirty (caller calls `mark_dirty`).
     #[inline]
     pub fn put_pixel_unchecked_dirty(&mut self, x: u32, y: u32, b: u8, g: u8, r: u8) {
@@ -451,14 +639,40 @@ impl Framebuffer {
     }
 }
 
+/// Convert a little-endian 16-bit RGB565 pixel to opaque BGRA8888.
+#[inline]
+pub fn rgb565_le_to_bgra(bytes: [u8; 2]) -> [u8; 4] {
+    let v = u16::from_le_bytes(bytes);
+    let r5 = ((v >> 11) & 0x1f) as u8;
+    let g6 = ((v >> 5) & 0x3f) as u8;
+    let b5 = (v & 0x1f) as u8;
+    let r = (r5 << 3) | (r5 >> 2);
+    let g = (g6 << 2) | (g6 >> 4);
+    let b = (b5 << 3) | (b5 >> 2);
+    [b, g, r, 0xff]
+}
+
+/// Convert a big-endian 16-bit RGB555 pixel (Apple `0x3ea`) to opaque BGRA8888.
+#[inline]
+pub fn rgb555_be_to_bgra(bytes: [u8; 2]) -> [u8; 4] {
+    let v = u16::from_be_bytes(bytes);
+    let r5 = ((v >> 10) & 0x1f) as u8;
+    let g5 = ((v >> 5) & 0x1f) as u8;
+    let b5 = (v & 0x1f) as u8;
+    let r = (r5 << 3) | (r5 >> 2);
+    let g = (g5 << 3) | (g5 >> 2);
+    let b = (b5 << 3) | (b5 >> 2);
+    [b, g, r, 0xff]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn dirty_tile_tracking_only_emits_touched_tiles() {
-        let mut fb = Framebuffer::new(300, 200);
-        // Initial pull drains all 3x2 = 6 tiles (128px tiles).
+        let mut fb = Framebuffer::new(600, 400);
+        // Initial pull drains all 3x2 = 6 tiles (256px tiles).
         let initial = fb.pull_delta();
         assert!(initial.resized);
         assert_eq!(initial.tiles_x, 3);
@@ -470,13 +684,28 @@ mod tests {
         assert!(!clean.resized);
         assert!(clean.dirty_tiles.is_empty());
 
-        // Touch only tile (1, 0) at x=150, y=20.
-        fb.fill_rect(150, 20, 10, 10, [10, 20, 30, 255]);
+        // Touch only tile (1, 0) at x=300, y=20.
+        fb.fill_rect(300, 20, 10, 10, [10, 20, 30, 255]);
         let delta = fb.pull_delta();
         assert_eq!(delta.dirty_tiles.len(), 1);
         assert_eq!(delta.dirty_tiles[0].tile_x, 1);
         assert_eq!(delta.dirty_tiles[0].tile_y, 0);
-        assert_eq!(fb.pixel_at(150, 20), [10, 20, 30, 255]);
+        assert_eq!(fb.pixel_at(300, 20), [10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn rgb565_and_nv12_conversion_preserve_colors() {
+        let mut fb = Framebuffer::new(4, 4);
+        // Pure white RGB565 LE = 0xffff
+        fb.blit_rgb565_le(0, 0, 2, 2, &[0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        assert_eq!(fb.pixel_at(0, 0), [255, 255, 255, 255]);
+
+        let mut y_plane = vec![0u8; 16];
+        let mut uv_plane = vec![0u8; 8];
+        fb.copy_crop_to_nv12(0, 0, 4, 4, &mut y_plane, 4, &mut uv_plane, 4);
+        assert_eq!(y_plane[0], 255);
+        assert_eq!(uv_plane[0], 128);
+        assert_eq!(uv_plane[1], 128);
     }
 
     #[test]

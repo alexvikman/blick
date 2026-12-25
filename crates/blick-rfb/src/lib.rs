@@ -3,11 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod apple_adaptive;
+pub mod apple_proto;
 pub mod auth;
 pub mod client;
 pub mod decoder;
 pub mod framebuffer;
 pub mod keysym;
+pub mod record;
 
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -125,12 +128,27 @@ impl Drop for ConnectionConfig {
 /// Commands sent from the UI thread to the background RFB I/O task.
 #[derive(Debug, Clone)]
 pub enum RfbCommand {
-    Pointer { x: u16, y: u16, buttons: u8 },
-    Key { keysym: u32, down: bool },
+    Pointer {
+        x: u16,
+        y: u16,
+        buttons: u8,
+    },
+    Scroll {
+        dx_points: i32,
+        dy_points: i32,
+        x: u16,
+        y: u16,
+        continuous: bool,
+    },
+    Key {
+        keysym: u32,
+        down: bool,
+    },
     Clipboard(String),
     RequestFullRefresh,
     SetQuality(QualityProfile),
     SetObserveOnly(bool),
+    SelectDisplay(Option<u32>),
     Disconnect,
 }
 
@@ -163,6 +181,8 @@ pub enum RfbEvent {
         width: u32,
         height: u32,
         server_is_apple: bool,
+        apple_889: bool,
+        encrypted: bool,
     },
     DesktopResized {
         width: u32,
@@ -214,6 +234,30 @@ impl RfbSession {
         self.fb.lock().pull_delta()
     }
 
+    /// Copy a crop of the current framebuffer into caller-provided BT.601 full-range NV12 planes
+    /// (zero intermediate allocations; used by macOS zero-copy `CVPixelBuffer` presentation).
+    #[allow(clippy::too_many_arguments)]
+    pub fn copy_crop_to_nv12(
+        &self,
+        src_x: u32,
+        src_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        y_plane: &mut [u8],
+        y_stride: usize,
+        uv_plane: &mut [u8],
+        uv_stride: usize,
+    ) -> (u32, u32, Option<RemoteCursor>) {
+        let guard = self.fb.lock();
+        guard.copy_crop_to_nv12(src_x, src_y, dst_w, dst_h, y_plane, y_stride, uv_plane, uv_stride);
+        (guard.width(), guard.height(), guard.cursor())
+    }
+
+    /// Snapshot the current remote cursor sprite (if any).
+    pub fn cursor(&self) -> Option<RemoteCursor> {
+        self.fb.lock().cursor()
+    }
+
     /// Extract a downscaled BGRA8888 thumbnail for lightweight Observe grid previews.
     pub fn thumbnail_bgra(&self, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>, u64)> {
         self.fb.lock().thumbnail_bgra(max_w, max_h)
@@ -238,6 +282,22 @@ impl RfbSession {
     /// Send a pointer move or button change event.
     pub fn send_pointer(&self, x: u16, y: u16, buttons: u8) {
         let _ = self.cmd_tx.send(RfbCommand::Pointer { x, y, buttons });
+    }
+
+    /// Send a smooth scroll event (uses Apple `0x17` scroll-wheel on `003.889`, wheel bits on `003.008`).
+    pub fn send_scroll(&self, dx_points: i32, dy_points: i32, x: u16, y: u16, continuous: bool) {
+        let _ = self.cmd_tx.send(RfbCommand::Scroll {
+            dx_points,
+            dy_points,
+            x,
+            y,
+            continuous,
+        });
+    }
+
+    /// Ask an Apple `003.889` Mac to switch physical display (`None` = combined all displays).
+    pub fn select_display(&self, display_id: Option<u32>) {
+        let _ = self.cmd_tx.send(RfbCommand::SelectDisplay(display_id));
     }
 
     /// Send a single RFB key press/release event.

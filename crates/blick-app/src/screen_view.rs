@@ -1,5 +1,7 @@
-//! Interactive remote Mac screen view with dirty-tile GPU rendering and full input forwarding.
+//! Interactive remote Mac screen view with zero-copy Metal `CVPixelBuffer` presentation
+//! on macOS, dirty-tile GPU rendering on Windows, and full Apple `RFB 003.889` input forwarding.
 
+#[cfg(not(target_os = "macos"))]
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,7 +19,13 @@ use gpui::{
     Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Style, Task, Window, div,
     fill, point, prelude::*, px, relative, size,
 };
+#[cfg(target_os = "macos")]
+use objc2_core_foundation::CFRetained;
+#[cfg(target_os = "macos")]
+use objc2_core_video::CVPixelBuffer;
 
+#[cfg(target_os = "macos")]
+use crate::macos_surface::MetalSurface;
 use crate::theme::Theme;
 
 /// Events emitted by [`ScreenView`] up to its owning [`Workspace`].
@@ -41,6 +49,7 @@ pub enum ConnectionState {
     Disconnected,
 }
 
+#[cfg(not(target_os = "macos"))]
 struct TileTexture {
     pixel_x: u32,
     pixel_y: u32,
@@ -74,6 +83,8 @@ pub struct ScreenView {
     screens: Vec<RemoteScreen>,
     selected_display: Option<usize>,
     server_is_apple: bool,
+    apple_889: bool,
+    encrypted: bool,
     stats: SessionStats,
     scaling: ScalingMode,
     quality: QualityProfile,
@@ -85,7 +96,14 @@ pub struct ScreenView {
     windows_modifier_map: WindowsModifierMap,
     is_standalone_window: bool,
 
-    // GPU texture caches (explicitly released via `window.drop_image` on replace/close).
+    // GPU presentation state:
+    // - macOS: zero-copy double-buffered CVPixelBuffer (`window.paint_surface`)
+    // - Windows/other: dirty-tile `RenderImage` cache explicitly released via `window.drop_image`
+    #[cfg(target_os = "macos")]
+    metal_surface: MetalSurface,
+    #[cfg(target_os = "macos")]
+    surface_dirty: bool,
+    #[cfg(not(target_os = "macos"))]
     gpu_tiles: HashMap<(u32, u32), TileTexture>,
     gpu_cursor: Option<CursorTexture>,
     last_pulled_gen: u64,
@@ -149,6 +167,8 @@ impl ScreenView {
             screens: Vec::new(),
             selected_display: None,
             server_is_apple: false,
+            apple_889: false,
+            encrypted: false,
             stats: SessionStats::default(),
             scaling,
             quality,
@@ -159,6 +179,11 @@ impl ScreenView {
             sync_clipboard,
             windows_modifier_map,
             is_standalone_window,
+            #[cfg(target_os = "macos")]
+            metal_surface: MetalSurface::new(),
+            #[cfg(target_os = "macos")]
+            surface_dirty: true,
+            #[cfg(not(target_os = "macos"))]
             gpu_tiles: HashMap::new(),
             gpu_cursor: None,
             last_pulled_gen: u64::MAX,
@@ -244,6 +269,19 @@ impl ScreenView {
                 Some(_) => None,
             };
         }
+        if self.apple_889
+            && let Some(ref session) = self.session
+        {
+            let target_id = self
+                .selected_display
+                .and_then(|idx| self.screens.get(idx))
+                .map(|s| s.id);
+            session.select_display(target_id);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.surface_dirty = true;
+        }
         cx.notify();
     }
 
@@ -256,7 +294,9 @@ impl ScreenView {
     }
 
     fn active_source_rect(&self) -> (f32, f32, f32, f32) {
-        if let Some(idx) = self.selected_display
+        // On Apple RFB 003.889, `SetDisplay` already crops the remote framebuffer server-side.
+        if !self.apple_889
+            && let Some(idx) = self.selected_display
             && let Some(sc) = self.screens.get(idx)
             && sc.width > 0
             && sc.height > 0
@@ -266,8 +306,11 @@ impl ScreenView {
         (0.0, 0.0, self.fb_width.max(1) as f32, self.fb_height.max(1) as f32)
     }
 
-    /// Release all cached GPU tile and cursor textures from the window's sprite atlas.
+    /// Release all cached GPU surface/tile and cursor textures.
     pub fn release_gpu_textures(&mut self, window: &mut Window) {
+        #[cfg(target_os = "macos")]
+        self.metal_surface.clear();
+        #[cfg(not(target_os = "macos"))]
         for (_, tile) in self.gpu_tiles.drain() {
             let _ = window.drop_image(tile.image);
         }
@@ -276,8 +319,12 @@ impl ScreenView {
         }
     }
 
-    /// Force all tiles to be uploaded again (useful after switching back to this tab).
-    pub fn mark_all_dirty(&self) {
+    /// Force a full GPU refresh (useful after switching back to this tab).
+    pub fn mark_all_dirty(&mut self) {
+        #[cfg(target_os = "macos")]
+        {
+            self.surface_dirty = true;
+        }
         if let Some(ref session) = self.session {
             session.mark_all_dirty();
         }
@@ -388,6 +435,8 @@ impl ScreenView {
                 width,
                 height,
                 server_is_apple,
+                apple_889,
+                encrypted,
             } => {
                 self.state = ConnectionState::Connected;
                 if !desktop_name.trim().is_empty() {
@@ -397,11 +446,21 @@ impl ScreenView {
                 self.fb_width = width;
                 self.fb_height = height;
                 self.server_is_apple = server_is_apple;
+                self.apple_889 = apple_889;
+                self.encrypted = encrypted;
+                #[cfg(target_os = "macos")]
+                {
+                    self.surface_dirty = true;
+                }
                 cx.notify();
             }
             RfbEvent::DesktopResized { width, height } => {
                 self.fb_width = width;
                 self.fb_height = height;
+                #[cfg(target_os = "macos")]
+                {
+                    self.surface_dirty = true;
+                }
                 cx.notify();
             }
             RfbEvent::ScreensChanged(screens) => {
@@ -579,26 +638,20 @@ impl ScreenView {
         let Some(ref session) = self.session else {
             return;
         };
-        let (dx, dy) = match event.delta {
-            ScrollDelta::Pixels(p) => (f32::from(p.x) / 24.0, f32::from(p.y) / 24.0),
-            ScrollDelta::Lines(l) => (l.x, l.y),
+        let (dx_pts, dy_pts, continuous) = match event.delta {
+            ScrollDelta::Pixels(p) => (
+                f32::from(p.x).round() as i32,
+                f32::from(p.y).round() as i32,
+                true,
+            ),
+            ScrollDelta::Lines(l) => (
+                (l.x * 24.0).round() as i32,
+                (l.y * 24.0).round() as i32,
+                false,
+            ),
         };
-
-        let v_ticks = dy.abs().round().clamp(0.0, 5.0) as u8;
-        if v_ticks > 0 {
-            let bit = if dy > 0.0 { 1 << 3 } else { 1 << 4 };
-            for _ in 0..v_ticks {
-                session.send_pointer(rx, ry, self.mouse_buttons | bit);
-                session.send_pointer(rx, ry, self.mouse_buttons);
-            }
-        }
-        let h_ticks = dx.abs().round().clamp(0.0, 5.0) as u8;
-        if h_ticks > 0 {
-            let bit = if dx > 0.0 { 1 << 5 } else { 1 << 6 };
-            for _ in 0..h_ticks {
-                session.send_pointer(rx, ry, self.mouse_buttons | bit);
-                session.send_pointer(rx, ry, self.mouse_buttons);
-            }
+        if dx_pts != 0 || dy_pts != 0 {
+            session.send_scroll(dx_pts, dy_pts, rx, ry, continuous);
         }
     }
 
@@ -753,6 +806,19 @@ impl ScreenView {
                                 .text_size(px(10.0))
                                 .text_color(theme.accent)
                                 .child("SSH"),
+                        )
+                    })
+                    .when(self.apple_889, |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(theme.accent_soft)
+                                .text_size(px(10.0))
+                                .text_color(theme.accent)
+                                .child(if self.encrypted { "ARD · Enc" } else { "ARD" }),
                         )
                     })
                     .child(
@@ -1301,14 +1367,18 @@ fn is_local_app_shortcut(mods: gpui::Modifiers, key: &str) -> bool {
     }
 }
 
-/// Custom GPUI `Element` rendering the tiled BGRA remote desktop framebuffer and cursor sprite.
+/// Custom GPUI `Element` rendering the remote desktop framebuffer and cursor sprite.
+/// - macOS: single zero-copy Metal `CVPixelBuffer` (`window.paint_surface`)
+/// - Windows/other: incremental 256x256 dirty-tile `RenderImage` quads
 struct ScreenCanvasElement {
     view: Entity<ScreenView>,
 }
 
 struct ScreenCanvasPrepaint {
     viewport: Bounds<Pixels>,
-    scale: f32,
+    #[cfg(target_os = "macos")]
+    surface: Option<CFRetained<CVPixelBuffer>>,
+    #[cfg(not(target_os = "macos"))]
     tiles: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
     cursor: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
     bg_color: gpui::Hsla,
@@ -1349,71 +1419,78 @@ impl Element for ScreenCanvasElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         self.view.update(cx, |view, _cx| {
-            // Pull incremental dirty tiles ONLY when the RFB generation counter actually advanced
-            // (zero mutex contention on mouse-move or resize repaints).
-            if let Some(ref session) = view.session {
-                let cur_gen = session.generation();
-                if cur_gen != view.last_pulled_gen {
-                    view.last_pulled_gen = cur_gen;
-                    let delta = session.pull_delta();
-                    if delta.resized {
-                        for (_, old) in view.gpu_tiles.drain() {
-                            let _ = window.drop_image(old.image);
-                        }
-                        view.fb_width = delta.fb_width;
-                        view.fb_height = delta.fb_height;
-                    }
-
-                    for tile in delta.dirty_tiles {
-                        if let Some(buf) =
-                            image::RgbaImage::from_raw(tile.width, tile.height, tile.bgra)
-                        {
-                            let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                            if let Some(old) = view.gpu_tiles.insert(
-                                (tile.tile_x, tile.tile_y),
-                                TileTexture {
-                                    pixel_x: tile.pixel_x,
-                                    pixel_y: tile.pixel_y,
-                                    width: tile.width,
-                                    height: tile.height,
-                                    image: img,
-                                },
-                            ) {
-                                let _ = window.drop_image(old.image);
-                            }
-                        }
-                    }
-
-                    if let Some(cur) = delta.cursor {
-                        let needs_upload = view
-                            .gpu_cursor
-                            .as_ref()
-                            .is_none_or(|c| c.generation != cur.generation);
-                        if needs_upload {
-                            if let Some(old) = view.gpu_cursor.take() {
-                                let _ = window.drop_image(old.image);
-                            }
-                            if let Some(buf) = image::RgbaImage::from_raw(
-                                cur.width,
-                                cur.height,
-                                (*cur.bgra).clone(),
-                            ) {
-                                let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                                view.gpu_cursor = Some(CursorTexture {
-                                    generation: cur.generation,
-                                    width: cur.width,
-                                    height: cur.height,
-                                    hotspot_x: cur.hotspot_x,
-                                    hotspot_y: cur.hotspot_y,
-                                    image: img,
-                                });
+            // Pull updated framebuffer data ONLY when the RFB generation counter actually advanced.
+            #[cfg(target_os = "macos")]
+            {
+                if let Some(ref session) = view.session {
+                    let cur_gen = session.generation();
+                    if cur_gen != view.last_pulled_gen || view.surface_dirty {
+                        view.last_pulled_gen = cur_gen;
+                        view.surface_dirty = false;
+                        let (fw, fh) = session.dimensions();
+                        if fw > 1 && fh > 1 {
+                            view.fb_width = fw;
+                            view.fb_height = fh;
+                            let (sx, sy, sw, sh) = view.active_source_rect();
+                            let (_w, _h, cursor_opt) = view.metal_surface.update_from_session(
+                                session,
+                                sx as u32,
+                                sy as u32,
+                                sw as u32,
+                                sh as u32,
+                            );
+                            if let Some(cur) = cursor_opt {
+                                upload_cursor_if_changed(view, cur, window);
                             }
                         }
                     }
                 }
             }
 
-            let (src_x, src_y, src_w, src_h) = view.active_source_rect();
+            #[cfg(not(target_os = "macos"))]
+            {
+                if let Some(ref session) = view.session {
+                    let cur_gen = session.generation();
+                    if cur_gen != view.last_pulled_gen {
+                        view.last_pulled_gen = cur_gen;
+                        let delta = session.pull_delta();
+                        if delta.resized {
+                            for (_, old) in view.gpu_tiles.drain() {
+                                let _ = window.drop_image(old.image);
+                            }
+                            view.fb_width = delta.fb_width;
+                            view.fb_height = delta.fb_height;
+                        }
+
+                        for tile in delta.dirty_tiles {
+                            if let Some(buf) =
+                                image::RgbaImage::from_raw(tile.width, tile.height, tile.bgra)
+                            {
+                                let img =
+                                    Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                                if let Some(old) = view.gpu_tiles.insert(
+                                    (tile.tile_x, tile.tile_y),
+                                    TileTexture {
+                                        pixel_x: tile.pixel_x,
+                                        pixel_y: tile.pixel_y,
+                                        width: tile.width,
+                                        height: tile.height,
+                                        image: img,
+                                    },
+                                ) {
+                                    let _ = window.drop_image(old.image);
+                                }
+                            }
+                        }
+
+                        if let Some(cur) = delta.cursor {
+                            upload_cursor_if_changed(view, cur, window);
+                        }
+                    }
+                }
+            }
+
+            let (_src_x, _src_y, src_w, src_h) = view.active_source_rect();
             let avail_w = f32::from(bounds.size.width).max(1.0);
             let avail_h = f32::from(bounds.size.height).max(1.0);
 
@@ -1426,23 +1503,27 @@ impl Element for ScreenCanvasElement {
             let draw_h = src_h * scale;
             let origin_x = f32::from(bounds.origin.x) + ((avail_w - draw_w) * 0.5).max(0.0);
             let origin_y = f32::from(bounds.origin.y) + ((avail_h - draw_h) * 0.5).max(0.0);
-            let viewport = Bounds::new(point(px(origin_x), px(origin_y)), size(px(draw_w), px(draw_h)));
+            let viewport =
+                Bounds::new(point(px(origin_x), px(origin_y)), size(px(draw_w), px(draw_h)));
 
             view.viewport_bounds = viewport;
             view.viewport_scale = scale;
 
-            let mut tiles = Vec::with_capacity(view.gpu_tiles.len());
-            for tile in view.gpu_tiles.values() {
-                let tx = origin_x + ((tile.pixel_x as f32) - src_x) * scale;
-                let ty = origin_y + ((tile.pixel_y as f32) - src_y) * scale;
-                // Expand by 0.5px on inner seams so subpixel scaling never leaves hairline gaps.
-                let tw = (tile.width as f32) * scale + 0.5;
-                let th = (tile.height as f32) * scale + 0.5;
-                tiles.push((
-                    Bounds::new(point(px(tx), px(ty)), size(px(tw), px(th))),
-                    Arc::clone(&tile.image),
-                ));
-            }
+            #[cfg(not(target_os = "macos"))]
+            let tiles = {
+                let mut tiles = Vec::with_capacity(view.gpu_tiles.len());
+                for tile in view.gpu_tiles.values() {
+                    let tx = origin_x + ((tile.pixel_x as f32) - _src_x) * scale;
+                    let ty = origin_y + ((tile.pixel_y as f32) - _src_y) * scale;
+                    let tw = (tile.width as f32) * scale + 0.5;
+                    let th = (tile.height as f32) * scale + 0.5;
+                    tiles.push((
+                        Bounds::new(point(px(tx), px(ty)), size(px(tw), px(th))),
+                        Arc::clone(&tile.image),
+                    ));
+                }
+                tiles
+            };
 
             let cursor = view.hover_pos.and_then(|pos| {
                 let cur = view.gpu_cursor.as_ref()?;
@@ -1461,7 +1542,9 @@ impl Element for ScreenCanvasElement {
 
             ScreenCanvasPrepaint {
                 viewport,
-                scale,
+                #[cfg(target_os = "macos")]
+                surface: view.metal_surface.current(),
+                #[cfg(not(target_os = "macos"))]
                 tiles,
                 cursor,
                 bg_color: view.theme.canvas_bg,
@@ -1479,10 +1562,15 @@ impl Element for ScreenCanvasElement {
         window: &mut Window,
         _cx: &mut App,
     ) {
-        let _ = prepaint.scale;
         window.paint_quad(fill(bounds, prepaint.bg_color));
 
+        #[cfg(target_os = "macos")]
+        if let Some(ref surface) = prepaint.surface {
+            window.paint_surface(prepaint.viewport, surface.clone());
+        }
+
         let clip = prepaint.viewport.intersect(&bounds);
+        #[cfg(not(target_os = "macos"))]
         for (tile_bounds, img) in &prepaint.tiles {
             let _ = window.paint_image(
                 clip,
@@ -1504,5 +1592,33 @@ impl Element for ScreenCanvasElement {
                 false,
             );
         }
+    }
+}
+
+fn upload_cursor_if_changed(
+    view: &mut ScreenView,
+    cur: blick_rfb::RemoteCursor,
+    window: &mut Window,
+) {
+    let needs_upload = view
+        .gpu_cursor
+        .as_ref()
+        .is_none_or(|c| c.generation != cur.generation);
+    if !needs_upload {
+        return;
+    }
+    if let Some(old) = view.gpu_cursor.take() {
+        let _ = window.drop_image(old.image);
+    }
+    if let Some(buf) = image::RgbaImage::from_raw(cur.width, cur.height, (*cur.bgra).clone()) {
+        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+        view.gpu_cursor = Some(CursorTexture {
+            generation: cur.generation,
+            width: cur.width,
+            height: cur.height,
+            hotspot_x: cur.hotspot_x,
+            hotspot_y: cur.hotspot_y,
+            image: img,
+        });
     }
 }

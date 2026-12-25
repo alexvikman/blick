@@ -7,6 +7,8 @@ mod actions;
 mod command_palette;
 mod file_transfer;
 mod host_editor;
+#[cfg(target_os = "macos")]
+mod macos_surface;
 mod observe_grid;
 mod quick_connect;
 mod screen_view;

@@ -7,7 +7,7 @@ use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use des::Des;
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::RfbError;
 
@@ -21,6 +21,8 @@ pub struct ArdAuthResponse {
     pub encrypted_credentials: [u8; 128],
     /// Client Diffie-Hellman public key (`g^a mod p`), left-padded to `key_len` bytes.
     pub client_public_key: Vec<u8>,
+    /// Shared 128-bit MD5 key used to unwrap the initial `RFB 003.889` record rekey (`0x44f`).
+    pub wrap_key: Zeroizing<[u8; 16]>,
 }
 
 /// Compute an ARD Security Type 30 Diffie-Hellman response given the server's parameters.
@@ -107,11 +109,13 @@ fn compute_ard_auth_deterministic(
     for chunk in plain.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(GenericArray::from_mut_slice(chunk));
     }
+    let wrap_key = Zeroizing::new(aes_key);
     aes_key.zeroize();
 
     Ok(ArdAuthResponse {
         encrypted_credentials: plain,
         client_public_key,
+        wrap_key,
     })
 }
 
