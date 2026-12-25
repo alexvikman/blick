@@ -773,12 +773,6 @@ async fn run_session_inner(
                             let h = reader.read_u16().await?;
                             let encoding = reader.read_i32().await?;
 
-                            if let Some(name) = encoding_label(encoding, pixel_format) {
-                                last_encoding_name = name;
-                                drew_pixels = true;
-                                fbu_pixels = fbu_pixels.saturating_add(u64::from(w) * u64::from(h));
-                            }
-
                             let outcome = decoder
                                 .decode_rect(&mut reader, fb, RectHeader { x, y, w, h, encoding })
                                 .await?;
@@ -787,27 +781,43 @@ async fn run_session_inner(
                             if !decoder.last_detail().is_empty() {
                                 fbu_detail = decoder.last_detail();
                             }
-
-                            let (new_w, new_h, screens_changed) = {
-                                let guard = fb.lock();
-                                let sc = guard.screens();
-                                let changed = if sc != last_screens.as_slice() {
-                                    Some(sc.to_vec())
-                                } else {
-                                    None
-                                };
-                                (guard.width(), guard.height(), changed)
-                            };
-                            if let Some(screens) = screens_changed {
-                                last_screens = screens.clone();
-                                let _ = event_tx.send(RfbEvent::ScreensChanged(screens));
+                            if let Some(name) = encoding_label(encoding, pixel_format) {
+                                last_encoding_name = name;
+                                if decoder.last_wrote_pixels() {
+                                    drew_pixels = true;
+                                    fbu_pixels =
+                                        fbu_pixels.saturating_add(u64::from(w) * u64::from(h));
+                                }
                             }
-                            if new_w != cur_width || new_h != cur_height {
-                                cur_width = new_w;
-                                cur_height = new_h;
-                                cur_w_atomic.store(cur_width, Ordering::Relaxed);
-                                cur_h_atomic.store(cur_height, Ordering::Relaxed);
-                                resized = true;
+
+                            // Only lock `fb` to inspect geometry/screens on layout pseudo-encodings.
+                            if matches!(
+                                encoding,
+                                enc::APPLE_DISPLAY_LAYOUT
+                                    | enc::DESKTOP_SIZE
+                                    | enc::EXTENDED_DESKTOP_SIZE
+                            ) {
+                                let (new_w, new_h, screens_changed) = {
+                                    let guard = fb.lock();
+                                    let sc = guard.screens();
+                                    let changed = if sc != last_screens.as_slice() {
+                                        Some(sc.to_vec())
+                                    } else {
+                                        None
+                                    };
+                                    (guard.width(), guard.height(), changed)
+                                };
+                                if let Some(screens) = screens_changed {
+                                    last_screens = screens.clone();
+                                    let _ = event_tx.send(RfbEvent::ScreensChanged(screens));
+                                }
+                                if new_w != cur_width || new_h != cur_height {
+                                    cur_width = new_w;
+                                    cur_height = new_h;
+                                    cur_w_atomic.store(cur_width, Ordering::Relaxed);
+                                    cur_h_atomic.store(cur_height, Ordering::Relaxed);
+                                    resized = true;
+                                }
                             }
 
                             rects_in_window = rects_in_window.saturating_add(1);

@@ -561,13 +561,30 @@ impl ScreenView {
         self.session = Some(session);
 
         let task = cx.spawn(async move |weak, cx| {
-            while let Some(ev) = event_rx.recv().await {
+            let mut batch = Vec::with_capacity(16);
+            while let Some(first) = event_rx.recv().await {
+                batch.clear();
+                batch.push(first);
+                // Drain any queued events in a single GPUI update pass and coalesce redundant
+                // FrameUpdated wakes so rapid 60+ fps bursts trigger at most one repaint per batch.
+                let mut saw_frame = matches!(batch[0], RfbEvent::FrameUpdated);
+                while let Ok(next) = event_rx.try_recv() {
+                    if matches!(next, RfbEvent::FrameUpdated) {
+                        if saw_frame {
+                            continue;
+                        }
+                        saw_frame = true;
+                    }
+                    batch.push(next);
+                }
                 let keep_going = cx.update(|cx| {
                     let Some(entity) = weak.upgrade() else {
                         return false;
                     };
                     entity.update(cx, |this, cx| {
-                        this.handle_rfb_event(ev, cx);
+                        for ev in batch.drain(..) {
+                            this.handle_rfb_event(ev, cx);
+                        }
                     });
                     true
                 });

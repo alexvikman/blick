@@ -59,7 +59,7 @@ pub struct FrameDelta {
     pub cursor: Option<RemoteCursor>,
 }
 
-/// Pixel bounding box (`[x0, x1) x [y0, y1)`) accumulated per double-buffered surface slot.
+/// Pixel bounding box (`[x0, x1) x [y0, y1)`), aligned to even 2x2 NV12 chroma boundaries when cropped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DirtyRect {
     pub x0: u32,
@@ -68,19 +68,133 @@ pub struct DirtyRect {
     pub y1: u32,
 }
 
-impl DirtyRect {
+const NUM_DIRTY_BANDS: usize = 64;
+
+#[inline]
+fn dirty_band_height(fb_height: u32) -> u32 {
+    let raw = fb_height.div_ceil(NUM_DIRTY_BANDS as u32).max(2);
+    // Round up to even so every band boundary aligns to 2-row NV12 chroma pairs.
+    (raw + 1) & !1
+}
+
+/// 64-band horizontal dirty-span tracker for a single double-buffered GPU surface slot.
+///
+/// Tracks independent `[x0, x1)` dirty X spans across up to 64 horizontal bands so disjoint
+/// updates (e.g. menubar + dock) only convert two narrow strips instead of the entire screen.
+#[derive(Clone)]
+struct SurfaceDirtyBands {
+    mask: u64,
+    x0: [u32; NUM_DIRTY_BANDS],
+    x1: [u32; NUM_DIRTY_BANDS],
+}
+
+impl SurfaceDirtyBands {
+    const EMPTY: Self = Self {
+        mask: 0,
+        x0: [0; NUM_DIRTY_BANDS],
+        x1: [0; NUM_DIRTY_BANDS],
+    };
+
     #[inline]
-    fn union(self, other: Self) -> Self {
-        Self {
-            x0: self.x0.min(other.x0),
-            y0: self.y0.min(other.y0),
-            x1: self.x1.max(other.x1),
-            y1: self.y1.max(other.y1),
+    fn mark_rect(&mut self, x0: u32, y0: u32, x1: u32, y1: u32, band_h: u32) {
+        if x0 >= x1 || y0 >= y1 || band_h == 0 {
+            return;
+        }
+        let b0 = ((y0 / band_h) as usize).min(NUM_DIRTY_BANDS - 1);
+        let b1 = (((y1 - 1) / band_h) as usize).min(NUM_DIRTY_BANDS - 1);
+        for b in b0..=b1 {
+            let bit = 1u64 << b;
+            if (self.mask & bit) == 0 {
+                self.mask |= bit;
+                self.x0[b] = x0;
+                self.x1[b] = x1;
+            } else {
+                self.x0[b] = self.x0[b].min(x0);
+                self.x1[b] = self.x1[b].max(x1);
+            }
+        }
+    }
+
+    fn mark_all(&mut self, w: u32, h: u32, band_h: u32) {
+        if w == 0 || h == 0 || band_h == 0 {
+            self.mask = 0;
+            return;
+        }
+        let num = (h.div_ceil(band_h) as usize).min(NUM_DIRTY_BANDS);
+        self.mask = if num == NUM_DIRTY_BANDS {
+            u64::MAX
+        } else {
+            (1u64 << num) - 1
+        };
+        self.x0[..num].fill(0);
+        self.x1[..num].fill(w);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn take_crop_rects(
+        &mut self,
+        force_full: bool,
+        sx: usize,
+        sy: usize,
+        w: usize,
+        h: usize,
+        fb_h: usize,
+        band_h: usize,
+        out: &mut Vec<DirtyRect>,
+    ) {
+        out.clear();
+        let mut mask = self.mask;
+        self.mask = 0;
+        if w == 0 || h == 0 {
+            return;
+        }
+        if force_full {
+            out.push(DirtyRect {
+                x0: 0,
+                y0: 0,
+                x1: w as u32,
+                y1: h as u32,
+            });
+            return;
+        }
+        while mask != 0 {
+            let b = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            let by0 = b * band_h;
+            let by1 = ((b + 1) * band_h).min(fb_h);
+            if by0 >= by1 {
+                continue;
+            }
+            let cx0 = (self.x0[b] as usize).max(sx).min(sx + w) - sx;
+            let cx1 = (self.x1[b] as usize).max(sx).min(sx + w) - sx;
+            let cy0 = by0.max(sy).min(sy + h) - sy;
+            let cy1 = by1.max(sy).min(sy + h) - sy;
+            if cx0 >= cx1 || cy0 >= cy1 {
+                continue;
+            }
+            let ax0 = (cx0 & !1) as u32;
+            let ay0 = (cy0 & !1) as u32;
+            let ax1 = ((cx1.saturating_add(1) & !1).min(w)) as u32;
+            let ay1 = ((cy1.saturating_add(1) & !1).min(h)) as u32;
+            if let Some(prev) = out.last_mut()
+                && prev.y1 == ay0
+                && prev.x0 == ax0
+                && prev.x1 == ax1
+            {
+                prev.y1 = ay1;
+            } else {
+                out.push(DirtyRect {
+                    x0: ax0,
+                    y0: ay0,
+                    x1: ax1,
+                    y1: ay1,
+                });
+            }
         }
     }
 }
 
-/// CPU-side BGRA8888 framebuffer with dirty-tile and dual-slot NV12 dirty-rect tracking.
+/// CPU-side BGRA8888 framebuffer with dirty-tile and 64-band dual-slot NV12 dirty tracking.
 pub struct Framebuffer {
     width: u32,
     height: u32,
@@ -89,8 +203,9 @@ pub struct Framebuffer {
     tiles_x: u32,
     tiles_y: u32,
     dirty_tiles: Vec<bool>,
-    /// Independent dirty bounding boxes for double-buffered GPU surfaces (slots 0 and 1).
-    surface_dirty: [Option<DirtyRect>; 2],
+    /// Independent 64-band dirty spans for double-buffered GPU surfaces (slots 0 and 1).
+    surface_dirty: [SurfaceDirtyBands; 2],
+    dirty_band_h: u32,
     generation: u64,
     shared_gen: Arc<AtomicU64>,
     last_pulled_width: u32,
@@ -113,7 +228,8 @@ impl Framebuffer {
             tiles_x: 0,
             tiles_y: 0,
             dirty_tiles: Vec::new(),
-            surface_dirty: [None, None],
+            surface_dirty: [SurfaceDirtyBands::EMPTY, SurfaceDirtyBands::EMPTY],
+            dirty_band_h: 2,
             generation: 0,
             shared_gen,
             last_pulled_width: 0,
@@ -141,6 +257,11 @@ impl Framebuffer {
 
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Raw tightly-packed BGRA8888 pixel slice (`width * height * 4` bytes).
+    pub fn pixels(&self) -> &[u8] {
+        &self.pixels
     }
 
     pub fn screens(&self) -> &[RemoteScreen] {
@@ -173,18 +294,16 @@ impl Framebuffer {
         self.tiles_x = w.div_ceil(TILE_SIZE);
         self.tiles_y = h.div_ceil(TILE_SIZE);
         self.dirty_tiles = vec![true; (self.tiles_x * self.tiles_y) as usize];
-        let full = DirtyRect {
-            x0: 0,
-            y0: 0,
-            x1: w,
-            y1: h,
-        };
-        self.surface_dirty = [Some(full), Some(full)];
+        self.dirty_band_h = dirty_band_height(h);
+        for slot in &mut self.surface_dirty {
+            slot.mark_all(w, h, self.dirty_band_h);
+        }
         self.bump_gen();
     }
 
-    /// Mark all tiles and both double-buffered surface slots overlapping `(x, y, w, h)` as dirty.
-    pub fn mark_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
+    /// Mark all tiles and both double-buffered surface slots overlapping `(x, y, w, h)` as dirty
+    /// without bumping the atomic generation counter (caller calls [`Self::commit_generation`]).
+    pub fn mark_dirty_no_bump(&mut self, x: u32, y: u32, w: u32, h: u32) {
         if w == 0 || h == 0 || self.width == 0 || self.height == 0 {
             return;
         }
@@ -204,31 +323,34 @@ impl Framebuffer {
                 self.dirty_tiles[row_off + tx as usize] = true;
             }
         }
-        let rect = DirtyRect {
-            x0,
-            y0,
-            x1: x1_incl + 1,
-            y1: y1_incl + 1,
-        };
+        let band_h = self.dirty_band_h;
         for slot in &mut self.surface_dirty {
-            *slot = Some(match *slot {
-                Some(prev) => prev.union(rect),
-                None => rect,
-            });
+            slot.mark_rect(x0, y0, x1_incl + 1, y1_incl + 1, band_h);
         }
+    }
+
+    /// Publish batched [`Self::mark_dirty_no_bump`] writes to readers by advancing the generation.
+    #[inline]
+    pub fn commit_generation(&mut self) {
+        self.bump_gen();
+    }
+
+    /// Mark all tiles and both double-buffered surface slots overlapping `(x, y, w, h)` as dirty.
+    pub fn mark_dirty(&mut self, x: u32, y: u32, w: u32, h: u32) {
+        if w == 0 || h == 0 || self.width == 0 || self.height == 0 {
+            return;
+        }
+        self.mark_dirty_no_bump(x, y, w, h);
         self.bump_gen();
     }
 
     /// Force every tile and both surface slots to be re-uploaded on the next pull.
     pub fn mark_all_dirty(&mut self) {
         self.dirty_tiles.fill(true);
-        let full = DirtyRect {
-            x0: 0,
-            y0: 0,
-            x1: self.width,
-            y1: self.height,
-        };
-        self.surface_dirty = [Some(full), Some(full)];
+        let (w, h, bh) = (self.width, self.height, self.dirty_band_h);
+        for slot in &mut self.surface_dirty {
+            slot.mark_all(w, h, bh);
+        }
         self.bump_gen();
     }
 
@@ -299,6 +421,37 @@ impl Framebuffer {
         }
     }
 
+    /// Fast raw-byte BGRA8888 strided rectangle blit (source alpha must already be `0xff`).
+    /// Does not mark dirty so callers can batch multiple regions and commit once.
+    pub fn blit_bgra_bytes_nodirty(
+        &mut self,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+        src: &[u8],
+        src_stride_bytes: usize,
+    ) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cw = w.min(self.width - x) as usize;
+        let ch = h.min(self.height - y) as usize;
+        let copy_bytes = cw * 4;
+        let dst_stride = (self.width as usize) * 4;
+        let base_x = (x as usize) * 4;
+
+        for row in 0..ch {
+            let s_off = row * src_stride_bytes;
+            if s_off + copy_bytes > src.len() {
+                break;
+            }
+            let d_off = (y as usize + row) * dst_stride + base_x;
+            self.pixels[d_off..d_off + copy_bytes]
+                .copy_from_slice(&src[s_off..s_off + copy_bytes]);
+        }
+    }
+
     /// Blit tightly-packed little-endian 16-bit RGB565 rows without marking dirty.
     pub fn blit_rgb565_le_nodirty(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
         if w == 0 || h == 0 || x >= self.width || y >= self.height {
@@ -359,7 +512,40 @@ impl Framebuffer {
         self.mark_dirty(x, y, cw as u32, ch as u32);
     }
 
-    /// Incrementally convert ONLY the dirty sub-rectangle for double-buffer `slot_idx` (`0` or `1`)
+    /// Drain the dirty horizontal bands for double-buffer `slot_idx` (`0` or `1`) clipped to
+    /// `(src_x, src_y, dst_w, dst_h)` and coalesced into even-aligned `DirtyRect`s in crop coordinates.
+    ///
+    /// Returns `(clamped_sx, clamped_sy, clamped_w, clamped_h)` alongside populated `out_rects`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn take_dirty_crop_rects(
+        &mut self,
+        slot_idx: usize,
+        force_full: bool,
+        src_x: u32,
+        src_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        out_rects: &mut Vec<DirtyRect>,
+    ) -> (usize, usize, usize, usize) {
+        let slot = slot_idx & 1;
+        if dst_w == 0 || dst_h == 0 || self.width == 0 || self.height == 0 {
+            self.surface_dirty[slot].mask = 0;
+            out_rects.clear();
+            return (0, 0, 0, 0);
+        }
+        let fb_w = self.width as usize;
+        let fb_h = self.height as usize;
+        let sx = (src_x as usize).min(fb_w.saturating_sub(1));
+        let sy = (src_y as usize).min(fb_h.saturating_sub(1));
+        let w = (dst_w as usize).min(fb_w - sx);
+        let h = (dst_h as usize).min(fb_h - sy);
+        let band_h = self.dirty_band_h as usize;
+
+        self.surface_dirty[slot].take_crop_rects(force_full, sx, sy, w, h, fb_h, band_h, out_rects);
+        (sx, sy, w, h)
+    }
+
+    /// Incrementally convert ONLY the dirty horizontal bands for double-buffer `slot_idx` (`0` or `1`)
     /// (or the full crop when `force_full` is true) into ITU-R BT.601 Full-Range NV12 planes.
     ///
     /// Returns the number of pixels converted (`0` when `slot_idx` has no pending pixel changes).
@@ -377,43 +563,23 @@ impl Framebuffer {
         uv_plane: &mut [u8],
         uv_stride: usize,
     ) -> u64 {
-        let slot = slot_idx & 1;
-        let dirty = self.surface_dirty[slot].take();
-        if dst_w == 0 || dst_h == 0 || self.width == 0 || self.height == 0 {
-            return 0;
+        let mut rects = Vec::with_capacity(8);
+        let (sx, sy, _w, _h) =
+            self.take_dirty_crop_rects(slot_idx, force_full, src_x, src_y, dst_w, dst_h, &mut rects);
+        let mut total_px = 0u64;
+        for rect in rects {
+            let (rx0, ry0, rx1, ry1) = (
+                rect.x0 as usize,
+                rect.y0 as usize,
+                rect.x1 as usize,
+                rect.y1 as usize,
+            );
+            self.convert_subrect_to_nv12(
+                sx, sy, rx0, ry0, rx1, ry1, y_plane, y_stride, uv_plane, uv_stride,
+            );
+            total_px += ((rx1 - rx0) as u64) * ((ry1 - ry0) as u64);
         }
-        let fb_w = self.width as usize;
-        let fb_h = self.height as usize;
-        let sx = (src_x as usize).min(fb_w.saturating_sub(1));
-        let sy = (src_y as usize).min(fb_h.saturating_sub(1));
-        let w = (dst_w as usize).min(fb_w - sx);
-        let h = (dst_h as usize).min(fb_h - sy);
-
-        let (rx0, ry0, rx1, ry1) = if force_full {
-            (0usize, 0usize, w, h)
-        } else {
-            let Some(rect) = dirty else {
-                return 0;
-            };
-            let cx0 = (rect.x0 as usize).max(sx).min(sx + w) - sx;
-            let cy0 = (rect.y0 as usize).max(sy).min(sy + h) - sy;
-            let cx1 = (rect.x1 as usize).max(sx).min(sx + w) - sx;
-            let cy1 = (rect.y1 as usize).max(sy).min(sy + h) - sy;
-            if cx0 >= cx1 || cy0 >= cy1 {
-                return 0;
-            }
-            // Align outward to even 2x2 NV12 chroma boundaries.
-            let ax0 = cx0 & !1;
-            let ay0 = cy0 & !1;
-            let ax1 = (cx1.saturating_add(1) & !1).min(w);
-            let ay1 = (cy1.saturating_add(1) & !1).min(h);
-            (ax0, ay0, ax1, ay1)
-        };
-
-        self.convert_subrect_to_nv12(
-            sx, sy, rx0, ry0, rx1, ry1, y_plane, y_stride, uv_plane, uv_stride,
-        );
-        ((rx1 - rx0) as u64) * ((ry1 - ry0) as u64)
+        total_px
     }
 
     /// Convert a rectangular crop `(src_x, src_y, dst_w, dst_h)` of the BGRA8888 framebuffer into
@@ -846,6 +1012,39 @@ mod tests {
         assert_eq!(fb.copy_dirty_crop_to_nv12(1, false, 0, 0, 4, 4, &mut y1, 4, &mut uv1, 4), 4);
         assert_eq!(y0[2 * 4 + 2], 255);
         assert_eq!(y1[2 * 4 + 2], 255);
+    }
+
+    #[test]
+    fn dirty_bands_isolate_disjoint_top_and_bottom_updates() {
+        let mut fb = Framebuffer::new(2520, 1526);
+        let mut rects = Vec::new();
+        // Drain initial full frame on slot 0.
+        fb.take_dirty_crop_rects(0, true, 0, 0, 2520, 1526, &mut rects);
+        assert_eq!(rects.len(), 1);
+        assert_eq!(
+            rects[0],
+            DirtyRect {
+                x0: 0,
+                y0: 0,
+                x1: 2520,
+                y1: 1526
+            }
+        );
+
+        // Touch only top menubar clock (100x20) and bottom dock icon (80x20).
+        fb.fill_rect(2300, 2, 100, 20, [255, 255, 255, 255]);
+        fb.fill_rect(1200, 1500, 80, 20, [200, 200, 200, 255]);
+
+        fb.take_dirty_crop_rects(0, false, 0, 0, 2520, 1526, &mut rects);
+        assert_eq!(rects.len(), 2, "disjoint top+bottom edits must stay two strips");
+        let converted_px: u64 = rects
+            .iter()
+            .map(|r| u64::from(r.x1 - r.x0) * u64::from(r.y1 - r.y0))
+            .sum();
+        assert!(
+            converted_px < 10_000,
+            "expected <10k dirty px vs 3.85M full screen, got {converted_px}"
+        );
     }
 
     #[test]

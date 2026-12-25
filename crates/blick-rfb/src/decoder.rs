@@ -124,6 +124,7 @@ pub struct DecoderState {
     scratch_out: Vec<u8>,
     last_wire_bytes: u64,
     last_detail: &'static str,
+    last_wrote_pixels: bool,
 }
 
 impl Default for DecoderState {
@@ -151,6 +152,7 @@ impl DecoderState {
             scratch_out: Vec::new(),
             last_wire_bytes: 0,
             last_detail: "",
+            last_wrote_pixels: false,
         }
     }
 
@@ -164,6 +166,11 @@ impl DecoderState {
         self.last_detail
     }
 
+    /// Whether the most recent [`Self::decode_rect`] call actually wrote pixels into the framebuffer.
+    pub fn last_wrote_pixels(&self) -> bool {
+        self.last_wrote_pixels
+    }
+
     /// Decode a single rectangle from `reader` into `fb`.
     /// Network reads happen completely lock-free; `fb` is locked only for synchronous blitting.
     pub async fn decode_rect<R: AsyncRead + Unpin>(
@@ -174,12 +181,14 @@ impl DecoderState {
     ) -> Result<RectOutcome, RfbError> {
         self.last_wire_bytes = 0;
         self.last_detail = "";
+        self.last_wrote_pixels = false;
         let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
         match rect.encoding {
             enc::LAST_RECT => Ok(RectOutcome::StopRects),
             enc::RAW => {
                 self.decode_raw(reader, fb, x as u32, y as u32, w as u32, h as u32)
                     .await?;
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::COPY_RECT => {
@@ -187,31 +196,37 @@ impl DecoderState {
                 let src_y = reader.read_u16().await? as u32;
                 fb.lock()
                     .copy_rect(src_x, src_y, x as u32, y as u32, w as u32, h as u32);
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::RRE => {
                 self.decode_rre(reader, fb, x as u32, y as u32, w as u32, h as u32)
                     .await?;
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::HEXTILE => {
                 self.decode_hextile(reader, fb, x as u32, y as u32, w as u32, h as u32)
                     .await?;
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::ZLIB => {
                 self.decode_zlib(reader, fb, x as u32, y as u32, w as u32, h as u32)
                     .await?;
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::ZRLE => {
                 self.decode_zrle(reader, fb, x as u32, y as u32, w as u32, h as u32)
                     .await?;
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::TIGHT => {
                 self.decode_tight(reader, fb, x as u32, y as u32, w as u32, h as u32)
                     .await?;
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::APPLE_ADAPTIVE => {
@@ -221,6 +236,7 @@ impl DecoderState {
             enc::APPLE_ZLIB_RGB555 => {
                 self.decode_apple_rgb555(reader, fb, x as u32, y as u32, w as u32, h as u32)
                     .await?;
+                self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
             }
             enc::APPLE_CURSOR_POS => Ok(RectOutcome::Continue),
@@ -318,9 +334,18 @@ impl DecoderState {
             Some(2) => "tables",
             _ => "other",
         };
-        let mut guard = fb.lock();
-        self.apple_adaptive
-            .decode_into(x, y, w, h, &self.scratch_in, &mut guard)?;
+        let (fb_w, fb_h) = {
+            let guard = fb.lock();
+            (guard.width() as usize, guard.height() as usize)
+        };
+        let blit = self
+            .apple_adaptive
+            .decode_lockfree(fb_w, fb_h, x, y, w, h, &self.scratch_in)?;
+        self.last_wrote_pixels = blit.has_pixels();
+        if self.last_wrote_pixels {
+            let mut guard = fb.lock();
+            self.apple_adaptive.blit_to_fb(&blit, &mut guard);
+        }
         Ok(())
     }
 

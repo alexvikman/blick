@@ -23,7 +23,9 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
-pub use framebuffer::{DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE};
+pub use framebuffer::{
+    DirtyRect, DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE,
+};
 pub use keysym::{ModifierState, char_to_keysym, gpui_key_to_keysym, x11};
 pub use profiler::SessionProfiler;
 
@@ -271,6 +273,33 @@ impl RfbSession {
     /// Pull all dirty tiles and cursor updates since the previous call.
     pub fn pull_delta(&self) -> FrameDelta {
         self.fb.lock().pull_delta()
+    }
+
+    /// Drain dirty horizontal bands for double-buffer `slot_idx` (`0` or `1`) and invoke `f`
+    /// with the locked raw BGRA pixel slice, framebuffer dimensions, clamped crop origin `(sx, sy)`,
+    /// and coalesced even-aligned dirty rectangles in crop coordinates.
+    ///
+    /// Returns `(fb_width, fb_height, cursor, result)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_dirty_crop_bgra<R>(
+        &self,
+        slot_idx: usize,
+        force_full: bool,
+        src_x: u32,
+        src_y: u32,
+        dst_w: u32,
+        dst_h: u32,
+        f: impl FnOnce(&[u8], usize, usize, usize, &[DirtyRect]) -> R,
+    ) -> (u32, u32, Option<RemoteCursor>, R) {
+        let mut guard = self.fb.lock();
+        let mut rects = Vec::with_capacity(8);
+        let (sx, sy, _w, _h) = guard.take_dirty_crop_rects(
+            slot_idx, force_full, src_x, src_y, dst_w, dst_h, &mut rects,
+        );
+        let fw = guard.width();
+        let fh = guard.height();
+        let res = f(guard.pixels(), fw as usize, sx, sy, &rects);
+        (fw, fh, guard.cursor(), res)
     }
 
     /// Incrementally convert ONLY the dirty sub-rectangle for double-buffered surface slot

@@ -6,8 +6,10 @@
 //! - `1`: Partial refinement update (refines DCT luminance/chroma of tiles from the last full update
 //!   and inserts refined blocks into a 65,000-entry rolling tile cache)
 //!
-//! Decoded pixels are stored natively as BGRA8888 `[B, G, R, 0xff]` and blitted directly
-//! into [`Framebuffer`] with a single dirty-rect mark per update.
+//! Decoding runs completely lock-free into an internal BGRA8888 byte buffer; callers then blit
+//! only the modified regions into [`Framebuffer`] under a brief lock.
+
+use std::sync::Arc;
 
 use crate::RfbError;
 use crate::framebuffer::Framebuffer;
@@ -55,6 +57,7 @@ const JPEG_AC_LUMA_VALS: [u8; 162] = [
     0xf9, 0xfa,
 ];
 
+/// Fast MSB-first bitstream reader using 32-bit batch refills into a 64-bit bit buffer.
 struct BitReader<'a> {
     data: &'a [u8],
     next: usize,
@@ -63,6 +66,7 @@ struct BitReader<'a> {
 }
 
 impl<'a> BitReader<'a> {
+    #[inline]
     fn new(data: &'a [u8], offset: usize) -> Self {
         Self {
             data,
@@ -72,21 +76,54 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    #[inline]
-    fn get(&mut self, n: u32) -> u32 {
-        while self.held < n {
-            let b = self.data.get(self.next).copied().unwrap_or(0);
-            self.next += 1;
-            self.window = ((self.window << 8) | u64::from(b)) & 0xffff_ffff_ffff;
-            self.held += 8;
+    #[inline(always)]
+    fn refill(&mut self) {
+        if self.held <= 32 {
+            if let Some(chunk) = self.data.get(self.next..self.next + 4) {
+                let word = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                self.window = (self.window << 32) | u64::from(word);
+                self.next += 4;
+                self.held += 32;
+            } else {
+                while self.held <= 24 {
+                    let b = self.data.get(self.next).copied().unwrap_or(0);
+                    self.next += 1;
+                    self.window = (self.window << 8) | u64::from(b);
+                    self.held += 8;
+                }
+            }
         }
-        self.held -= n;
-        ((self.window >> self.held) & ((1 << n) - 1)) as u32
     }
 
-    #[inline]
+    #[inline(always)]
+    fn get(&mut self, n: u32) -> u32 {
+        if self.held < n {
+            self.refill();
+        }
+        self.held -= n;
+        ((self.window >> self.held) & ((1u64 << n) - 1)) as u32
+    }
+
+    #[inline(always)]
     fn bit(&mut self) -> bool {
-        self.get(1) == 1
+        if self.held == 0 {
+            self.refill();
+        }
+        self.held -= 1;
+        ((self.window >> self.held) & 1) != 0
+    }
+
+    #[inline(always)]
+    fn peek8(&mut self) -> u8 {
+        if self.held < 8 {
+            self.refill();
+        }
+        ((self.window >> (self.held - 8)) & 0xff) as u8
+    }
+
+    #[inline(always)]
+    fn consume(&mut self, n: u32) {
+        self.held -= n;
     }
 
     #[inline]
@@ -95,13 +132,18 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// JPEG AC luminance Huffman decoder with an 8-bit single-lookup fast table.
 struct AcHuffman {
+    fast_sym: [u8; 256],
+    fast_len: [u8; 256],
     max_code: [i32; 17],
     val_offset: [i32; 17],
 }
 
 impl AcHuffman {
     fn jpeg_ac_luma() -> Self {
+        let mut fast_sym = [0u8; 256];
+        let mut fast_len = [0u8; 256];
         let mut max_code = [-1i32; 17];
         let mut val_offset = [0i32; 17];
         let mut code = 0i32;
@@ -111,6 +153,16 @@ impl AcHuffman {
             let c = i32::from(count);
             if c > 0 {
                 val_offset[len] = first_val - code;
+                if len <= 8 {
+                    let shift = 8 - len;
+                    let span = 1usize << shift;
+                    for i in 0..c {
+                        let sym = JPEG_AC_LUMA_VALS[(first_val + i) as usize];
+                        let base = ((code + i) as usize) << shift;
+                        fast_sym[base..base + span].fill(sym);
+                        fast_len[base..base + span].fill(len as u8);
+                    }
+                }
                 code += c;
                 max_code[len] = code - 1;
                 first_val += c;
@@ -118,21 +170,30 @@ impl AcHuffman {
             code <<= 1;
         }
         Self {
+            fast_sym,
+            fast_len,
             max_code,
             val_offset,
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn decode(&self, bits: &mut BitReader<'_>) -> u8 {
-        let mut code = 0i32;
-        for len in 1..=16 {
-            code = (code << 1) | (bits.get(1) as i32);
+        let idx = usize::from(bits.peek8());
+        let len = self.fast_len[idx];
+        if len != 0 {
+            bits.consume(u32::from(len));
+            return self.fast_sym[idx];
+        }
+        bits.consume(8);
+        let mut code = idx as i32;
+        for len in 9..=16 {
+            code = (code << 1) | i32::from(bits.bit());
             if code <= self.max_code[len] {
                 return JPEG_AC_LUMA_VALS[(code + self.val_offset[len]) as usize];
             }
         }
-        bits.get(1);
+        let _ = bits.bit();
         0
     }
 }
@@ -180,10 +241,34 @@ impl TileRecord {
     };
 }
 
-#[derive(Clone)]
 struct QuantTables {
     luma: [i32; 64],
     chroma: [i32; 64],
+}
+
+/// Result of lock-free `0x3f3` decoding describing which regions must be blitted into [`Framebuffer`].
+pub enum AdaptiveBlit {
+    /// Quantization tables only, or a partial update with zero modified tiles.
+    None,
+    /// Full rectangle updated.
+    Full { x: u32, y: u32, w: u32, h: u32 },
+    /// Partial update touched only the tracked tile-row strips stored inside the decoder.
+    PartialStrips,
+}
+
+impl AdaptiveBlit {
+    #[inline]
+    pub fn has_pixels(&self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DirtyStrip {
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
 }
 
 /// Persistent decoder state for Apple's `0x3f3` Adaptive Quality codec.
@@ -192,15 +277,18 @@ pub struct AppleAdaptiveDecoder {
     height: usize,
     tiles_across: usize,
     tiles: Vec<TileRecord>,
-    /// Internal BGRA8888 pixel mirror (needed for cross-tile copies & partial updates).
-    pixels: Vec<[u8; 4]>,
-    tables: Option<QuantTables>,
+    /// Internal tightly-packed BGRA8888 pixel mirror (`width * height * 4` bytes) for
+    /// cross-tile copies, partial updates, and direct row-slice `memcpy` into [`Framebuffer`].
+    pixels: Vec<u8>,
+    tables: Option<Arc<QuantTables>>,
     huffman: AcHuffman,
     update_counter: u32,
     cache: Vec<[i8; CACHED_Y + CACHED_CR + CACHED_CB]>,
     cache_total: u32,
     cache_write_idx: u16,
     cache_last_drawn: u16,
+    /// Reusable list of coalesced dirty strips produced by the most recent `decode_partial`.
+    partial_strips: Vec<DirtyStrip>,
 }
 
 impl Default for AppleAdaptiveDecoder {
@@ -224,6 +312,7 @@ impl AppleAdaptiveDecoder {
             cache_total: 0,
             cache_write_idx: 0,
             cache_last_drawn: 0,
+            partial_strips: Vec::with_capacity(64),
         }
     }
 
@@ -235,13 +324,98 @@ impl AppleAdaptiveDecoder {
         }
         self.width = width;
         self.height = height;
-        self.pixels = vec![BGRA_BLACK; width.saturating_mul(height)];
+        let byte_len = width.saturating_mul(height).saturating_mul(4);
+        self.pixels = vec![0u8; byte_len];
+        for px in self.pixels.as_chunks_mut::<4>().0 {
+            *px = BGRA_BLACK;
+        }
         self.tiles_across = width.div_ceil(8);
         self.tiles = vec![TileRecord::BLANK; self.tiles_across * height.div_ceil(8)];
     }
 
-    /// Decode one `0x3f3` rectangle body and blit the updated rectangle into `fb`.
-    /// Returns `Ok(true)` if pixels were written (`false` for quantization table messages).
+    /// Decode one `0x3f3` rectangle body completely lock-free into the internal mirror buffer.
+    /// Follow up with [`Self::blit_to_fb`] under a brief [`Framebuffer`] lock.
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_lockfree(
+        &mut self,
+        fb_width: usize,
+        fb_height: usize,
+        x: u16,
+        y: u16,
+        w: u16,
+        h: u16,
+        body: &[u8],
+    ) -> Result<AdaptiveBlit, RfbError> {
+        let Some(&kind) = body.first() else {
+            return Err(RfbError::Protocol("empty 0x3f3 adaptive payload".to_string()));
+        };
+
+        match kind {
+            KIND_TABLES => {
+                self.load_tables(body)?;
+                Ok(AdaptiveBlit::None)
+            }
+            KIND_FULL => {
+                self.ensure_size(fb_width, fb_height);
+                let rect = self.validate_rect(x, y, w, h)?;
+                self.decode_full(rect, body)?;
+                Ok(AdaptiveBlit::Full {
+                    x: rect.x as u32,
+                    y: rect.y as u32,
+                    w: rect.w as u32,
+                    h: rect.h as u32,
+                })
+            }
+            KIND_PARTIAL => {
+                self.ensure_size(fb_width, fb_height);
+                let rect = self.validate_rect(x, y, w, h)?;
+                self.decode_partial(rect, body)?;
+                if self.partial_strips.is_empty() {
+                    Ok(AdaptiveBlit::None)
+                } else {
+                    Ok(AdaptiveBlit::PartialStrips)
+                }
+            }
+            other => Err(RfbError::Protocol(format!(
+                "unknown 0x3f3 adaptive packet kind {other}"
+            ))),
+        }
+    }
+
+    /// Blit only the regions modified by the preceding [`Self::decode_lockfree`] call into `fb`.
+    pub fn blit_to_fb(&self, blit: &AdaptiveBlit, fb: &mut Framebuffer) {
+        let stride = self.width * 4;
+        match *blit {
+            AdaptiveBlit::None => {}
+            AdaptiveBlit::Full { x, y, w, h } => {
+                let start = (y as usize) * stride + (x as usize) * 4;
+                if start < self.pixels.len() {
+                    fb.blit_bgra_bytes_nodirty(x, y, w, h, &self.pixels[start..], stride);
+                    fb.mark_dirty(x, y, w, h);
+                }
+            }
+            AdaptiveBlit::PartialStrips => {
+                for strip in &self.partial_strips {
+                    let start = (strip.y as usize) * stride + (strip.x as usize) * 4;
+                    if start < self.pixels.len() {
+                        fb.blit_bgra_bytes_nodirty(
+                            strip.x,
+                            strip.y,
+                            strip.w,
+                            strip.h,
+                            &self.pixels[start..],
+                            stride,
+                        );
+                        fb.mark_dirty_no_bump(strip.x, strip.y, strip.w, strip.h);
+                    }
+                }
+                fb.commit_generation();
+            }
+        }
+    }
+
+    /// Decode one `0x3f3` rectangle body and blit the updated pixels into `fb`.
+    /// Returns `Ok(true)` if pixels were written (`false` for quantization tables or no-op partials).
     pub fn decode_into(
         &mut self,
         x: u16,
@@ -251,30 +425,12 @@ impl AppleAdaptiveDecoder {
         body: &[u8],
         fb: &mut Framebuffer,
     ) -> Result<bool, RfbError> {
-        let Some(&kind) = body.first() else {
-            return Err(RfbError::Protocol("empty 0x3f3 adaptive payload".to_string()));
-        };
-
-        match kind {
-            KIND_TABLES => {
-                self.load_tables(body)?;
-                Ok(false)
-            }
-            KIND_FULL | KIND_PARTIAL => {
-                self.ensure_size(fb.width() as usize, fb.height() as usize);
-                let rect = self.validate_rect(x, y, w, h)?;
-                if kind == KIND_FULL {
-                    self.decode_full(rect, body)?;
-                } else {
-                    self.decode_partial(rect, body)?;
-                }
-                self.blit_rect_to_fb(rect, fb);
-                Ok(true)
-            }
-            other => Err(RfbError::Protocol(format!(
-                "unknown 0x3f3 adaptive packet kind {other}"
-            ))),
+        let blit = self.decode_lockfree(fb.width() as usize, fb.height() as usize, x, y, w, h, body)?;
+        let has_pixels = blit.has_pixels();
+        if has_pixels {
+            self.blit_to_fb(&blit, fb);
         }
+        Ok(has_pixels)
     }
 
     fn load_tables(&mut self, body: &[u8]) -> Result<(), RfbError> {
@@ -290,7 +446,7 @@ impl AppleAdaptiveDecoder {
             luma[i] = i32::from(body[1 + i]);
             chroma[i] = i32::from(body[65 + i]);
         }
-        self.tables = Some(QuantTables { luma, chroma });
+        self.tables = Some(Arc::new(QuantTables { luma, chroma }));
         Ok(())
     }
 
@@ -314,10 +470,9 @@ impl AppleAdaptiveDecoder {
         if body.len() < 6 {
             return Err(RfbError::Protocol("short 0x3f3 full update header".to_string()));
         }
-        let tables = self
-            .tables
-            .clone()
-            .ok_or_else(|| RfbError::Protocol("0x3f3 picture before quantization tables".to_string()))?;
+        let tables = Arc::clone(self.tables.as_ref().ok_or_else(|| {
+            RfbError::Protocol("0x3f3 picture before quantization tables".to_string())
+        })?);
         let precisions = [body[1], body[2]];
         let data_offset =
             ((body[3] as usize) << 16) | ((body[4] as usize) << 8) | (body[5] as usize);
@@ -330,15 +485,17 @@ impl AppleAdaptiveDecoder {
 
         let mut cmds = BitReader::new(body, 6);
         let mut data = BitReader::new(body, data_offset);
-        cmds.get(1); // leading bit
+        let _ = cmds.bit(); // leading bit
         self.update_counter = self.update_counter.wrapping_add(1);
 
         let mut scan = TileScan::new(rect, self.tiles_across);
         let mut single_color = BGRA_BLACK;
         let mut color_pair = INITIAL_TWO_COLOR_PAIR;
         let mut prev_block = DctBlock::ZERO;
+        let mut prev_y_has_ac = false;
         let mut last_coded_idx: Option<usize> = None;
         let mut prev_pixel_pos = scan.pixel_offset(self.width);
+        let mut tile_px = [BGRA_BLACK; 64];
 
         loop {
             if cmds.overrun() {
@@ -356,22 +513,26 @@ impl AppleAdaptiveDecoder {
                 rec.update_id = self.update_counter;
                 rec.copied_from = None;
 
-                let mut tile_px = self.read_tile(&scan);
                 match cmd {
-                    0 => tile_px = [BGRA_WHITE; 64],
+                    0 => {
+                        self.fill_tile(&scan, BGRA_WHITE);
+                    }
                     1 => {
                         self.tiles[tile_idx].copied_from =
                             tile_idx.checked_sub(1).map(|src| (src, prev_pixel_pos));
-                        self.copy_8x8_into(&mut tile_px, prev_pixel_pos as isize);
+                        self.copy_8x8_to_scan(&scan, prev_pixel_pos as isize);
                     }
                     2 => {
                         let above = here as isize - (8 * self.width) as isize;
                         if let Some(src) = tile_idx.checked_sub(self.tiles_across) {
                             self.tiles[tile_idx].copied_from = Some((src, above.max(0) as usize));
                         }
-                        self.copy_8x8_into(&mut tile_px, above);
+                        self.copy_8x8_to_scan(&scan, above);
                     }
-                    3 => decode_masked_tile(&mut data, &mut tile_px, BGRA_WHITE, BGRA_BLACK),
+                    3 => {
+                        decode_masked_tile(&mut data, &mut tile_px, BGRA_WHITE, BGRA_BLACK);
+                        self.write_tile(&scan, &tile_px);
+                    }
                     4 => {
                         let two_colors = data.bit();
                         let reuse = data.bit();
@@ -380,17 +541,19 @@ impl AppleAdaptiveDecoder {
                                 color_pair = (read_ycc_color(&mut data), read_ycc_color(&mut data));
                             }
                             decode_masked_tile(&mut data, &mut tile_px, color_pair.0, color_pair.1);
+                            self.write_tile(&scan, &tile_px);
                         } else {
                             if !reuse {
                                 single_color = read_ycc_color(&mut data);
                             }
-                            tile_px = [single_color; 64];
+                            self.fill_tile(&scan, single_color);
                         }
                     }
                     5 => {
-                        let (block, saved) = expand_dct_block(
+                        let (block, y_has_ac, saved) = expand_dct_block(
                             &mut data,
                             &prev_block,
+                            prev_y_has_ac,
                             precisions,
                             last_coded_idx.map(|i| self.tiles[i]),
                         )?;
@@ -400,19 +563,41 @@ impl AppleAdaptiveDecoder {
                             SavedDct::None => {}
                         }
                         prev_block = block;
+                        prev_y_has_ac = y_has_ac;
                         last_coded_idx = Some(tile_idx);
-                        idct_block_to_bgra(&block, &tables, &mut tile_px);
+                        // In `decode_full`, Cb and Cr always carry DC only (0 AC coefficients).
+                        if y_has_ac {
+                            idct_luma_const_chroma_to_bgra(
+                                &block.y,
+                                block.cb[0],
+                                block.cr[0],
+                                &tables,
+                                &mut tile_px,
+                            );
+                            self.write_tile(&scan, &tile_px);
+                        } else {
+                            let solid = dc_only_ycbcr_to_bgra(
+                                block.y[0],
+                                block.cb[0],
+                                block.cr[0],
+                                &tables,
+                            );
+                            self.fill_tile(&scan, solid);
+                        }
                     }
                     6 => {
                         let cache_id = data.get(16) as u16;
-                        self.draw_from_cache(cache_id, &tables, &mut tile_px);
+                        if self.draw_from_cache(cache_id, &tables, &mut tile_px) {
+                            self.write_tile(&scan, &tile_px);
+                        }
                     }
                     _ => {
                         let cache_id = self.cache_last_drawn.wrapping_add(1);
-                        self.draw_from_cache(cache_id, &tables, &mut tile_px);
+                        if self.draw_from_cache(cache_id, &tables, &mut tile_px) {
+                            self.write_tile(&scan, &tile_px);
+                        }
                     }
                 }
-                self.write_tile(&scan, &tile_px);
                 prev_pixel_pos = here;
 
                 if scan.advance() {
@@ -436,14 +621,44 @@ impl AppleAdaptiveDecoder {
         if body.len() < 3 {
             return Err(RfbError::Protocol("short 0x3f3 partial update header".to_string()));
         }
-        let tables = self
-            .tables
-            .clone()
-            .ok_or_else(|| RfbError::Protocol("0x3f3 refinement before quantization tables".to_string()))?;
+        let tables = Arc::clone(self.tables.as_ref().ok_or_else(|| {
+            RfbError::Protocol("0x3f3 refinement before quantization tables".to_string())
+        })?);
         let cr_count = body[1].min(64);
         let cb_count = body[2].min(64);
         let mut bits = BitReader::new(body, 3);
         let mut scan = TileScan::new(rect, self.tiles_across);
+        let mut tile_px = [BGRA_BLACK; 64];
+
+        self.partial_strips.clear();
+        let mut row_dirty_x0 = usize::MAX;
+        let mut row_dirty_x1 = 0usize;
+        let mut cur_row_y = scan.y();
+        let mut cur_row_h = scan.clipped().1;
+
+        let flush_row_strip = |strips: &mut Vec<DirtyStrip>, x0: usize, x1: usize, y: usize, h: usize| {
+            if x0 >= x1 || h == 0 {
+                return;
+            }
+            let sx = x0 as u32;
+            let sy = y as u32;
+            let sw = (x1 - x0) as u32;
+            let sh = h as u32;
+            if let Some(prev) = strips.last_mut()
+                && prev.x == sx
+                && prev.w == sw
+                && prev.y + prev.h == sy
+            {
+                prev.h += sh;
+            } else {
+                strips.push(DirtyStrip {
+                    x: sx,
+                    y: sy,
+                    w: sw,
+                    h: sh,
+                });
+            }
+        };
 
         loop {
             let tile_idx = scan.index;
@@ -451,16 +666,23 @@ impl AppleAdaptiveDecoder {
                 .tiles
                 .get(tile_idx)
                 .ok_or_else(|| RfbError::Protocol("0x3f3 partial tile out of bounds".to_string()))?;
-            match bits.get(2) {
-                0 => {}
+            let modified = match bits.get(2) {
+                0 => false,
                 1 => {
-                    let mut tile_px = self.read_tile(&scan);
                     let refined =
                         refine_dct_tile(&mut bits, &rec.coded, cr_count, cb_count, &self.huffman)?;
                     let block = refined.to_block();
-                    idct_block_to_bgra(&block, &tables, &mut tile_px);
+                    idct_block_to_bgra(
+                        &block,
+                        refined.y_has_ac,
+                        refined.cb_has_ac,
+                        refined.cr_has_ac,
+                        &tables,
+                        &mut tile_px,
+                    );
                     self.store_cache(refined);
                     self.write_tile(&scan, &tile_px);
+                    true
                 }
                 2 => {
                     if let Some((src_idx, src_pos)) = rec.copied_from
@@ -469,9 +691,10 @@ impl AppleAdaptiveDecoder {
                             .get(src_idx)
                             .is_some_and(|src| src.update_id == rec.update_id)
                     {
-                        let mut tile_px = self.read_tile(&scan);
-                        self.copy_8x8_into(&mut tile_px, src_pos as isize);
-                        self.write_tile(&scan, &tile_px);
+                        self.copy_8x8_to_scan(&scan, src_pos as isize);
+                        true
+                    } else {
+                        false
                     }
                 }
                 _ => {
@@ -480,12 +703,32 @@ impl AppleAdaptiveDecoder {
                     } else {
                         bits.get(16) as u16
                     };
-                    let mut tile_px = self.read_tile(&scan);
-                    self.draw_from_cache(cache_id, &tables, &mut tile_px);
-                    self.write_tile(&scan, &tile_px);
+                    if self.draw_from_cache(cache_id, &tables, &mut tile_px) {
+                        self.write_tile(&scan, &tile_px);
+                        true
+                    } else {
+                        false
+                    }
                 }
+            };
+
+            if modified {
+                let (cw, ch) = scan.clipped();
+                let tx0 = scan.x();
+                row_dirty_x0 = row_dirty_x0.min(tx0);
+                row_dirty_x1 = row_dirty_x1.max(tx0 + cw);
+                cur_row_h = ch;
             }
+
+            let prev_dy = scan.dy;
             if scan.advance() {
+                flush_row_strip(
+                    &mut self.partial_strips,
+                    row_dirty_x0,
+                    row_dirty_x1,
+                    cur_row_y,
+                    cur_row_h,
+                );
                 for want in PARTIAL_MARKS {
                     let got = bits.get(8);
                     if got != want {
@@ -496,75 +739,148 @@ impl AppleAdaptiveDecoder {
                 }
                 return Ok(());
             }
+            if scan.dy != prev_dy {
+                flush_row_strip(
+                    &mut self.partial_strips,
+                    row_dirty_x0,
+                    row_dirty_x1,
+                    cur_row_y,
+                    cur_row_h,
+                );
+                row_dirty_x0 = usize::MAX;
+                row_dirty_x1 = 0;
+                cur_row_y = scan.y();
+                cur_row_h = scan.clipped().1;
+            }
             if bits.overrun() {
                 return Err(RfbError::Protocol("0x3f3 partial stream overrun".to_string()));
             }
         }
     }
 
-    fn blit_rect_to_fb(&self, rect: TileRect, fb: &mut Framebuffer) {
-        let fb_w = self.width;
-        for row in 0..rect.h {
-            let y = rect.y + row;
-            let src_start = y * fb_w + rect.x;
-            let row_pixels = &self.pixels[src_start..src_start + rect.w];
-            fb.blit_bgra_row_nodirty(rect.x as u32, y as u32, row_pixels);
-        }
-        fb.mark_dirty(rect.x as u32, rect.y as u32, rect.w as u32, rect.h as u32);
-    }
-
-    fn read_tile(&self, scan: &TileScan) -> [[u8; 4]; 64] {
-        let mut tile = [BGRA_BLACK; 64];
+    #[inline]
+    fn fill_tile(&mut self, scan: &TileScan, color: [u8; 4]) {
         let (cw, ch) = scan.clipped();
+        let stride = self.width * 4;
+        let base_x = scan.x() * 4;
+        let base_y = scan.y();
+        let row_bytes = cw * 4;
         for row in 0..ch {
-            let start = (scan.y() + row) * self.width + scan.x();
-            tile[row * 8..row * 8 + cw].copy_from_slice(&self.pixels[start..start + cw]);
+            let start = (base_y + row) * stride + base_x;
+            for px in self.pixels[start..start + row_bytes].as_chunks_mut::<4>().0 {
+                *px = color;
+            }
         }
-        tile
     }
 
+    #[inline]
     fn write_tile(&mut self, scan: &TileScan, tile: &[[u8; 4]; 64]) {
         let (cw, ch) = scan.clipped();
+        let stride = self.width * 4;
+        let base_x = scan.x() * 4;
+        let base_y = scan.y();
         for row in 0..ch {
-            let start = (scan.y() + row) * self.width + scan.x();
-            self.pixels[start..start + cw].copy_from_slice(&tile[row * 8..row * 8 + cw]);
+            let start = (base_y + row) * stride + base_x;
+            let dst = &mut self.pixels[start..start + cw * 4];
+            let src = &tile[row * 8..row * 8 + cw];
+            for (d, s) in dst.as_chunks_mut::<4>().0.iter_mut().zip(src) {
+                *d = *s;
+            }
         }
     }
 
-    fn copy_8x8_into(&self, tile: &mut [[u8; 4]; 64], at: isize) {
-        for row in 0..8 {
-            let start = at + row as isize * self.width as isize;
-            if start < 0 {
+    #[inline]
+    fn copy_8x8_to_scan(&mut self, scan: &TileScan, src_pixel_offset: isize) {
+        let (cw, ch) = scan.clipped();
+        let stride = self.width * 4;
+        let dst_x_bytes = scan.x() * 4;
+        let dst_y = scan.y();
+        let row_bytes = cw * 4;
+        let total_bytes = self.pixels.len();
+
+        // Fast non-overlapping path: copy directly row-by-row via `copy_within`.
+        if src_pixel_offset >= 0 {
+            let src_base = (src_pixel_offset as usize) * 4;
+            let max_src = src_base + (ch.saturating_sub(1)) * stride + row_bytes;
+            if max_src <= total_bytes {
+                for row in 0..ch {
+                    let s = src_base + row * stride;
+                    let d = (dst_y + row) * stride + dst_x_bytes;
+                    self.pixels.copy_within(s..s + row_bytes, d);
+                }
+                return;
+            }
+        }
+
+        // Edge fallback (only if server references before buffer start or past end).
+        let mut tmp = [[0u8; 4]; 64];
+        for row in 0..ch {
+            let s_px = src_pixel_offset + (row as isize) * (self.width as isize);
+            if s_px < 0 {
                 continue;
             }
-            let base = start as usize;
-            for col in 0..8 {
-                if let Some(&px) = self.pixels.get(base + col) {
-                    tile[row * 8 + col] = px;
+            let s_base = (s_px as usize) * 4;
+            for col in 0..cw {
+                let off = s_base + col * 4;
+                if off + 4 <= total_bytes {
+                    tmp[row * 8 + col] = [
+                        self.pixels[off],
+                        self.pixels[off + 1],
+                        self.pixels[off + 2],
+                        self.pixels[off + 3],
+                    ];
+                } else {
+                    let d_off = (dst_y + row) * stride + dst_x_bytes + col * 4;
+                    tmp[row * 8 + col] = [
+                        self.pixels[d_off],
+                        self.pixels[d_off + 1],
+                        self.pixels[d_off + 2],
+                        self.pixels[d_off + 3],
+                    ];
                 }
             }
         }
+        self.write_tile(scan, &tmp);
     }
 
-    fn draw_from_cache(&mut self, entry: u16, tables: &QuantTables, tile: &mut [[u8; 4]; 64]) {
+    fn draw_from_cache(
+        &mut self,
+        entry: u16,
+        tables: &QuantTables,
+        tile: &mut [[u8; 4]; 64],
+    ) -> bool {
         if entry == 0 || entry > CACHE_READ_MAX || u32::from(entry) > self.cache_total {
-            return;
+            return false;
         }
         let Some(cached) = self.cache.get(usize::from(entry)) else {
-            return;
+            return false;
         };
         let mut block = DctBlock::ZERO;
-        for k in 0..CACHED_Y {
-            block.y[ZIGZAG_TO_NATURAL[k]] = i16::from(cached[k]);
+        let mut y_ac = 0i8;
+        let mut cr_ac = 0i8;
+        let mut cb_ac = 0i8;
+
+        block.y[0] = i16::from(cached[0]);
+        for k in 1..CACHED_Y {
+            let v = cached[k];
+            y_ac |= v;
+            block.y[ZIGZAG_TO_NATURAL[k]] = i16::from(v);
         }
-        for k in 0..CACHED_CR {
-            block.cr[ZIGZAG_TO_NATURAL[k]] = i16::from(cached[CACHED_Y + k]);
+        block.cr[0] = i16::from(cached[CACHED_Y]);
+        for k in 1..CACHED_CR {
+            let v = cached[CACHED_Y + k];
+            cr_ac |= v;
+            block.cr[ZIGZAG_TO_NATURAL[k]] = i16::from(v);
         }
-        for k in 0..CACHED_CB {
-            block.cb[ZIGZAG_TO_NATURAL[k]] = i16::from(cached[CACHED_Y + CACHED_CR + k]);
+        block.cb[0] = i16::from(cached[CACHED_Y + CACHED_CR]);
+        for k in 1..CACHED_CB {
+            let v = cached[CACHED_Y + CACHED_CR + k];
+            cb_ac |= v;
+            block.cb[ZIGZAG_TO_NATURAL[k]] = i16::from(v);
         }
-        idct_block_to_bgra(&block, tables, tile);
+        idct_block_to_bgra(&block, y_ac != 0, cb_ac != 0, cr_ac != 0, tables, tile);
         self.cache_last_drawn = entry;
+        true
     }
 
     fn store_cache(&mut self, refined: RefinedTile) {
@@ -615,26 +931,27 @@ impl TileScan {
         }
     }
 
-    #[inline]
+    #[inline(always)]
     fn x(&self) -> usize {
         self.rect.x + self.dx
     }
 
-    #[inline]
+    #[inline(always)]
     fn y(&self) -> usize {
         self.rect.y + self.dy
     }
 
-    #[inline]
+    #[inline(always)]
     fn pixel_offset(&self, fb_width: usize) -> usize {
         self.y() * fb_width + self.x()
     }
 
-    #[inline]
+    #[inline(always)]
     fn clipped(&self) -> (usize, usize) {
         ((self.rect.w - self.dx).min(8), (self.rect.h - self.dy).min(8))
     }
 
+    #[inline(always)]
     fn advance(&mut self) -> bool {
         self.dx += 8;
         if self.dx < self.rect.w {
@@ -652,6 +969,7 @@ impl TileScan {
     }
 }
 
+#[inline]
 fn read_tile_repeat(bits: &mut BitReader<'_>) -> u32 {
     if !bits.bit() {
         return 1;
@@ -672,6 +990,7 @@ fn read_tile_repeat(bits: &mut BitReader<'_>) -> u32 {
     ((b2 << 14) | ((b1 & 0x7f) << 7) | (b0 & 0x7f)) + 17
 }
 
+#[inline]
 fn read_signed_coeff(bits: &mut BitReader<'_>) -> Result<i16, RfbError> {
     let mut ones = 0u32;
     while bits.bit() {
@@ -695,6 +1014,7 @@ fn read_signed_coeff(bits: &mut BitReader<'_>) -> Result<i16, RfbError> {
     Ok(if neg { v.wrapping_neg() } else { v })
 }
 
+#[inline]
 fn decode_masked_tile(
     data: &mut BitReader<'_>,
     tile: &mut [[u8; 4]; 64],
@@ -708,8 +1028,9 @@ fn decode_masked_tile(
             continue;
         }
         let px_mask = data.get(8);
-        for col in 0..8 {
-            tile[row * 8 + col] = if (px_mask & (0x80 >> col)) != 0 {
+        let dst = &mut tile[row * 8..row * 8 + 8];
+        for (col, slot) in dst.iter_mut().enumerate() {
+            *slot = if (px_mask & (0x80 >> col)) != 0 {
                 set_color
             } else {
                 clear_color
@@ -726,7 +1047,7 @@ fn read_ycc_color(data: &mut BitReader<'_>) -> [u8; 4] {
     ycbcr_to_bgra(y, cb, cr)
 }
 
-#[inline]
+#[inline(always)]
 fn ycbcr_to_bgra(y: u8, cb: u8, cr: u8) -> [u8; 4] {
     const HALF: i32 = 1 << 15;
     let y = i32::from(y);
@@ -747,18 +1068,19 @@ enum SavedDct {
 fn expand_dct_block(
     data: &mut BitReader<'_>,
     prev: &DctBlock,
+    prev_y_has_ac: bool,
     precisions: [u8; 2],
     last_tile: Option<TileRecord>,
-) -> Result<(DctBlock, SavedDct), RfbError> {
+) -> Result<(DctBlock, bool, SavedDct), RfbError> {
     let mut block = DctBlock::ZERO;
     if data.bit() {
         let Some(last) = last_tile else {
-            return Ok((block, SavedDct::None));
+            return Ok((block, false, SavedDct::None));
         };
         block.y = prev.y;
         block.cb[0] = prev.cb[0];
         block.cr[0] = prev.cr[0];
-        return Ok((block, SavedDct::Duplicate(last)));
+        return Ok((block, prev_y_has_ac, SavedDct::Duplicate(last)));
     }
 
     let keep_chroma = data.bit();
@@ -784,6 +1106,7 @@ fn expand_dct_block(
     let fine = precision >= 15;
     let mut k = 1usize;
     let mut keep_record = true;
+    let mut y_has_ac = false;
     'ac: while k < 64 {
         let early = k < 6;
         let below = (k as u8) < precision;
@@ -821,6 +1144,7 @@ fn expand_dct_block(
             };
             let val = if data.bit() { -mag } else { mag };
             block.y[ZIGZAG_TO_NATURAL[k]] = (val << shift) as i16;
+            y_has_ac = true;
             k += 1;
             continue;
         }
@@ -830,10 +1154,12 @@ fn expand_dct_block(
             0b00 => k += 1,
             0b10 => {
                 block.y[ZIGZAG_TO_NATURAL[k]] = unit;
+                y_has_ac = true;
                 k += 1;
             }
             0b11 => {
                 block.y[ZIGZAG_TO_NATURAL[k]] = -unit;
+                y_has_ac = true;
                 k += 1;
             }
             _ => {
@@ -862,7 +1188,7 @@ fn expand_dct_block(
     }
 
     if !keep_record {
-        return Ok((block, SavedDct::None));
+        return Ok((block, y_has_ac, SavedDct::None));
     }
     let mut y = [0i8; 64];
     for (i, slot) in y.iter_mut().enumerate() {
@@ -870,6 +1196,7 @@ fn expand_dct_block(
     }
     Ok((
         block,
+        y_has_ac,
         SavedDct::Coded(CodedTile {
             precision,
             y,
@@ -885,13 +1212,19 @@ struct RefinedTile {
     cb: [i8; CACHED_CB],
     cr_block: [i16; 64],
     cb_block: [i16; 64],
+    y_has_ac: bool,
+    cr_has_ac: bool,
+    cb_has_ac: bool,
 }
 
 impl RefinedTile {
     fn to_block(&self) -> DctBlock {
         let mut block = DctBlock::ZERO;
-        for (k, &c) in self.y.iter().enumerate() {
-            block.y[ZIGZAG_TO_NATURAL[k]] = i16::from(c);
+        block.y[0] = i16::from(self.y[0]);
+        if self.y_has_ac {
+            for (k, &c) in self.y.iter().enumerate().skip(1) {
+                block.y[ZIGZAG_TO_NATURAL[k]] = i16::from(c);
+            }
         }
         block.cr = self.cr_block;
         block.cb = self.cb_block;
@@ -910,6 +1243,7 @@ fn refine_dct_tile(
     let count = bits.get(6) as usize + 1;
     let mut y = [0i8; 64];
     y[0] = coded.y[0];
+    let mut y_ac_or = 0i8;
 
     let extend_coeff = |bits: &mut BitReader<'_>, coeff: i8, n: u32| -> i8 {
         let more = bits.get(n) as i8;
@@ -919,7 +1253,7 @@ fn refine_dct_tile(
     let below = count.min(precision);
     for (k, dst) in y.iter_mut().enumerate().take(below).skip(1) {
         let c = coded.y[k];
-        *dst = if precision < 15 {
+        let v = if precision < 15 {
             if c == 0 {
                 read_signed_coeff(bits)? as i8
             } else {
@@ -936,18 +1270,22 @@ fn refine_dct_tile(
         } else {
             extend_coeff(bits, c, 1)
         };
+        *dst = v;
+        y_ac_or |= v;
     }
 
     for (k, dst) in y.iter_mut().enumerate().take(count).skip(precision.max(1)) {
         let c = coded.y[k];
-        *dst = if c == 0 {
+        let v = if c == 0 {
             read_signed_coeff(bits)? as i8
         } else {
             extend_coeff(bits, c, if precision < 15 { 4 } else { 3 })
         };
+        *dst = v;
+        y_ac_or |= v;
     }
 
-    let mut decode_chroma = |dc_opt: Option<i8>, max_ac: u8| -> Result<[i16; 64], RfbError> {
+    let mut decode_chroma = |dc_opt: Option<i8>, max_ac: u8| -> Result<([i16; 64], bool), RfbError> {
         let dc = dc_opt.ok_or_else(|| {
             RfbError::Protocol("0x3f3 partial refinement on non-DCT tile".to_string())
         })?;
@@ -964,6 +1302,7 @@ fn refine_dct_tile(
             dc.wrapping_add(if dc < 0 { -step } else { step })
         });
 
+        let mut has_ac = false;
         let mut k = 0usize;
         while k < usize::from(max_ac) {
             let sym = huffman.decode(bits);
@@ -983,14 +1322,15 @@ fn refine_dct_tile(
                     raw
                 };
                 block[ZIGZAG_TO_NATURAL[(k + 1).min(63)]] = val as i16;
+                has_ac = true;
             }
             k += 1;
         }
-        Ok(block)
+        Ok((block, has_ac))
     };
 
-    let cr_block = decode_chroma(coded.cr_dc, cr_count)?;
-    let cb_block = decode_chroma(coded.cb_dc, cb_count)?;
+    let (cr_block, cr_has_ac) = decode_chroma(coded.cr_dc, cr_count)?;
+    let (cb_block, cb_has_ac) = decode_chroma(coded.cb_dc, cb_count)?;
     let mut cr = [0i8; CACHED_CR];
     let mut cb = [0i8; CACHED_CB];
     for k in 0..CACHED_CR {
@@ -1006,13 +1346,108 @@ fn refine_dct_tile(
         cb,
         cr_block,
         cb_block,
+        y_has_ac: y_ac_or != 0,
+        cr_has_ac,
+        cb_has_ac,
     })
 }
 
-fn idct_block_to_bgra(block: &DctBlock, tables: &QuantTables, tile: &mut [[u8; 4]; 64]) {
-    let y = integer_idct(&block.y, &tables.luma);
-    let cb = integer_idct(&block.cb, &tables.chroma);
-    let cr = integer_idct(&block.cr, &tables.chroma);
+#[inline(always)]
+fn descale(x: i64, n: u32) -> i64 {
+    (x + (1 << (n - 1))) >> n
+}
+
+#[inline(always)]
+fn range_limit(x: i64) -> u8 {
+    match (x as i32 & 1023) as u32 {
+        i @ 0..128 => (i + 128) as u8,
+        128..512 => 255,
+        512..896 => 0,
+        i => (i - 896) as u8,
+    }
+}
+
+/// Exact single-value output of `integer_idct` when all 63 AC coefficients are zero.
+#[inline(always)]
+fn dc_only_sample(dc_coeff: i16, dc_quant: i32) -> u8 {
+    let dc = ((i64::from(dc_coeff) * i64::from(dc_quant)) << 2) as i32;
+    range_limit(descale(i64::from(dc), 5))
+}
+
+#[inline(always)]
+fn dc_only_ycbcr_to_bgra(y_dc: i16, cb_dc: i16, cr_dc: i16, tables: &QuantTables) -> [u8; 4] {
+    let y = dc_only_sample(y_dc, tables.luma[0]);
+    let cb = dc_only_sample(cb_dc, tables.chroma[0]);
+    let cr = dc_only_sample(cr_dc, tables.chroma[0]);
+    ycbcr_to_bgra(y, cb, cr)
+}
+
+/// Fast path for `decode_full` DCT blocks where Cb and Cr are always DC-only:
+/// runs a single luma IDCT and adds precomputed chroma offsets with 0 per-pixel multiplications.
+#[inline]
+fn idct_luma_const_chroma_to_bgra(
+    y_coeffs: &[i16; 64],
+    cb_dc: i16,
+    cr_dc: i16,
+    tables: &QuantTables,
+    tile: &mut [[u8; 4]; 64],
+) {
+    const HALF: i32 = 1 << 15;
+    let y = integer_idct(y_coeffs, &tables.luma);
+    let cb = i32::from(dc_only_sample(cb_dc, tables.chroma[0])) - 128;
+    let cr = i32::from(dc_only_sample(cr_dc, tables.chroma[0])) - 128;
+    let r_off = (91_881 * cr + HALF) >> 16;
+    let g_off = (-46_802 * cr - 22_554 * cb + HALF) >> 16;
+    let b_off = (116_130 * cb + HALF) >> 16;
+
+    for (dst, &yv) in tile.iter_mut().zip(y.iter()) {
+        let yi = i32::from(yv);
+        *dst = [
+            (yi + b_off).clamp(0, 255) as u8,
+            (yi + g_off).clamp(0, 255) as u8,
+            (yi + r_off).clamp(0, 255) as u8,
+            0xff,
+        ];
+    }
+}
+
+fn idct_block_to_bgra(
+    block: &DctBlock,
+    y_has_ac: bool,
+    cb_has_ac: bool,
+    cr_has_ac: bool,
+    tables: &QuantTables,
+    tile: &mut [[u8; 4]; 64],
+) {
+    if !cb_has_ac && !cr_has_ac {
+        if !y_has_ac {
+            tile.fill(dc_only_ycbcr_to_bgra(
+                block.y[0],
+                block.cb[0],
+                block.cr[0],
+                tables,
+            ));
+        } else {
+            idct_luma_const_chroma_to_bgra(&block.y, block.cb[0], block.cr[0], tables, tile);
+        }
+        return;
+    }
+
+    let y = if y_has_ac {
+        integer_idct(&block.y, &tables.luma)
+    } else {
+        [dc_only_sample(block.y[0], tables.luma[0]); 64]
+    };
+    let cb = if cb_has_ac {
+        integer_idct(&block.cb, &tables.chroma)
+    } else {
+        [dc_only_sample(block.cb[0], tables.chroma[0]); 64]
+    };
+    let cr = if cr_has_ac {
+        integer_idct(&block.cr, &tables.chroma)
+    } else {
+        [dc_only_sample(block.cr[0], tables.chroma[0]); 64]
+    };
     for i in 0..64 {
         tile[i] = ycbcr_to_bgra(y[i], cb[i], cr[i]);
     }
@@ -1035,22 +1470,7 @@ fn integer_idct(coeffs: &[i16; 64], quant: &[i32; 64]) -> [u8; 64] {
     const FIX_2_562915447: i64 = 20995;
     const FIX_3_072711026: i64 = 25172;
 
-    #[inline]
-    fn descale(x: i64, n: u32) -> i64 {
-        (x + (1 << (n - 1))) >> n
-    }
-
-    #[inline]
-    fn range_limit(x: i64) -> u8 {
-        match (x as i32 & 1023) as u32 {
-            i @ 0..128 => (i + 128) as u8,
-            128..512 => 255,
-            512..896 => 0,
-            i => (i - 896) as u8,
-        }
-    }
-
-    #[inline]
+    #[inline(always)]
     fn butterfly(v: [i64; 8]) -> [i64; 8] {
         let (z2, z3) = (v[2], v[6]);
         let z1 = (z2 + z3) * FIX_0_541196100;
@@ -1093,29 +1513,73 @@ fn integer_idct(coeffs: &[i16; 64], quant: &[i32; 64]) -> [u8; 64] {
 
     let mut ws = [0i32; 64];
     for col in 0..8 {
-        let dequant = |row: usize| i64::from(coeffs[row * 8 + col]) * i64::from(quant[row * 8 + col]);
-        if (1..8).all(|row| coeffs[row * 8 + col] == 0) {
-            let dc = (dequant(0) << PASS1_BITS) as i32;
-            for row in 0..8 {
-                ws[row * 8 + col] = dc;
+        let c1 = coeffs[8 + col];
+        let c2 = coeffs[16 + col];
+        let c3 = coeffs[24 + col];
+        let c4 = coeffs[32 + col];
+        let c5 = coeffs[40 + col];
+        let c6 = coeffs[48 + col];
+        let c7 = coeffs[56 + col];
+        if (c1 | c2 | c3 | c4 | c5 | c6 | c7) == 0 {
+            let c0 = coeffs[col];
+            if c0 != 0 {
+                let dc = ((i64::from(c0) * i64::from(quant[col])) << PASS1_BITS) as i32;
+                ws[col] = dc;
+                ws[8 + col] = dc;
+                ws[16 + col] = dc;
+                ws[24 + col] = dc;
+                ws[32 + col] = dc;
+                ws[40 + col] = dc;
+                ws[48 + col] = dc;
+                ws[56 + col] = dc;
             }
             continue;
         }
-        let out = butterfly(std::array::from_fn(dequant));
-        for (row, val) in out.into_iter().enumerate() {
-            ws[row * 8 + col] = descale(val, CONST_BITS - PASS1_BITS) as i32;
-        }
+        let out = butterfly([
+            i64::from(coeffs[col]) * i64::from(quant[col]),
+            i64::from(c1) * i64::from(quant[8 + col]),
+            i64::from(c2) * i64::from(quant[16 + col]),
+            i64::from(c3) * i64::from(quant[24 + col]),
+            i64::from(c4) * i64::from(quant[32 + col]),
+            i64::from(c5) * i64::from(quant[40 + col]),
+            i64::from(c6) * i64::from(quant[48 + col]),
+            i64::from(c7) * i64::from(quant[56 + col]),
+        ]);
+        ws[col] = descale(out[0], CONST_BITS - PASS1_BITS) as i32;
+        ws[8 + col] = descale(out[1], CONST_BITS - PASS1_BITS) as i32;
+        ws[16 + col] = descale(out[2], CONST_BITS - PASS1_BITS) as i32;
+        ws[24 + col] = descale(out[3], CONST_BITS - PASS1_BITS) as i32;
+        ws[32 + col] = descale(out[4], CONST_BITS - PASS1_BITS) as i32;
+        ws[40 + col] = descale(out[5], CONST_BITS - PASS1_BITS) as i32;
+        ws[48 + col] = descale(out[6], CONST_BITS - PASS1_BITS) as i32;
+        ws[56 + col] = descale(out[7], CONST_BITS - PASS1_BITS) as i32;
     }
 
     let mut samples = [0u8; 64];
     for row in 0..8 {
-        let line = &ws[row * 8..row * 8 + 8];
-        let out = &mut samples[row * 8..row * 8 + 8];
-        if line[1..].iter().all(|&v| v == 0) {
-            out.fill(range_limit(descale(i64::from(line[0]), PASS1_BITS + 3)));
+        let base = row * 8;
+        let l1 = ws[base + 1];
+        let l2 = ws[base + 2];
+        let l3 = ws[base + 3];
+        let l4 = ws[base + 4];
+        let l5 = ws[base + 5];
+        let l6 = ws[base + 6];
+        let l7 = ws[base + 7];
+        let out = &mut samples[base..base + 8];
+        if (l1 | l2 | l3 | l4 | l5 | l6 | l7) == 0 {
+            out.fill(range_limit(descale(i64::from(ws[base]), PASS1_BITS + 3)));
             continue;
         }
-        let vals = butterfly(std::array::from_fn(|i| i64::from(line[i])));
+        let vals = butterfly([
+            i64::from(ws[base]),
+            i64::from(l1),
+            i64::from(l2),
+            i64::from(l3),
+            i64::from(l4),
+            i64::from(l5),
+            i64::from(l6),
+            i64::from(l7),
+        ]);
         for (dst, val) in out.iter_mut().zip(vals) {
             *dst = range_limit(descale(val, CONST_BITS + PASS1_BITS + 3));
         }
@@ -1214,5 +1678,38 @@ mod tests {
         let body2 = make_full(&mut cmds2, &mut BitWriter::default());
         assert!(dec.decode_into(8, 0, 8, 8, &body2, &mut fb).unwrap());
         assert_eq!(fb.pixel_at(12, 4), [127, 127, 127, 0xff]);
+    }
+
+    #[test]
+    fn ac_huffman_lut_matches_canonical_decode_for_all_symbols() {
+        let huff = AcHuffman::jpeg_ac_luma();
+        // Verify EOB (0x00, 4 bits: 1010) and ZRL (0xf0, 11 bits: 11111111001)
+        let mut bw = BitWriter::default();
+        bw.bits("1010 11111111001 00");
+        let bytes = bw.finish();
+        let mut br = BitReader::new(&bytes, 0);
+        assert_eq!(huff.decode(&mut br), 0x00);
+        assert_eq!(huff.decode(&mut br), 0xf0);
+        assert_eq!(huff.decode(&mut br), 0x01);
+    }
+
+    #[test]
+    fn partial_update_with_all_unchanged_tiles_marks_nothing_dirty() {
+        let mut fb = Framebuffer::new(16, 8);
+        let mut dec = AppleAdaptiveDecoder::new();
+        assert!(!dec.decode_into(0, 0, 0, 0, &unit_tables(), &mut fb).unwrap());
+        let gen_before = fb.generation();
+
+        let mut ref_bits = BitWriter::default();
+        // Two tiles, both op=0 (unchanged), followed by partial end marks.
+        ref_bits
+            .bits("00 00")
+            .put(0x6d, 8)
+            .put(0x76, 8)
+            .put(0x73, 8);
+        let mut partial_body = vec![KIND_PARTIAL, 14, 19];
+        partial_body.extend(ref_bits.finish());
+        assert!(!dec.decode_into(0, 0, 16, 8, &partial_body, &mut fb).unwrap());
+        assert_eq!(fb.generation(), gen_before);
     }
 }

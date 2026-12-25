@@ -52,15 +52,28 @@ impl RecordDecryptor {
             )));
         }
 
-        // Continuous CBC decrypt: next IV is the ciphertext block before decryption.
-        for block in ciphertext.as_chunks_mut::<16>().0 {
-            let next_iv = *block;
-            self.cipher
-                .decrypt_block(GenericArray::from_mut_slice(block));
-            for (b, iv_b) in block.iter_mut().zip(self.iv.iter()) {
-                *b ^= *iv_b;
+        // Continuous CBC decrypt in 8-block pipelined batches: each block's AES decrypt is
+        // independent, allowing hardware AES-NI / ARMv8 Crypto pipelines to run at full throughput.
+        let blocks = ciphertext.as_chunks_mut::<16>().0;
+        let mut idx = 0usize;
+        while idx < blocks.len() {
+            let chunk_len = (blocks.len() - idx).min(8);
+            let mut prev_ct = [[0u8; 16]; 8];
+            let mut ga = [*GenericArray::from_slice(&[0u8; 16]); 8];
+            for i in 0..chunk_len {
+                let blk = blocks[idx + i];
+                prev_ct[i] = blk;
+                ga[i].copy_from_slice(&blk);
             }
-            self.iv = next_iv;
+            self.cipher.decrypt_blocks(&mut ga[..chunk_len]);
+            let mut xor_iv = u128::from_ne_bytes(self.iv);
+            for i in 0..chunk_len {
+                let dec_word = u128::from_ne_bytes(ga[i].into());
+                blocks[idx + i] = (dec_word ^ xor_iv).to_ne_bytes();
+                xor_iv = u128::from_ne_bytes(prev_ct[i]);
+            }
+            self.iv = prev_ct[chunk_len - 1];
+            idx += chunk_len;
         }
 
         let mac_offset = len - 20;
@@ -137,14 +150,15 @@ impl RecordEncryptor {
 
             // Continuous CBC encrypt in-place.
             let record_slice = &mut out[start..start + ct_len];
+            let mut iv_word = u128::from_ne_bytes(self.iv);
             for block in record_slice.as_chunks_mut::<16>().0 {
-                for (b, iv_b) in block.iter_mut().zip(self.iv.iter()) {
-                    *b ^= *iv_b;
-                }
+                let xored = (u128::from_ne_bytes(*block) ^ iv_word).to_ne_bytes();
+                *block = xored;
                 self.cipher
                     .encrypt_block(GenericArray::from_mut_slice(block));
-                self.iv = *block;
+                iv_word = u128::from_ne_bytes(*block);
             }
+            self.iv = iv_word.to_ne_bytes();
         }
     }
 }
