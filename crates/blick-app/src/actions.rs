@@ -6,6 +6,7 @@ actions!(
     blick,
     [
         OpenCommandPalette,
+        OpenObserveGrid,
         QuickConnect,
         AddHost,
         OpenSettings,
@@ -31,6 +32,7 @@ pub fn bind_default_keys(cx: &mut App) {
     if cfg!(target_os = "macos") {
         cx.bind_keys([
             KeyBinding::new("cmd-k", OpenCommandPalette, None),
+            KeyBinding::new("cmd-g", OpenObserveGrid, None),
             KeyBinding::new("cmd-t", QuickConnect, None),
             KeyBinding::new("cmd-shift-c", QuickConnect, None),
             KeyBinding::new("cmd-shift-a", AddHost, None),
@@ -54,6 +56,7 @@ pub fn bind_default_keys(cx: &mut App) {
     } else {
         cx.bind_keys([
             KeyBinding::new("ctrl-k", OpenCommandPalette, None),
+            KeyBinding::new("ctrl-shift-g", OpenObserveGrid, None),
             KeyBinding::new("ctrl-shift-t", QuickConnect, None),
             KeyBinding::new("ctrl-shift-c", QuickConnect, None),
             KeyBinding::new("ctrl-shift-a", AddHost, None),

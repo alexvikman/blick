@@ -18,12 +18,13 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::actions::{
-    AddHost, CloseTab, LockVault, NextTab, OpenCommandPalette, OpenSettings, PopOutSession,
-    PrevTab, QuickConnect, ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleSidebar,
-    ToggleTheme,
+    AddHost, CloseTab, LockVault, NextTab, OpenCommandPalette, OpenObserveGrid, OpenSettings,
+    PopOutSession, PrevTab, QuickConnect, ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling,
+    ToggleSidebar, ToggleTheme,
 };
 use crate::command_palette::{CommandPalette, CommandPaletteEvent, PaletteAction};
 use crate::host_editor::{HostEditorEvent, HostEditorModal};
+use crate::observe_grid::{ObserveGridEvent, ObserveGridView};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::screen_view::{ConnectionState, ScreenView, ScreenViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
@@ -40,6 +41,7 @@ struct SessionTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Home,
+    ObserveGrid,
     Settings,
     Session(Uuid),
 }
@@ -82,9 +84,10 @@ pub struct Workspace {
     _discovery_task: Option<Task<()>>,
     discovered_macs: Vec<DiscoveredMac>,
 
-    // Tabs, Settings view, active modal, and toast notification
+    // Tabs, Observe Grid, Settings view, active modal, and toast notification
     tabs: Vec<SessionTab>,
     active_tab: ActiveTab,
+    observe_grid: Option<(Entity<ObserveGridView>, Subscription)>,
     settings_view: Option<(Entity<SettingsView>, Subscription)>,
     modal: Option<ActiveModal>,
     toast: Option<String>,
@@ -129,6 +132,7 @@ impl Workspace {
             discovered_macs: Vec::new(),
             tabs: Vec::new(),
             active_tab: ActiveTab::Home,
+            observe_grid: None,
             settings_view: None,
             modal: None,
             toast: None,
@@ -163,6 +167,7 @@ impl Workspace {
             discovered_macs: Vec::new(),
             tabs: Vec::new(),
             active_tab: ActiveTab::Home,
+            observe_grid: None,
             settings_view: None,
             modal: None,
             toast: None,
@@ -242,6 +247,72 @@ impl Workspace {
         }
     }
 
+    fn sync_observe_grid(&self, cx: &mut Context<Self>) {
+        if let Some((ref grid, _)) = self.observe_grid {
+            let hosts = self.vault_snapshot.hosts.clone();
+            let theme = self.theme.clone();
+            grid.update(cx, |g, cx| {
+                g.set_theme(theme, cx);
+                g.sync_hosts(hosts, cx);
+            });
+        }
+    }
+
+    fn open_observe_grid(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_standalone_window {
+            return;
+        }
+        if self.observe_grid.is_none() {
+            let hosts = self.vault_snapshot.hosts.clone();
+            let theme = self.theme.clone();
+            let grid = cx.new(|cx| ObserveGridView::new(hosts, theme, cx));
+            let sub = cx.subscribe_in(
+                &grid,
+                window,
+                |this, _g, event: &ObserveGridEvent, window, cx| match event {
+                    ObserveGridEvent::TakeControl { host_id, pop_out } => {
+                        if let Some(host) = this
+                            .vault_snapshot
+                            .hosts
+                            .iter()
+                            .find(|h| h.id == *host_id)
+                            .cloned()
+                        {
+                            if *pop_out {
+                                let mut conn = ConnectionConfig::new(
+                                    host.hostname.clone(),
+                                    host.port,
+                                    host.username.clone(),
+                                    host.password.clone(),
+                                );
+                                conn.quality = map_quality_preset(host.default_quality);
+                                crate::open_session_window(cx, conn);
+                            } else {
+                                this.connect_saved_host(&host, false, false, window, cx);
+                            }
+                        }
+                    }
+                    ObserveGridEvent::WakeHost(host_id) => {
+                        if let Some(host) = this
+                            .vault_snapshot
+                            .hosts
+                            .iter()
+                            .find(|h| h.id == *host_id)
+                            .cloned()
+                        {
+                            this.send_wol_for_host(&host, cx);
+                        }
+                    }
+                },
+            );
+            self.observe_grid = Some((grid, sub));
+        } else {
+            self.sync_observe_grid(cx);
+        }
+        self.active_tab = ActiveTab::ObserveGrid;
+        cx.notify();
+    }
+
     fn sync_settings_view(&self, cx: &mut Context<Self>) {
         if let Some((ref view, _)) = self.settings_view {
             let cfg = self.config.clone();
@@ -308,6 +379,7 @@ impl Workspace {
         self.vault_snapshot = self.vault.snapshot();
         self.restart_vault_watcher(cx);
         self.sync_settings_view(cx);
+        self.sync_observe_grid(cx);
         cx.notify();
     }
 
@@ -316,6 +388,7 @@ impl Workspace {
         self.vault_snapshot = VaultSnapshot::default();
         self.toast = Some("Vault locked — credentials cleared from memory.".to_string());
         self.sync_settings_view(cx);
+        self.sync_observe_grid(cx);
         cx.notify();
     }
 
@@ -755,7 +828,7 @@ impl Workspace {
     fn active_session_view(&self) -> Option<Entity<ScreenView>> {
         match self.active_tab {
             ActiveTab::Session(id) => self.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone()),
-            ActiveTab::Home | ActiveTab::Settings => None,
+            ActiveTab::Home | ActiveTab::ObserveGrid | ActiveTab::Settings => None,
         }
     }
 
@@ -821,6 +894,7 @@ impl Workspace {
             tab.view.update(cx, |v, cx| v.set_theme(t, cx));
         }
         self.sync_settings_view(cx);
+        self.sync_observe_grid(cx);
         cx.notify();
     }
 
@@ -833,6 +907,7 @@ impl Workspace {
         };
 
         let home_active = self.active_tab == ActiveTab::Home;
+        let observe_active = self.active_tab == ActiveTab::ObserveGrid;
         let settings_active = self.active_tab == ActiveTab::Settings;
 
         div()
@@ -900,6 +975,37 @@ impl Workspace {
                             this.switch_to_tab(ActiveTab::Home, window, cx);
                         }))
                         .child("Home"),
+                )
+                .child(
+                    div()
+                        .id("tab-observe-grid")
+                        .px(px(11.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(if observe_active {
+                            theme.tab_active_bg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .border_1()
+                        .border_color(if observe_active {
+                            theme.border
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_size(px(12.0))
+                        .text_color(if observe_active {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_observe_grid(window, cx);
+                        }))
+                        .child("Observe"),
                 )
             })
             // Open Mac session tabs
@@ -1847,6 +1953,11 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_session = self.active_session_view();
+        let active_observe = if self.active_tab == ActiveTab::ObserveGrid {
+            self.observe_grid.as_ref().map(|(v, _)| v.clone())
+        } else {
+            None
+        };
         let active_settings = if self.active_tab == ActiveTab::Settings {
             self.settings_view.as_ref().map(|(v, _)| v.clone())
         } else {
@@ -1870,6 +1981,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.open_command_palette(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &OpenObserveGrid, window, cx| {
+                this.open_observe_grid(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
                 this.open_quick_connect(None, None, None, window, cx);
             }))
@@ -1887,6 +2001,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|this, _: &CloseTab, window, cx| match this.active_tab {
                 ActiveTab::Session(id) => this.close_tab_by_id(id, window, cx),
+                ActiveTab::ObserveGrid => {
+                    if let Some((grid, _)) = this.observe_grid.take() {
+                        grid.update(cx, |g, _| g.release_gpu_textures(window));
+                    }
+                    this.switch_to_tab(ActiveTab::Home, window, cx);
+                }
                 ActiveTab::Settings => {
                     this.settings_view = None;
                     this.switch_to_tab(ActiveTab::Home, window, cx);
@@ -1937,6 +2057,8 @@ impl Render for Workspace {
                     .child(div().flex_1().h_full().overflow_hidden().child(
                         if let Some(session_view) = active_session {
                             session_view.into_any_element()
+                        } else if let Some(observe) = active_observe {
+                            observe.into_any_element()
                         } else if let Some(settings) = active_settings {
                             settings.into_any_element()
                         } else {

@@ -155,6 +155,7 @@ pub enum RfbEvent {
         width: u32,
         height: u32,
     },
+    ScreensChanged(Vec<RemoteScreen>),
     FrameUpdated,
     ClipboardText(String),
     Bell,
@@ -187,6 +188,11 @@ impl RfbSession {
     /// Pull all dirty tiles and cursor updates since the previous call.
     pub fn pull_delta(&self) -> FrameDelta {
         self.fb.lock().pull_delta()
+    }
+
+    /// Extract a downscaled BGRA8888 thumbnail for lightweight Observe grid previews.
+    pub fn thumbnail_bgra(&self, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>, u64)> {
+        self.fb.lock().thumbnail_bgra(max_w, max_h)
     }
 
     /// Force all tiles to be re-uploaded on the next pull (e.g. after re-mounting a view).

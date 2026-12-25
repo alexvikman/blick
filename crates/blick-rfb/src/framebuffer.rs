@@ -364,6 +364,34 @@ impl Framebuffer {
         }
     }
 
+    /// Produce a compact downscaled BGRA8888 thumbnail (`<= max_w x max_h`) for the live Observe grid.
+    /// Returns `(thumb_width, thumb_height, bgra_bytes, generation)`.
+    pub fn thumbnail_bgra(&self, max_w: u32, max_h: u32) -> Option<(u32, u32, Vec<u8>, u64)> {
+        if self.width <= 1 || self.height <= 1 || max_w == 0 || max_h == 0 {
+            return None;
+        }
+        let scale = (max_w as f32 / self.width as f32)
+            .min(max_h as f32 / self.height as f32)
+            .min(1.0);
+        let tw = ((self.width as f32 * scale).round() as u32).max(1);
+        let th = ((self.height as f32 * scale).round() as u32).max(1);
+
+        let mut out = vec![0u8; (tw as usize) * (th as usize) * 4];
+        let src_w = self.width as usize;
+        for ty in 0..th as usize {
+            let sy = (ty * (self.height as usize)) / (th as usize);
+            let src_row = sy * src_w * 4;
+            let dst_row = ty * (tw as usize) * 4;
+            for tx in 0..tw as usize {
+                let sx = (tx * src_w) / (tw as usize);
+                let s = src_row + sx * 4;
+                let d = dst_row + tx * 4;
+                out[d..d + 4].copy_from_slice(&self.pixels[s..s + 4]);
+            }
+        }
+        Some((tw, th, out, self.generation))
+    }
+
     #[cfg(test)]
     pub fn pixel_at(&self, x: u32, y: u32) -> [u8; 4] {
         let idx = ((y as usize) * (self.width as usize) + (x as usize)) * 4;
@@ -411,5 +439,15 @@ mod tests {
         fb.copy_rect(2, 2, 4, 4, 4, 4);
         assert_eq!(fb.pixel_at(4, 4), [0xaa, 0xbb, 0xcc, 0xff]);
         assert_eq!(fb.pixel_at(7, 7), [0xaa, 0xbb, 0xcc, 0xff]);
+    }
+
+    #[test]
+    fn thumbnail_downscales_preserving_aspect_and_color() {
+        let mut fb = Framebuffer::new(640, 320);
+        fb.fill_rect(0, 0, 640, 320, [0x10, 0x20, 0x30, 0xff]);
+        let (tw, th, bytes, _gen) = fb.thumbnail_bgra(160, 160).unwrap();
+        assert_eq!((tw, th), (160, 80));
+        assert_eq!(bytes.len(), 160 * 80 * 4);
+        assert_eq!(&bytes[0..4], &[0x10, 0x20, 0x30, 0xff]);
     }
 }

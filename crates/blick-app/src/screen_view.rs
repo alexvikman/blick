@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use blick_rfb::{
-    ConnectionConfig, ModifierState, QualityProfile, RfbEvent, RfbSession, SessionStats,
-    gpui_key_to_keysym, x11,
+    ConnectionConfig, ModifierState, QualityProfile, RemoteScreen, RfbEvent, RfbSession,
+    SessionStats, gpui_key_to_keysym, x11,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
 use gpui::{
@@ -63,12 +63,16 @@ pub struct ScreenView {
     desktop_name: String,
     fb_width: u32,
     fb_height: u32,
+    screens: Vec<RemoteScreen>,
+    selected_display: Option<usize>,
     server_is_apple: bool,
     stats: SessionStats,
     scaling: ScalingMode,
     quality: QualityProfile,
     observe_only: bool,
     keyboard_capture: bool,
+    curtain_active: bool,
+    special_keys_open: bool,
     sync_clipboard: bool,
     windows_modifier_map: WindowsModifierMap,
     is_standalone_window: bool,
@@ -129,12 +133,16 @@ impl ScreenView {
             desktop_name: initial_name,
             fb_width: 0,
             fb_height: 0,
+            screens: Vec::new(),
+            selected_display: None,
             server_is_apple: false,
             stats: SessionStats::default(),
             scaling,
             quality,
             observe_only,
             keyboard_capture: false,
+            curtain_active: false,
+            special_keys_open: false,
             sync_clipboard,
             windows_modifier_map,
             is_standalone_window,
@@ -209,6 +217,38 @@ impl ScreenView {
             session.set_quality(self.quality);
         }
         cx.notify();
+    }
+
+    pub fn cycle_display(&mut self, cx: &mut Context<Self>) {
+        if self.screens.len() <= 1 {
+            self.selected_display = None;
+        } else {
+            self.selected_display = match self.selected_display {
+                None => Some(0),
+                Some(i) if i + 1 < self.screens.len() => Some(i + 1),
+                Some(_) => None,
+            };
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_curtain(&mut self, cx: &mut Context<Self>) {
+        self.curtain_active = !self.curtain_active;
+        if self.curtain_active {
+            self.release_all_modifiers();
+        }
+        cx.notify();
+    }
+
+    fn active_source_rect(&self) -> (f32, f32, f32, f32) {
+        if let Some(idx) = self.selected_display
+            && let Some(sc) = self.screens.get(idx)
+            && sc.width > 0
+            && sc.height > 0
+        {
+            return (sc.x as f32, sc.y as f32, sc.width as f32, sc.height as f32);
+        }
+        (0.0, 0.0, self.fb_width.max(1) as f32, self.fb_height.max(1) as f32)
     }
 
     /// Release all cached GPU tile and cursor textures from the window's sprite atlas.
@@ -301,6 +341,15 @@ impl ScreenView {
                 self.fb_height = height;
                 cx.notify();
             }
+            RfbEvent::ScreensChanged(screens) => {
+                self.screens = screens;
+                if let Some(idx) = self.selected_display
+                    && idx >= self.screens.len()
+                {
+                    self.selected_display = None;
+                }
+                cx.notify();
+            }
             RfbEvent::FrameUpdated => {
                 cx.notify();
             }
@@ -352,8 +401,13 @@ impl ScreenView {
         }
         let rel_x = ((f32::from(pos.x) - f32::from(vb.origin.x)) / vw).clamp(0.0, 1.0);
         let rel_y = ((f32::from(pos.y) - f32::from(vb.origin.y)) / vh).clamp(0.0, 1.0);
-        let rx = (rel_x * (self.fb_width.saturating_sub(1) as f32)).round() as u16;
-        let ry = (rel_y * (self.fb_height.saturating_sub(1) as f32)).round() as u16;
+        let (sx, sy, sw, sh) = self.active_source_rect();
+        let rx = (sx + rel_x * (sw - 1.0).max(0.0))
+            .clamp(0.0, self.fb_width.saturating_sub(1) as f32)
+            .round() as u16;
+        let ry = (sy + rel_y * (sh - 1.0).max(0.0))
+            .clamp(0.0, self.fb_height.saturating_sub(1) as f32)
+            .round() as u16;
         Some((rx, ry))
     }
 
@@ -640,6 +694,43 @@ impl ScreenView {
                         theme,
                         cx.listener(|this, _, _, cx| this.toggle_keyboard_capture(cx)),
                     ))
+                    .when(self.screens.len() > 1, |el| {
+                        let disp_label: &'static str = match self.selected_display {
+                            None => "All Displays",
+                            Some(0) => "Display 1",
+                            Some(1) => "Display 2",
+                            Some(2) => "Display 3",
+                            Some(_) => "Display N",
+                        };
+                        el.child(toolbar_pill(
+                            "cycle-display",
+                            disp_label,
+                            self.selected_display.is_some(),
+                            theme,
+                            cx.listener(|this, _, _, cx| this.cycle_display(cx)),
+                        ))
+                    })
+                    .child(toolbar_pill(
+                        "toggle-keys-bar",
+                        "Keys",
+                        self.special_keys_open,
+                        theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.special_keys_open = !this.special_keys_open;
+                            cx.notify();
+                        }),
+                    ))
+                    .child(toolbar_pill(
+                        "toggle-curtain",
+                        if self.curtain_active {
+                            "Curtain On"
+                        } else {
+                            "Curtain"
+                        },
+                        self.curtain_active,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_curtain(cx)),
+                    ))
                     .child(toolbar_pill(
                         "send-clipboard",
                         "Paste Clip",
@@ -881,6 +972,83 @@ impl Render for ScreenView {
             .on_key_up(cx.listener(Self::on_key_up))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .child(self.render_toolbar(cx))
+            .when(self.special_keys_open, |el| {
+                let theme = &self.theme;
+                el.child(
+                    div()
+                        .w_full()
+                        .h(px(32.0))
+                        .px(px(12.0))
+                        .bg(theme.card_bg)
+                        .border_b_1()
+                        .border_color(theme.border_subtle)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child("SEND MAC CHORD:"),
+                        )
+                        .child(chord_btn(
+                            "sk-spotlight",
+                            "⌘ Space",
+                            &[x11::SUPER_L, 0x20],
+                            theme,
+                            cx,
+                        ))
+                        .child(chord_btn(
+                            "sk-apptab",
+                            "⌘ Tab",
+                            &[x11::SUPER_L, x11::TAB],
+                            theme,
+                            cx,
+                        ))
+                        .child(chord_btn(
+                            "sk-forcequit",
+                            "⌘ ⌥ Esc",
+                            &[x11::SUPER_L, x11::ALT_L, x11::ESCAPE],
+                            theme,
+                            cx,
+                        ))
+                        .child(chord_btn(
+                            "sk-mission",
+                            "⌃ ↑ Mission Ctrl",
+                            &[x11::CONTROL_L, x11::UP],
+                            theme,
+                            cx,
+                        ))
+                        .child(chord_btn(
+                            "sk-shot",
+                            "⌘ ⇧ 4",
+                            &[x11::SUPER_L, x11::SHIFT_L, b'4' as u32],
+                            theme,
+                            cx,
+                        ))
+                        .child(chord_btn(
+                            "sk-lock",
+                            "⌃ ⌘ Q Lock",
+                            &[x11::CONTROL_L, x11::SUPER_L, b'q' as u32],
+                            theme,
+                            cx,
+                        ))
+                        .child(chord_btn(
+                            "sk-quitapp",
+                            "⌘ Q",
+                            &[x11::SUPER_L, b'q' as u32],
+                            theme,
+                            cx,
+                        ))
+                        .child(chord_btn(
+                            "sk-closewin",
+                            "⌘ W",
+                            &[x11::SUPER_L, b'w' as u32],
+                            theme,
+                            cx,
+                        )),
+                )
+            })
             .child(
                 div()
                     .id("screen-canvas-host")
@@ -897,9 +1065,65 @@ impl Render for ScreenView {
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                     .on_scroll(cx.listener(Self::on_scroll))
                     .child(ScreenCanvasElement { view: entity })
+                    .when(self.curtain_active, |el| {
+                        let theme = &self.theme;
+                        el.child(
+                            div()
+                                .id("curtain-overlay")
+                                .absolute()
+                                .inset_0()
+                                .bg(theme.canvas_bg)
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(10.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_curtain(cx)))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .text_color(theme.text_primary)
+                                        .child("Privacy Curtain Active"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("Session stays connected. Click anywhere to reveal the remote Mac screen."),
+                                ),
+                        )
+                    })
                     .children(overlay),
             )
     }
+}
+
+fn chord_btn(
+    id: &'static str,
+    label: &'static str,
+    chord: &'static [u32],
+    theme: &Theme,
+    cx: &mut Context<ScreenView>,
+) -> impl IntoElement {
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(theme.tab_hover_bg)
+        .border_1()
+        .border_color(theme.border_subtle)
+        .text_size(px(10.0))
+        .text_color(theme.text_secondary)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.card_hover_bg).text_color(theme.text_primary))
+        .on_click(cx.listener(move |this, _, _, _| {
+            if let Some(ref s) = this.session {
+                s.send_key_chord(chord);
+            }
+        }))
+        .child(label)
 }
 
 fn toolbar_pill<F>(
@@ -1068,18 +1292,17 @@ impl Element for ScreenCanvasElement {
                 }
             }
 
-            let fb_w = view.fb_width.max(1) as f32;
-            let fb_h = view.fb_height.max(1) as f32;
+            let (src_x, src_y, src_w, src_h) = view.active_source_rect();
             let avail_w = f32::from(bounds.size.width).max(1.0);
             let avail_h = f32::from(bounds.size.height).max(1.0);
 
             let scale = match view.scaling {
-                ScalingMode::Fit => (avail_w / fb_w).min(avail_h / fb_h),
+                ScalingMode::Fit => (avail_w / src_w).min(avail_h / src_h),
                 ScalingMode::Native => 1.0 / window.scale_factor().max(1.0),
             };
 
-            let draw_w = fb_w * scale;
-            let draw_h = fb_h * scale;
+            let draw_w = src_w * scale;
+            let draw_h = src_h * scale;
             let origin_x = f32::from(bounds.origin.x) + ((avail_w - draw_w) * 0.5).max(0.0);
             let origin_y = f32::from(bounds.origin.y) + ((avail_h - draw_h) * 0.5).max(0.0);
             let viewport = Bounds::new(point(px(origin_x), px(origin_y)), size(px(draw_w), px(draw_h)));
@@ -1089,8 +1312,8 @@ impl Element for ScreenCanvasElement {
 
             let mut tiles = Vec::with_capacity(view.gpu_tiles.len());
             for tile in view.gpu_tiles.values() {
-                let tx = origin_x + (tile.pixel_x as f32) * scale;
-                let ty = origin_y + (tile.pixel_y as f32) * scale;
+                let tx = origin_x + ((tile.pixel_x as f32) - src_x) * scale;
+                let ty = origin_y + ((tile.pixel_y as f32) - src_y) * scale;
                 // Expand by 0.5px on inner seams so subpixel scaling never leaves hairline gaps.
                 let tw = (tile.width as f32) * scale + 0.5;
                 let th = (tile.height as f32) * scale + 0.5;

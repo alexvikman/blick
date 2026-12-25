@@ -206,7 +206,9 @@ async fn run_session_inner(
     let mut cur_width = fb_width;
     let mut cur_height = fb_height;
     let mut current_quality = config.quality;
+    let mut effective_auto_quality = QualityProfile::Auto;
     let mut observe_only = config.observe_only;
+    let mut last_screen_count = 0usize;
 
     let mut frames_in_window = 0u32;
     let mut rects_in_window = 0u32;
@@ -236,10 +238,20 @@ async fn run_session_inner(
                             let stop = decoder
                                 .decode_rect(&mut reader, fb, RectHeader { x, y, w, h, encoding })
                                 .await?;
-                            let (new_w, new_h) = {
+                            let (new_w, new_h, screens_snapshot) = {
                                 let guard = fb.lock();
-                                (guard.width(), guard.height())
+                                let sc = guard.screens();
+                                let snap = if sc.len() != last_screen_count {
+                                    Some(sc.to_vec())
+                                } else {
+                                    None
+                                };
+                                (guard.width(), guard.height(), snap)
                             };
+                            if let Some(screens) = screens_snapshot {
+                                last_screen_count = screens.len();
+                                let _ = event_tx.send(RfbEvent::ScreensChanged(screens));
+                            }
                             if new_w != cur_width || new_h != cur_height {
                                 cur_width = new_w;
                                 cur_height = new_h;
@@ -411,6 +423,22 @@ async fn run_session_inner(
                 }
             }
             _ = stats_tick.tick() => {
+                // Adaptive quality: when on Auto, automatically switch between LAN Crisp (<15ms)
+                // and VPN Balanced (>45ms) without disturbing manual overrides.
+                if current_quality == QualityProfile::Auto && !observe_only && last_rtt_ms > 0 {
+                    let desired = if last_rtt_ms >= 45 {
+                        QualityProfile::VpnBalanced
+                    } else if last_rtt_ms <= 15 {
+                        QualityProfile::LanCrisp
+                    } else {
+                        effective_auto_quality
+                    };
+                    if desired != effective_auto_quality && desired != QualityProfile::Auto {
+                        effective_auto_quality = desired;
+                        let _ = send_set_encodings(&mut writer, desired).await;
+                        let _ = writer.flush().await;
+                    }
+                }
                 let _ = event_tx.send(RfbEvent::Stats(SessionStats {
                     fps: frames_in_window,
                     rects_per_sec: rects_in_window,

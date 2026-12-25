@@ -6,6 +6,7 @@
 mod actions;
 mod command_palette;
 mod host_editor;
+mod observe_grid;
 mod quick_connect;
 mod screen_view;
 mod settings_view;
@@ -22,7 +23,7 @@ use gpui::{
 
 use crate::actions::{
     AddHost, CloseTab, CloseWindow, LockVault, NewWindow, NextTab, OpenCommandPalette,
-    OpenSettings, PopOutSession, PrevTab, QuickConnect, Quit, ToggleFullScreen,
+    OpenObserveGrid, OpenSettings, PopOutSession, PrevTab, QuickConnect, Quit, ToggleFullScreen,
     ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleSidebar, ToggleTheme,
 };
 use crate::workspace::Workspace;
@@ -127,6 +128,7 @@ fn configure_menus(cx: &mut App) {
             name: "Session".into(),
             items: vec![
                 MenuItem::action("Command Palette…", OpenCommandPalette),
+                MenuItem::action("Live Observe Grid", OpenObserveGrid),
                 MenuItem::action("Quick Connect…", QuickConnect),
                 MenuItem::action("Save New Mac to Vault…", AddHost),
                 MenuItem::action("New Window", NewWindow),
