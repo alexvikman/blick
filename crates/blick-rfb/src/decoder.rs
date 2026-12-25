@@ -1,0 +1,902 @@
+//! RFB rectangle decoders: Raw, CopyRect, RRE, Hextile, Zlib, ZRLE, Tight (+JPEG),
+//! RichCursor, CursorWithAlpha, DesktopSize, and ExtendedDesktopSize.
+
+use std::sync::Arc;
+
+use flate2::{Decompress, FlushDecompress};
+use image::ImageFormat;
+use parking_lot::Mutex;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+use crate::RfbError;
+use crate::framebuffer::{Framebuffer, RemoteScreen};
+
+/// RFB encoding identifiers (RFC 6143 + Tight + Apple/QEMU/Extended pseudo-encodings).
+pub mod enc {
+    pub const RAW: i32 = 0;
+    pub const COPY_RECT: i32 = 1;
+    pub const RRE: i32 = 2;
+    pub const HEXTILE: i32 = 5;
+    pub const ZLIB: i32 = 6;
+    pub const TIGHT: i32 = 7;
+    pub const ZRLE: i32 = 16;
+
+    pub const JPEG_QUALITY_BASE: i32 = -32; // -32 (lowest) .. -23 (highest, level 9)
+    pub const COMPRESSION_LEVEL_BASE: i32 = -256; // -256 (0) .. -247 (9)
+
+    pub const RICH_CURSOR: i32 = -239;
+    pub const LAST_RECT: i32 = -224;
+    pub const DESKTOP_SIZE: i32 = -223;
+    pub const QEMU_EXTENDED_KEY_EVENT: i32 = -258;
+    pub const EXTENDED_CLIPBOARD: i32 = -307;
+    pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+    pub const CONTINUOUS_UPDATES: i32 = -313;
+    pub const CURSOR_WITH_ALPHA: i32 = -314;
+}
+
+/// Decoded rectangle header from a `FramebufferUpdate` message.
+#[derive(Debug, Clone, Copy)]
+pub struct RectHeader {
+    pub x: u16,
+    pub y: u16,
+    pub w: u16,
+    pub h: u16,
+    pub encoding: i32,
+}
+
+/// Hard safety limit for a single compressed/uncompressed RFB rectangle payload (64 MiB).
+const MAX_RECT_PAYLOAD: usize = 64 * 1024 * 1024;
+
+/// Persistent zlib decompression state across framebuffer update rectangles in a single RFB session.
+pub struct DecoderState {
+    zlib_stream: Decompress,
+    zrle_stream: Decompress,
+    tight_streams: [Decompress; 4],
+    scratch_in: Vec<u8>,
+    scratch_out: Vec<u8>,
+}
+
+impl Default for DecoderState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DecoderState {
+    pub fn new() -> Self {
+        Self {
+            zlib_stream: Decompress::new(true),
+            zrle_stream: Decompress::new(true),
+            tight_streams: [
+                Decompress::new(true),
+                Decompress::new(true),
+                Decompress::new(true),
+                Decompress::new(true),
+            ],
+            scratch_in: Vec::new(),
+            scratch_out: Vec::new(),
+        }
+    }
+
+    /// Decode a single rectangle from `reader` into `fb`.
+    /// Network reads happen completely lock-free; `fb` is locked only for synchronous blitting.
+    /// Returns `Ok(true)` if decoding should stop early (`LastRect`).
+    pub async fn decode_rect<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        rect: RectHeader,
+    ) -> Result<bool, RfbError> {
+        let (x, y, w, h) = (rect.x, rect.y, rect.w, rect.h);
+        match rect.encoding {
+            enc::LAST_RECT => Ok(true),
+            enc::RAW => {
+                self.decode_raw(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::COPY_RECT => {
+                let src_x = reader.read_u16().await? as u32;
+                let src_y = reader.read_u16().await? as u32;
+                fb.lock()
+                    .copy_rect(src_x, src_y, x as u32, y as u32, w as u32, h as u32);
+                Ok(false)
+            }
+            enc::RRE => {
+                self.decode_rre(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::HEXTILE => {
+                self.decode_hextile(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::ZLIB => {
+                self.decode_zlib(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::ZRLE => {
+                self.decode_zrle(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::TIGHT => {
+                self.decode_tight(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::DESKTOP_SIZE => {
+                fb.lock().resize(w as u32, h as u32);
+                Ok(false)
+            }
+            enc::EXTENDED_DESKTOP_SIZE => {
+                self.decode_extended_desktop_size(reader, fb, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::RICH_CURSOR => {
+                self.decode_rich_cursor(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::CURSOR_WITH_ALPHA => {
+                self.decode_cursor_with_alpha(reader, fb, x as u32, y as u32, w as u32, h as u32)
+                    .await?;
+                Ok(false)
+            }
+            enc::QEMU_EXTENDED_KEY_EVENT
+            | enc::EXTENDED_CLIPBOARD
+            | enc::CONTINUOUS_UPDATES => Ok(false),
+            other => Err(RfbError::UnsupportedEncoding(other)),
+        }
+    }
+
+    async fn decode_raw<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), RfbError> {
+        let byte_len = checked_pixel_bytes(w, h, 4)?;
+        self.scratch_in.resize(byte_len, 0);
+        reader.read_exact(&mut self.scratch_in).await?;
+        fb.lock().blit_bgrx(x, y, w, h, &self.scratch_in);
+        Ok(())
+    }
+
+    async fn decode_rre<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), RfbError> {
+        let num_subrects = reader.read_u32().await?;
+        let mut bg = [0u8; 4];
+        reader.read_exact(&mut bg).await?;
+        let mut subrects = Vec::with_capacity((num_subrects as usize).min(65_536));
+
+        for _ in 0..num_subrects {
+            let mut px = [0u8; 4];
+            reader.read_exact(&mut px).await?;
+            let sx = reader.read_u16().await? as u32;
+            let sy = reader.read_u16().await? as u32;
+            let sw = reader.read_u16().await? as u32;
+            let sh = reader.read_u16().await? as u32;
+            subrects.push((px, sx, sy, sw, sh));
+        }
+
+        let mut guard = fb.lock();
+        guard.fill_rect(x, y, w, h, bg);
+        for (px, sx, sy, sw, sh) in subrects {
+            guard.fill_rect(x + sx, y + sy, sw, sh, px);
+        }
+        Ok(())
+    }
+
+    async fn decode_hextile<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+    ) -> Result<(), RfbError> {
+        let mut bg = [0u8; 4];
+        let mut fg = [0u8; 4];
+        let mut subrects = Vec::new();
+
+        let mut ty = 0u32;
+        while ty < rh {
+            let th = 16u32.min(rh - ty);
+            let mut tx = 0u32;
+            while tx < rw {
+                let tw = 16u32.min(rw - tx);
+                let sub = reader.read_u8().await?;
+
+                if (sub & 0x01) != 0 {
+                    let len = (tw as usize) * (th as usize) * 4;
+                    self.scratch_in.resize(len, 0);
+                    reader.read_exact(&mut self.scratch_in).await?;
+                    fb.lock().blit_bgrx(rx + tx, ry + ty, tw, th, &self.scratch_in);
+                } else {
+                    if (sub & 0x02) != 0 {
+                        reader.read_exact(&mut bg).await?;
+                    }
+                    if (sub & 0x04) != 0 {
+                        reader.read_exact(&mut fg).await?;
+                    }
+                    subrects.clear();
+                    if (sub & 0x08) != 0 {
+                        let count = reader.read_u8().await?;
+                        let coloured = (sub & 0x10) != 0;
+                        for _ in 0..count {
+                            let color = if coloured {
+                                let mut c = [0u8; 4];
+                                reader.read_exact(&mut c).await?;
+                                c
+                            } else {
+                                fg
+                            };
+                            let xy = reader.read_u8().await?;
+                            let wh = reader.read_u8().await?;
+                            let sx = (xy >> 4) as u32;
+                            let sy = (xy & 0x0f) as u32;
+                            let sw = ((wh >> 4) as u32) + 1;
+                            let sh = ((wh & 0x0f) as u32) + 1;
+                            subrects.push((color, sx, sy, sw, sh));
+                        }
+                    }
+                    let mut guard = fb.lock();
+                    guard.fill_rect(rx + tx, ry + ty, tw, th, bg);
+                    for &(color, sx, sy, sw, sh) in &subrects {
+                        guard.fill_rect(rx + tx + sx, ry + ty + sy, sw, sh, color);
+                    }
+                }
+                tx += 16;
+            }
+            ty += 16;
+        }
+        Ok(())
+    }
+
+    async fn decode_zlib<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), RfbError> {
+        let comp_len = reader.read_u32().await? as usize;
+        if comp_len > MAX_RECT_PAYLOAD {
+            return Err(RfbError::Protocol(format!(
+                "zlib rectangle too large ({comp_len} bytes)"
+            )));
+        }
+        let expected = checked_pixel_bytes(w, h, 4)?;
+        self.scratch_in.resize(comp_len, 0);
+        reader.read_exact(&mut self.scratch_in).await?;
+
+        self.scratch_out.clear();
+        inflate_exact(&mut self.zlib_stream, &self.scratch_in, &mut self.scratch_out, Some(expected))?;
+        if self.scratch_out.len() < expected {
+            return Err(RfbError::Protocol("short zlib pixel stream".to_string()));
+        }
+        fb.lock().blit_bgrx(x, y, w, h, &self.scratch_out[..expected]);
+        Ok(())
+    }
+
+    async fn decode_zrle<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+    ) -> Result<(), RfbError> {
+        let comp_len = reader.read_u32().await? as usize;
+        if comp_len > MAX_RECT_PAYLOAD {
+            return Err(RfbError::Protocol(format!(
+                "ZRLE rectangle too large ({comp_len} bytes)"
+            )));
+        }
+        self.scratch_in.resize(comp_len, 0);
+        reader.read_exact(&mut self.scratch_in).await?;
+
+        self.scratch_out.clear();
+        inflate_exact(&mut self.zrle_stream, &self.scratch_in, &mut self.scratch_out, None)?;
+
+        let mut guard = fb.lock();
+        decode_zrle_tiles(&self.scratch_out, &mut guard, rx, ry, rw, rh)?;
+        Ok(())
+    }
+
+    async fn decode_tight<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        rx: u32,
+        ry: u32,
+        rw: u32,
+        rh: u32,
+    ) -> Result<(), RfbError> {
+        let ctl = reader.read_u8().await?;
+        for (i, stream) in self.tight_streams.iter_mut().enumerate() {
+            if (ctl & (1 << i)) != 0 {
+                stream.reset(true);
+            }
+        }
+
+        let mode = ctl >> 4;
+        match mode {
+            // Fill compression: single 3-byte TPIXEL [R, G, B].
+            0x08 => {
+                let mut rgb = [0u8; 3];
+                reader.read_exact(&mut rgb).await?;
+                fb.lock()
+                    .fill_rect(rx, ry, rw, rh, [rgb[2], rgb[1], rgb[0], 0xff]);
+                Ok(())
+            }
+            // JPEG compression: compact length + JPEG image bytes.
+            0x09 => {
+                let jpeg_len = read_compact_len(reader).await?;
+                if jpeg_len > MAX_RECT_PAYLOAD {
+                    return Err(RfbError::Protocol("Tight JPEG payload too large".to_string()));
+                }
+                self.scratch_in.resize(jpeg_len, 0);
+                reader.read_exact(&mut self.scratch_in).await?;
+                let img = image::load_from_memory_with_format(&self.scratch_in, ImageFormat::Jpeg)
+                    .map_err(|e| RfbError::Protocol(format!("JPEG decode failed: {e}")))?;
+                let rgb = img.to_rgb8();
+                fb.lock().blit_rgb24(
+                    rx,
+                    ry,
+                    rgb.width().min(rw),
+                    rgb.height().min(rh),
+                    rgb.as_raw(),
+                );
+                Ok(())
+            }
+            // Basic compression (bits 4..5 = stream id, bit 6 = read-filter-id).
+            0x00..=0x07 => {
+                let stream_id = (mode & 0x03) as usize;
+                let has_filter = (mode & 0x04) != 0;
+                let filter_id = if has_filter {
+                    reader.read_u8().await?
+                } else {
+                    0 // Copy filter
+                };
+
+                match filter_id {
+                    // Copy filter: w * h * 3 bytes [R, G, B]
+                    0 => {
+                        let expected = checked_pixel_bytes(rw, rh, 3)?;
+                        self.read_tight_data(reader, stream_id, expected).await?;
+                        fb.lock().blit_rgb24(rx, ry, rw, rh, &self.scratch_out[..expected]);
+                        Ok(())
+                    }
+                    // Palette filter
+                    1 => {
+                        let num_colors = (reader.read_u8().await? as usize) + 1;
+                        let mut pal_bytes = vec![0u8; num_colors * 3];
+                        reader.read_exact(&mut pal_bytes).await?;
+
+                        if num_colors == 2 {
+                            let row_bytes = (rw as usize).div_ceil(8);
+                            let expected = row_bytes.saturating_mul(rh as usize);
+                            self.read_tight_data(reader, stream_id, expected).await?;
+                            let mut guard = fb.lock();
+                            for row in 0..rh {
+                                let row_off = (row as usize) * row_bytes;
+                                for col in 0..rw {
+                                    let byte = self.scratch_out[row_off + (col as usize / 8)];
+                                    let bit = (byte >> (7 - (col & 7))) & 1;
+                                    let p = (bit as usize) * 3;
+                                    guard.put_pixel_unchecked_dirty(
+                                        rx + col,
+                                        ry + row,
+                                        pal_bytes[p + 2],
+                                        pal_bytes[p + 1],
+                                        pal_bytes[p],
+                                    );
+                                }
+                            }
+                            guard.mark_dirty(rx, ry, rw, rh);
+                        } else {
+                            let expected = (rw as usize).saturating_mul(rh as usize);
+                            self.read_tight_data(reader, stream_id, expected).await?;
+                            let mut guard = fb.lock();
+                            let mut idx = 0usize;
+                            for row in 0..rh {
+                                for col in 0..rw {
+                                    let pal_idx = (self.scratch_out[idx] as usize)
+                                        .min(num_colors.saturating_sub(1));
+                                    idx += 1;
+                                    let p = pal_idx * 3;
+                                    guard.put_pixel_unchecked_dirty(
+                                        rx + col,
+                                        ry + row,
+                                        pal_bytes[p + 2],
+                                        pal_bytes[p + 1],
+                                        pal_bytes[p],
+                                    );
+                                }
+                            }
+                            guard.mark_dirty(rx, ry, rw, rh);
+                        }
+                        Ok(())
+                    }
+                    // Gradient filter: Paeth-like RGB delta predictor.
+                    2 => {
+                        let expected = checked_pixel_bytes(rw, rh, 3)?;
+                        self.read_tight_data(reader, stream_id, expected).await?;
+                        let w_usize = rw as usize;
+                        let mut prev_row = vec![[0i32; 3]; w_usize];
+                        let mut cur_row = vec![[0i32; 3]; w_usize];
+                        let mut guard = fb.lock();
+                        for row in 0..rh as usize {
+                            for col in 0..w_usize {
+                                let off = (row * w_usize + col) * 3;
+                                let mut rgb = [0u8; 3];
+                                for c in 0..3 {
+                                    let left = if col > 0 { cur_row[col - 1][c] } else { 0 };
+                                    let up = if row > 0 { prev_row[col][c] } else { 0 };
+                                    let up_left = if row > 0 && col > 0 {
+                                        prev_row[col - 1][c]
+                                    } else {
+                                        0
+                                    };
+                                    let pred = (left + up - up_left).clamp(0, 255);
+                                    let val = (pred + self.scratch_out[off + c] as i32) & 0xff;
+                                    cur_row[col][c] = val;
+                                    rgb[c] = val as u8;
+                                }
+                                guard.put_pixel_unchecked_dirty(
+                                    rx + col as u32,
+                                    ry + row as u32,
+                                    rgb[2],
+                                    rgb[1],
+                                    rgb[0],
+                                );
+                            }
+                            std::mem::swap(&mut prev_row, &mut cur_row);
+                        }
+                        guard.mark_dirty(rx, ry, rw, rh);
+                        Ok(())
+                    }
+                    other => Err(RfbError::Protocol(format!(
+                        "unsupported Tight filter id {other}"
+                    ))),
+                }
+            }
+            other => Err(RfbError::Protocol(format!(
+                "unsupported Tight compression mode {other:#x}"
+            ))),
+        }
+    }
+
+    async fn read_tight_data<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        stream_id: usize,
+        uncompressed_len: usize,
+    ) -> Result<(), RfbError> {
+        if uncompressed_len < 12 {
+            self.scratch_out.resize(uncompressed_len, 0);
+            reader.read_exact(&mut self.scratch_out).await?;
+            return Ok(());
+        }
+        let comp_len = read_compact_len(reader).await?;
+        if comp_len > MAX_RECT_PAYLOAD {
+            return Err(RfbError::Protocol(
+                "Tight compressed payload too large".to_string(),
+            ));
+        }
+        self.scratch_in.resize(comp_len, 0);
+        reader.read_exact(&mut self.scratch_in).await?;
+
+        self.scratch_out.clear();
+        inflate_exact(
+            &mut self.tight_streams[stream_id],
+            &self.scratch_in,
+            &mut self.scratch_out,
+            Some(uncompressed_len),
+        )?;
+        if self.scratch_out.len() < uncompressed_len {
+            return Err(RfbError::Protocol("short Tight zlib stream".to_string()));
+        }
+        Ok(())
+    }
+
+    async fn decode_extended_desktop_size<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        w: u32,
+        h: u32,
+    ) -> Result<(), RfbError> {
+        let num_screens = reader.read_u8().await? as usize;
+        let mut pad = [0u8; 3];
+        reader.read_exact(&mut pad).await?;
+        let mut screens = Vec::with_capacity(num_screens);
+        for _ in 0..num_screens {
+            let id = reader.read_u32().await?;
+            let sx = reader.read_u16().await?;
+            let sy = reader.read_u16().await?;
+            let sw = reader.read_u16().await?;
+            let sh = reader.read_u16().await?;
+            let flags = reader.read_u32().await?;
+            screens.push(RemoteScreen {
+                id,
+                x: sx,
+                y: sy,
+                width: sw,
+                height: sh,
+                flags,
+            });
+        }
+        let mut guard = fb.lock();
+        guard.resize(w, h);
+        guard.set_screens(screens);
+        Ok(())
+    }
+
+    async fn decode_rich_cursor<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        hot_x: u32,
+        hot_y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), RfbError> {
+        if w == 0 || h == 0 {
+            fb.lock().set_cursor(0, 0, 0, 0, Vec::new());
+            return Ok(());
+        }
+        let pixel_bytes = checked_pixel_bytes(w, h, 4)?;
+        let mask_stride = (w as usize).div_ceil(8);
+        let mask_bytes = mask_stride.saturating_mul(h as usize);
+
+        let mut pixels = vec![0u8; pixel_bytes];
+        reader.read_exact(&mut pixels).await?;
+        let mut mask = vec![0u8; mask_bytes];
+        reader.read_exact(&mut mask).await?;
+
+        for row in 0..h as usize {
+            for col in 0..w as usize {
+                let mask_byte = mask[row * mask_stride + (col / 8)];
+                let opaque = ((mask_byte >> (7 - (col & 7))) & 1) != 0;
+                let idx = (row * (w as usize) + col) * 4;
+                if opaque {
+                    pixels[idx + 3] = 0xff;
+                } else {
+                    pixels[idx] = 0;
+                    pixels[idx + 1] = 0;
+                    pixels[idx + 2] = 0;
+                    pixels[idx + 3] = 0;
+                }
+            }
+        }
+        fb.lock().set_cursor(w, h, hot_x, hot_y, pixels);
+        Ok(())
+    }
+
+    async fn decode_cursor_with_alpha<R: AsyncRead + Unpin>(
+        &mut self,
+        reader: &mut R,
+        fb: &Arc<Mutex<Framebuffer>>,
+        hot_x: u32,
+        hot_y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), RfbError> {
+        let encoding_type = reader.read_i32().await?;
+        if w == 0 || h == 0 {
+            fb.lock().set_cursor(0, 0, 0, 0, Vec::new());
+            return Ok(());
+        }
+        if encoding_type != 0 {
+            return Err(RfbError::Protocol(format!(
+                "unsupported CursorWithAlpha sub-encoding {encoding_type}"
+            )));
+        }
+        let pixel_bytes = checked_pixel_bytes(w, h, 4)?;
+        let mut pixels = vec![0u8; pixel_bytes];
+        reader.read_exact(&mut pixels).await?;
+        fb.lock().set_cursor(w, h, hot_x, hot_y, pixels);
+        Ok(())
+    }
+}
+
+/// Decode uncompressed ZRLE 64x64 tiles (with 3-byte little-endian CPIXEL `[B, G, R]`).
+pub fn decode_zrle_tiles(
+    data: &[u8],
+    fb: &mut Framebuffer,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+) -> Result<(), RfbError> {
+    let mut cur = ByteCursor::new(data);
+
+    let mut ty = 0u32;
+    while ty < rh {
+        let th = 64u32.min(rh - ty);
+        let mut tx = 0u32;
+        while tx < rw {
+            let tw = 64u32.min(rw - tx);
+            let sub = cur.read_u8()?;
+
+            match sub {
+                // 0: Raw CPIXEL tile
+                0 => {
+                    for row in 0..th {
+                        for col in 0..tw {
+                            let [b, g, r] = cur.read_cpixel()?;
+                            fb.put_pixel_unchecked_dirty(rx + tx + col, ry + ty + row, b, g, r);
+                        }
+                    }
+                }
+                // 1: Solid color tile
+                1 => {
+                    let [b, g, r] = cur.read_cpixel()?;
+                    fb.fill_rect(rx + tx, ry + ty, tw, th, [b, g, r, 0xff]);
+                }
+                // 2..=16: Packed palette tile (1, 2, or 4 bits per pixel, row-aligned)
+                2..=16 => {
+                    let pal_size = sub as usize;
+                    let mut pal = [[0u8; 3]; 16];
+                    for slot in pal.iter_mut().take(pal_size) {
+                        *slot = cur.read_cpixel()?;
+                    }
+                    let bits: u8 = if pal_size == 2 {
+                        1
+                    } else if pal_size <= 4 {
+                        2
+                    } else {
+                        4
+                    };
+                    let mask = (1u8 << bits) - 1;
+                    for row in 0..th {
+                        let mut byte = 0u8;
+                        let mut bits_left = 0u8;
+                        for col in 0..tw {
+                            if bits_left == 0 {
+                                byte = cur.read_u8()?;
+                                bits_left = 8;
+                            }
+                            bits_left -= bits;
+                            let idx = ((byte >> bits_left) & mask) as usize;
+                            let [b, g, r] = pal[idx.min(pal_size - 1)];
+                            fb.put_pixel_unchecked_dirty(rx + tx + col, ry + ty + row, b, g, r);
+                        }
+                    }
+                }
+                // 128: Plain RLE
+                128 => {
+                    let total = (tw * th) as usize;
+                    let mut written = 0usize;
+                    while written < total {
+                        let [b, g, r] = cur.read_cpixel()?;
+                        let run = read_rle_length(&mut cur)?;
+                        for _ in 0..run {
+                            if written >= total {
+                                break;
+                            }
+                            let col = (written as u32) % tw;
+                            let row = (written as u32) / tw;
+                            fb.put_pixel_unchecked_dirty(rx + tx + col, ry + ty + row, b, g, r);
+                            written += 1;
+                        }
+                    }
+                }
+                // 130..=255: Palette RLE
+                130..=255 => {
+                    let pal_size = (sub - 128) as usize;
+                    let mut pal = [[0u8; 3]; 128];
+                    for slot in pal.iter_mut().take(pal_size) {
+                        *slot = cur.read_cpixel()?;
+                    }
+                    let total = (tw * th) as usize;
+                    let mut written = 0usize;
+                    while written < total {
+                        let index_byte = cur.read_u8()?;
+                        let is_run = (index_byte & 0x80) != 0;
+                        let idx = (index_byte & 0x7f) as usize;
+                        let [b, g, r] = pal[idx.min(pal_size - 1)];
+                        let run = if is_run {
+                            read_rle_length(&mut cur)?
+                        } else {
+                            1
+                        };
+                        for _ in 0..run {
+                            if written >= total {
+                                break;
+                            }
+                            let col = (written as u32) % tw;
+                            let row = (written as u32) / tw;
+                            fb.put_pixel_unchecked_dirty(rx + tx + col, ry + ty + row, b, g, r);
+                            written += 1;
+                        }
+                    }
+                }
+                other => {
+                    return Err(RfbError::Protocol(format!(
+                        "invalid ZRLE subencoding {other}"
+                    )));
+                }
+            }
+            tx += 64;
+        }
+        ty += 64;
+    }
+
+    fb.mark_dirty(rx, ry, rw, rh);
+    Ok(())
+}
+
+fn read_rle_length(cur: &mut ByteCursor<'_>) -> Result<usize, RfbError> {
+    let mut len = 1usize;
+    loop {
+        let b = cur.read_u8()?;
+        len = len.saturating_add(b as usize);
+        if b != 255 {
+            return Ok(len);
+        }
+    }
+}
+
+async fn read_compact_len<R: AsyncRead + Unpin>(reader: &mut R) -> Result<usize, RfbError> {
+    let b0 = reader.read_u8().await? as usize;
+    let mut len = b0 & 0x7f;
+    if (b0 & 0x80) != 0 {
+        let b1 = reader.read_u8().await? as usize;
+        len |= (b1 & 0x7f) << 7;
+        if (b1 & 0x80) != 0 {
+            let b2 = reader.read_u8().await? as usize;
+            len |= b2 << 14;
+        }
+    }
+    Ok(len)
+}
+
+fn checked_pixel_bytes(w: u32, h: u32, bpp: usize) -> Result<usize, RfbError> {
+    let bytes = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| RfbError::Protocol("rectangle dimensions overflow".to_string()))?;
+    if bytes > MAX_RECT_PAYLOAD {
+        return Err(RfbError::Protocol(format!(
+            "rectangle payload too large ({bytes} bytes)"
+        )));
+    }
+    Ok(bytes)
+}
+
+fn inflate_exact(
+    stream: &mut Decompress,
+    input: &[u8],
+    out: &mut Vec<u8>,
+    expected_hint: Option<usize>,
+) -> Result<(), RfbError> {
+    if let Some(hint) = expected_hint {
+        out.reserve(hint.min(MAX_RECT_PAYLOAD));
+    }
+    let mut in_pos = 0usize;
+    let mut chunk = [0u8; 16 * 1024];
+
+    loop {
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let status = stream
+            .decompress(&input[in_pos..], &mut chunk, FlushDecompress::Sync)
+            .map_err(|e| RfbError::Protocol(format!("zlib inflate error: {e}")))?;
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        in_pos += consumed;
+
+        if produced > 0 {
+            if out.len() + produced > MAX_RECT_PAYLOAD {
+                return Err(RfbError::Protocol(
+                    "decompressed RFB payload exceeded safety limit".to_string(),
+                ));
+            }
+            out.extend_from_slice(&chunk[..produced]);
+        }
+
+        if in_pos >= input.len() && produced == 0 {
+            break;
+        }
+        if matches!(status, flate2::Status::StreamEnd) {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+struct ByteCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ByteCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    fn read_u8(&mut self) -> Result<u8, RfbError> {
+        let b = *self
+            .buf
+            .get(self.pos)
+            .ok_or_else(|| RfbError::Protocol("unexpected EOF in ZRLE tile".to_string()))?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    fn read_cpixel(&mut self) -> Result<[u8; 3], RfbError> {
+        if self.pos + 3 > self.buf.len() {
+            return Err(RfbError::Protocol(
+                "unexpected EOF reading ZRLE CPIXEL".to_string(),
+            ));
+        }
+        let out = [
+            self.buf[self.pos],
+            self.buf[self.pos + 1],
+            self.buf[self.pos + 2],
+        ];
+        self.pos += 3;
+        Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn zrle_solid_and_palette_tiles_decode_into_bgra() {
+        let mut fb = Framebuffer::new(10, 10);
+        // Solid tile (subencoding = 1), CPIXEL = [B=0x11, G=0x22, R=0x33]
+        let solid_data = [1u8, 0x11, 0x22, 0x33];
+        decode_zrle_tiles(&solid_data, &mut fb, 0, 0, 10, 10).unwrap();
+        assert_eq!(fb.pixel_at(5, 5), [0x11, 0x22, 0x33, 0xff]);
+
+        // Packed 2-color palette (subencoding = 2) for 2x1 rect: [idx0, idx1] = 0b0100_0000
+        let pal_data = [
+            2u8, // 2-color palette
+            0x01, 0x02, 0x03, // color 0
+            0xf1, 0xf2, 0xf3, // color 1
+            0b0100_0000, // row 0: pixel 0 -> color 0, pixel 1 -> color 1
+        ];
+        decode_zrle_tiles(&pal_data, &mut fb, 2, 2, 2, 1).unwrap();
+        assert_eq!(fb.pixel_at(2, 2), [0x01, 0x02, 0x03, 0xff]);
+        assert_eq!(fb.pixel_at(3, 2), [0xf1, 0xf2, 0xf3, 0xff]);
+    }
+
+    #[test]
+    fn zrle_plain_rle_decodes_runs() {
+        let mut fb = Framebuffer::new(4, 1);
+        // subencoding 128 (plain RLE): color A x 2 (len byte 1 => 1+1=2), color B x 2 (len byte 1)
+        let data = [128u8, 0x10, 0x20, 0x30, 1, 0xaa, 0xbb, 0xcc, 1];
+        decode_zrle_tiles(&data, &mut fb, 0, 0, 4, 1).unwrap();
+        assert_eq!(fb.pixel_at(0, 0), [0x10, 0x20, 0x30, 0xff]);
+        assert_eq!(fb.pixel_at(1, 0), [0x10, 0x20, 0x30, 0xff]);
+        assert_eq!(fb.pixel_at(2, 0), [0xaa, 0xbb, 0xcc, 0xff]);
+        assert_eq!(fb.pixel_at(3, 0), [0xaa, 0xbb, 0xcc, 0xff]);
+    }
+}

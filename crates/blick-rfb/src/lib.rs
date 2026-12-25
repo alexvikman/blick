@@ -1,0 +1,270 @@
+//! Pure-Rust RFB 3.8 / 3.889 client engine with Apple Remote Desktop (ARD) authentication,
+//! multi-encoding framebuffer decoders, dirty-tile tracking, and macOS/Windows input translation.
+
+#![forbid(unsafe_code)]
+
+pub mod auth;
+pub mod client;
+pub mod decoder;
+pub mod framebuffer;
+pub mod keysym;
+
+use std::fmt;
+use std::sync::{Arc, OnceLock};
+
+use parking_lot::Mutex;
+use thiserror::Error;
+use tokio::runtime::Runtime;
+use tokio::sync::mpsc;
+use zeroize::Zeroize;
+
+pub use framebuffer::{DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE};
+pub use keysym::{ModifierState, char_to_keysym, gpui_key_to_keysym, x11};
+
+/// Quality / compression profile negotiated with the remote Mac.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum QualityProfile {
+    #[default]
+    Auto,
+    LanCrisp,
+    VpnBalanced,
+    LowBandwidth,
+}
+
+impl QualityProfile {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::LanCrisp => "LAN Crisp",
+            Self::VpnBalanced => "VPN Balanced",
+            Self::LowBandwidth => "Low Bandwidth",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::Auto => Self::LanCrisp,
+            Self::LanCrisp => Self::VpnBalanced,
+            Self::VpnBalanced => Self::LowBandwidth,
+            Self::LowBandwidth => Self::Auto,
+        }
+    }
+}
+
+/// Errors produced by the RFB / ARD client engine.
+#[derive(Debug, Error)]
+pub enum RfbError {
+    #[error("connection timed out while connecting to {0}")]
+    Timeout(String),
+    #[error("network I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("authentication failed: {0}")]
+    AuthFailed(String),
+    #[error("RFB protocol error: {0}")]
+    Protocol(String),
+    #[error("unsupported RFB encoding {0}")]
+    UnsupportedEncoding(i32),
+}
+
+/// Parameters required to open an RFB / ARD session.
+#[derive(Clone)]
+pub struct ConnectionConfig {
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+    pub password: Option<String>,
+    pub quality: QualityProfile,
+    pub observe_only: bool,
+    pub allow_no_auth: bool,
+}
+
+impl ConnectionConfig {
+    pub fn new(
+        host: impl Into<String>,
+        port: u16,
+        username: Option<String>,
+        password: Option<String>,
+    ) -> Self {
+        Self {
+            host: host.into(),
+            port,
+            username,
+            password,
+            quality: QualityProfile::Auto,
+            observe_only: false,
+            allow_no_auth: false,
+        }
+    }
+}
+
+impl fmt::Debug for ConnectionConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConnectionConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("has_username", &self.username.is_some())
+            .field("has_password", &self.password.is_some())
+            .field("quality", &self.quality)
+            .field("observe_only", &self.observe_only)
+            .finish()
+    }
+}
+
+impl Drop for ConnectionConfig {
+    fn drop(&mut self) {
+        if let Some(ref mut u) = self.username {
+            u.zeroize();
+        }
+        if let Some(ref mut p) = self.password {
+            p.zeroize();
+        }
+    }
+}
+
+/// Commands sent from the UI thread to the background RFB I/O task.
+#[derive(Debug, Clone)]
+pub enum RfbCommand {
+    Pointer { x: u16, y: u16, buttons: u8 },
+    Key { keysym: u32, down: bool },
+    Clipboard(String),
+    RequestFullRefresh,
+    SetQuality(QualityProfile),
+    SetObserveOnly(bool),
+    Disconnect,
+}
+
+/// Periodic performance counters emitted by an active RFB session.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SessionStats {
+    pub fps: u32,
+    pub rects_per_sec: u32,
+    pub rtt_ms: u32,
+}
+
+/// Events pushed from the background RFB I/O task to the UI.
+#[derive(Debug, Clone)]
+pub enum RfbEvent {
+    Status(String),
+    Connected {
+        desktop_name: String,
+        width: u32,
+        height: u32,
+        server_is_apple: bool,
+    },
+    DesktopResized {
+        width: u32,
+        height: u32,
+    },
+    FrameUpdated,
+    ClipboardText(String),
+    Bell,
+    Stats(SessionStats),
+    Error(String),
+    Disconnected,
+}
+
+/// Handle to a running background RFB session.
+pub struct RfbSession {
+    fb: Arc<Mutex<Framebuffer>>,
+    cmd_tx: mpsc::UnboundedSender<RfbCommand>,
+}
+
+impl RfbSession {
+    /// Spawn a new RFB / ARD session on the shared background Tokio runtime.
+    pub fn connect(config: ConnectionConfig) -> (Self, mpsc::UnboundedReceiver<RfbEvent>) {
+        let fb = Arc::new(Mutex::new(Framebuffer::new(1, 1)));
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = mpsc::unbounded_channel();
+
+        let fb_bg = Arc::clone(&fb);
+        shared_runtime().spawn(async move {
+            client::run_session(config, fb_bg, cmd_rx, event_tx).await;
+        });
+
+        (Self { fb, cmd_tx }, event_rx)
+    }
+
+    /// Pull all dirty tiles and cursor updates since the previous call.
+    pub fn pull_delta(&self) -> FrameDelta {
+        self.fb.lock().pull_delta()
+    }
+
+    /// Force all tiles to be re-uploaded on the next pull (e.g. after re-mounting a view).
+    pub fn mark_all_dirty(&self) {
+        self.fb.lock().mark_all_dirty();
+    }
+
+    /// Current framebuffer dimensions `(width, height)`.
+    pub fn dimensions(&self) -> (u32, u32) {
+        let guard = self.fb.lock();
+        (guard.width(), guard.height())
+    }
+
+    /// Remote screens reported by `ExtendedDesktopSize`.
+    pub fn screens(&self) -> Vec<RemoteScreen> {
+        self.fb.lock().screens().to_vec()
+    }
+
+    /// Send a pointer move or button change event.
+    pub fn send_pointer(&self, x: u16, y: u16, buttons: u8) {
+        let _ = self.cmd_tx.send(RfbCommand::Pointer { x, y, buttons });
+    }
+
+    /// Send a single RFB key press/release event.
+    pub fn send_key(&self, keysym: u32, down: bool) {
+        let _ = self.cmd_tx.send(RfbCommand::Key { keysym, down });
+    }
+
+    /// Send a full chord (e.g. `Cmd+Option+Esc` or `Ctrl+Cmd+Q`) atomically.
+    pub fn send_key_chord(&self, keysyms: &[u32]) {
+        for &ks in keysyms {
+            self.send_key(ks, true);
+        }
+        for &ks in keysyms.iter().rev() {
+            self.send_key(ks, false);
+        }
+    }
+
+    /// Send UTF-8/Latin-1 clipboard text to the remote Mac.
+    pub fn send_clipboard(&self, text: String) {
+        let _ = self.cmd_tx.send(RfbCommand::Clipboard(text));
+    }
+
+    /// Request a full non-incremental framebuffer refresh.
+    pub fn request_full_refresh(&self) {
+        let _ = self.cmd_tx.send(RfbCommand::RequestFullRefresh);
+    }
+
+    /// Change the active encoding/quality profile dynamically.
+    pub fn set_quality(&self, quality: QualityProfile) {
+        let _ = self.cmd_tx.send(RfbCommand::SetQuality(quality));
+    }
+
+    /// Toggle read-only Observe mode vs interactive Control mode.
+    pub fn set_observe_only(&self, observe_only: bool) {
+        let _ = self.cmd_tx.send(RfbCommand::SetObserveOnly(observe_only));
+    }
+
+    /// Gracefully close the RFB connection.
+    pub fn disconnect(&self) {
+        let _ = self.cmd_tx.send(RfbCommand::Disconnect);
+    }
+}
+
+impl Drop for RfbSession {
+    fn drop(&mut self) {
+        let _ = self.cmd_tx.send(RfbCommand::Disconnect);
+    }
+}
+
+fn shared_runtime() -> &'static Runtime {
+    static RT: OnceLock<Runtime> = OnceLock::new();
+    RT.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .thread_name("blick-rfb")
+            .build()
+            .expect("failed to initialize blick-rfb Tokio runtime")
+    })
+}

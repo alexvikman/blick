@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/blick-rfb",
+    "crates/blick-net",
+    "crates/blick-vault",
+    "crates/blick-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/alexvikman/blick"
+
+[workspace.dependencies]
+aes = "0.8"
+des = "0.8"
+dirs = "6"
+flate2 = "1.1"
+getrandom = "0.3"
+gpui = "0.3.0"
+gpui_platform = "0.3.0"
+image = { version = "0.25", default-features = false, features = ["jpeg"] }
+md-5 = "0.10"
+num-bigint = "0.4"
+parking_lot = "0.12"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "sync", "time", "io-util", "macros"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.16", features = ["v4", "serde"] }
+zeroize = { version = "1.8", features = ["derive"] }
+
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"
+strip = "symbols"

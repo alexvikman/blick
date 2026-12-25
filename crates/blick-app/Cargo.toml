@@ -1,0 +1,21 @@
+[package]
+name = "blick-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+default = []
+runtime-shaders = ["gpui_platform/runtime_shaders"]
+
+[dependencies]
+blick-rfb = { path = "../blick-rfb" }
+blick-vault = { path = "../blick-vault" }
+gpui.workspace = true
+gpui_platform = { workspace = true, features = ["font-kit"] }
+image.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+zeroize.workspace = true

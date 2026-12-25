@@ -1,0 +1,1164 @@
+//! Interactive remote Mac screen view with dirty-tile GPU rendering and full input forwarding.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use blick_rfb::{
+    ConnectionConfig, ModifierState, QualityProfile, RfbEvent, RfbSession, SessionStats,
+    gpui_key_to_keysym, x11,
+};
+use blick_vault::{ScalingMode, WindowsModifierMap};
+use gpui::{
+    App, Bounds, ClipboardItem, Context, Corners, Element, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, GlobalElementId, KeyDownEvent, KeyUpEvent, LayoutId,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Style, Task, Window, div,
+    fill, point, prelude::*, px, relative, size,
+};
+
+use crate::theme::Theme;
+
+/// Events emitted by [`ScreenView`] up to its owning [`Workspace`].
+#[derive(Debug, Clone)]
+pub enum ScreenViewEvent {
+    TitleChanged(String),
+    PopOutRequested,
+    CloseRequested,
+}
+
+/// High-level connection lifecycle state shown in tabs and status overlays.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConnectionState {
+    Connecting(String),
+    Connected,
+    Error(String),
+    Disconnected,
+}
+
+struct TileTexture {
+    pixel_x: u32,
+    pixel_y: u32,
+    width: u32,
+    height: u32,
+    image: Arc<RenderImage>,
+}
+
+struct CursorTexture {
+    generation: u64,
+    width: u32,
+    height: u32,
+    hotspot_x: u32,
+    hotspot_y: u32,
+    image: Arc<RenderImage>,
+}
+
+/// Active remote Mac screen session view.
+pub struct ScreenView {
+    config: ConnectionConfig,
+    session: Option<RfbSession>,
+    _event_task: Option<Task<()>>,
+    focus_handle: FocusHandle,
+    theme: Theme,
+    state: ConnectionState,
+    desktop_name: String,
+    fb_width: u32,
+    fb_height: u32,
+    server_is_apple: bool,
+    stats: SessionStats,
+    scaling: ScalingMode,
+    quality: QualityProfile,
+    observe_only: bool,
+    keyboard_capture: bool,
+    sync_clipboard: bool,
+    windows_modifier_map: WindowsModifierMap,
+    is_standalone_window: bool,
+
+    // GPU texture caches (explicitly released via `window.drop_image` on replace/close).
+    gpu_tiles: HashMap<(u32, u32), TileTexture>,
+    gpu_cursor: Option<CursorTexture>,
+    viewport_bounds: Bounds<Pixels>,
+    viewport_scale: f32,
+
+    // Pointer & modifier tracking
+    mouse_buttons: u8,
+    hover_pos: Option<Point<Pixels>>,
+    remote_modifiers: ModifierState,
+    last_remote_clipboard: Option<String>,
+}
+
+impl EventEmitter<ScreenViewEvent> for ScreenView {}
+
+impl Focusable for ScreenView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl ScreenView {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        config: ConnectionConfig,
+        scaling: ScalingMode,
+        sync_clipboard: bool,
+        windows_modifier_map: WindowsModifierMap,
+        is_standalone_window: bool,
+        theme: Theme,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
+        let initial_name = config.host.clone();
+        let quality = config.quality;
+        let observe_only = config.observe_only;
+
+        // Release any held remote modifiers if this view loses focus.
+        let _blur_sub = cx.on_blur(&focus_handle, window, |this, _window, _cx| {
+            this.release_all_modifiers();
+        });
+        _blur_sub.detach();
+
+        let mut view = Self {
+            config,
+            session: None,
+            _event_task: None,
+            focus_handle,
+            theme,
+            state: ConnectionState::Connecting("Connecting…".to_string()),
+            desktop_name: initial_name,
+            fb_width: 0,
+            fb_height: 0,
+            server_is_apple: false,
+            stats: SessionStats::default(),
+            scaling,
+            quality,
+            observe_only,
+            keyboard_capture: false,
+            sync_clipboard,
+            windows_modifier_map,
+            is_standalone_window,
+            gpu_tiles: HashMap::new(),
+            gpu_cursor: None,
+            viewport_bounds: Bounds::default(),
+            viewport_scale: 1.0,
+            mouse_buttons: 0,
+            hover_pos: None,
+            remote_modifiers: ModifierState::default(),
+            last_remote_clipboard: None,
+        };
+        view.start_connection(cx);
+        view
+    }
+
+    /// Extract a clone of the connection config (e.g. when popping out to a separate window).
+    pub fn connection_config(&self) -> ConnectionConfig {
+        let mut cfg = self.config.clone();
+        cfg.quality = self.quality;
+        cfg.observe_only = self.observe_only;
+        cfg
+    }
+
+    pub fn host_label(&self) -> String {
+        if self.config.port == 5900 {
+            self.config.host.clone()
+        } else {
+            format!("{}:{}", self.config.host, self.config.port)
+        }
+    }
+
+    pub fn connection_state(&self) -> &ConnectionState {
+        &self.state
+    }
+
+    pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
+        self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn toggle_scaling(&mut self, cx: &mut Context<Self>) {
+        self.scaling = match self.scaling {
+            ScalingMode::Fit => ScalingMode::Native,
+            ScalingMode::Native => ScalingMode::Fit,
+        };
+        cx.notify();
+    }
+
+    pub fn toggle_keyboard_capture(&mut self, cx: &mut Context<Self>) {
+        self.keyboard_capture = !self.keyboard_capture;
+        if !self.keyboard_capture {
+            self.release_all_modifiers();
+        }
+        cx.notify();
+    }
+
+    pub fn toggle_observe_only(&mut self, cx: &mut Context<Self>) {
+        self.observe_only = !self.observe_only;
+        if self.observe_only {
+            self.release_all_modifiers();
+        }
+        if let Some(ref session) = self.session {
+            session.set_observe_only(self.observe_only);
+        }
+        cx.notify();
+    }
+
+    pub fn cycle_quality(&mut self, cx: &mut Context<Self>) {
+        self.quality = self.quality.next();
+        if let Some(ref session) = self.session {
+            session.set_quality(self.quality);
+        }
+        cx.notify();
+    }
+
+    /// Release all cached GPU tile and cursor textures from the window's sprite atlas.
+    pub fn release_gpu_textures(&mut self, window: &mut Window) {
+        for (_, tile) in self.gpu_tiles.drain() {
+            let _ = window.drop_image(tile.image);
+        }
+        if let Some(cursor) = self.gpu_cursor.take() {
+            let _ = window.drop_image(cursor.image);
+        }
+    }
+
+    /// Force all tiles to be uploaded again (useful after switching back to this tab).
+    pub fn mark_all_dirty(&self) {
+        if let Some(ref session) = self.session {
+            session.mark_all_dirty();
+        }
+    }
+
+    /// Disconnect the active RFB session cleanly.
+    pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        self.release_all_modifiers();
+        if let Some(session) = self.session.take() {
+            session.disconnect();
+        }
+        self._event_task = None;
+        self.state = ConnectionState::Disconnected;
+        cx.notify();
+    }
+
+    /// Reconnect using the stored connection config.
+    pub fn reconnect(&mut self, cx: &mut Context<Self>) {
+        self.disconnect(cx);
+        self.state = ConnectionState::Connecting(format!("Reconnecting to {}…", self.config.host));
+        self.start_connection(cx);
+        cx.notify();
+    }
+
+    fn start_connection(&mut self, cx: &mut Context<Self>) {
+        let mut cfg = self.config.clone();
+        cfg.quality = self.quality;
+        cfg.observe_only = self.observe_only;
+
+        let (session, mut event_rx) = RfbSession::connect(cfg);
+        self.session = Some(session);
+
+        let task = cx.spawn(async move |weak, cx| {
+            while let Some(ev) = event_rx.recv().await {
+                let keep_going = cx.update(|cx| {
+                    let Some(entity) = weak.upgrade() else {
+                        return false;
+                    };
+                    entity.update(cx, |this, cx| {
+                        this.handle_rfb_event(ev, cx);
+                    });
+                    true
+                });
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+        self._event_task = Some(task);
+    }
+
+    fn handle_rfb_event(&mut self, ev: RfbEvent, cx: &mut Context<Self>) {
+        match ev {
+            RfbEvent::Status(msg) => {
+                self.state = ConnectionState::Connecting(msg);
+                cx.notify();
+            }
+            RfbEvent::Connected {
+                desktop_name,
+                width,
+                height,
+                server_is_apple,
+            } => {
+                self.state = ConnectionState::Connected;
+                if !desktop_name.trim().is_empty() {
+                    self.desktop_name = desktop_name.clone();
+                    cx.emit(ScreenViewEvent::TitleChanged(desktop_name));
+                }
+                self.fb_width = width;
+                self.fb_height = height;
+                self.server_is_apple = server_is_apple;
+                cx.notify();
+            }
+            RfbEvent::DesktopResized { width, height } => {
+                self.fb_width = width;
+                self.fb_height = height;
+                cx.notify();
+            }
+            RfbEvent::FrameUpdated => {
+                cx.notify();
+            }
+            RfbEvent::ClipboardText(text) => {
+                if self.sync_clipboard && self.last_remote_clipboard.as_deref() != Some(&text) {
+                    self.last_remote_clipboard = Some(text.clone());
+                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            RfbEvent::Bell => {}
+            RfbEvent::Stats(stats) => {
+                self.stats = stats;
+                cx.notify();
+            }
+            RfbEvent::Error(err) => {
+                self.state = ConnectionState::Error(err);
+                self.session = None;
+                cx.notify();
+            }
+            RfbEvent::Disconnected => {
+                if !matches!(self.state, ConnectionState::Error(_)) {
+                    self.state = ConnectionState::Disconnected;
+                }
+                self.session = None;
+                cx.notify();
+            }
+        }
+    }
+
+    fn sync_local_clipboard_to_remote(&mut self, cx: &mut App) {
+        if let Some(ref session) = self.session
+            && let Some(item) = cx.read_from_clipboard()
+            && let Some(text) = item.text()
+        {
+            self.last_remote_clipboard = Some(text.clone());
+            session.send_clipboard(text);
+        }
+    }
+
+    fn map_window_point_to_remote(&self, pos: Point<Pixels>) -> Option<(u16, u16)> {
+        if self.fb_width == 0 || self.fb_height == 0 {
+            return None;
+        }
+        let vb = self.viewport_bounds;
+        let vw = f32::from(vb.size.width);
+        let vh = f32::from(vb.size.height);
+        if vw <= 1.0 || vh <= 1.0 {
+            return None;
+        }
+        let rel_x = ((f32::from(pos.x) - f32::from(vb.origin.x)) / vw).clamp(0.0, 1.0);
+        let rel_y = ((f32::from(pos.y) - f32::from(vb.origin.y)) / vh).clamp(0.0, 1.0);
+        let rx = (rel_x * (self.fb_width.saturating_sub(1) as f32)).round() as u16;
+        let ry = (rel_y * (self.fb_height.saturating_sub(1) as f32)).round() as u16;
+        Some((rx, ry))
+    }
+
+    fn sync_modifiers(&mut self, raw: gpui::Modifiers) {
+        let local = ModifierState {
+            shift: raw.shift,
+            control: raw.control,
+            alt: raw.alt,
+            super_key: raw.platform,
+        };
+        let mapped = local.map_for_remote_mac(
+            cfg!(target_os = "windows"),
+            self.windows_modifier_map == WindowsModifierMap::CtrlToCommand,
+        );
+        if let Some(ref session) = self.session {
+            for (ks, down) in ModifierState::diff_events(self.remote_modifiers, mapped) {
+                session.send_key(ks, down);
+            }
+        }
+        self.remote_modifiers = mapped;
+    }
+
+    fn release_all_modifiers(&mut self) {
+        if let Some(ref session) = self.session {
+            for (ks, down) in
+                ModifierState::diff_events(self.remote_modifiers, ModifierState::default())
+            {
+                session.send_key(ks, down);
+            }
+        }
+        self.remote_modifiers = ModifierState::default();
+    }
+
+    fn on_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.hover_pos = Some(event.position);
+        if !self.observe_only
+            && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
+            && let Some(ref session) = self.session
+        {
+            session.send_pointer(rx, ry, self.mouse_buttons);
+        }
+        if self.gpu_cursor.is_some() {
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_down(
+        &mut self,
+        event: &MouseDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.focus_handle.focus(window, cx);
+        if self.observe_only {
+            return;
+        }
+        let bit = mouse_button_bit(event.button);
+        self.mouse_buttons |= bit;
+        if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
+            && let Some(ref session) = self.session
+        {
+            session.send_pointer(rx, ry, self.mouse_buttons);
+        }
+    }
+
+    fn on_mouse_up(
+        &mut self,
+        event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.observe_only {
+            return;
+        }
+        let bit = mouse_button_bit(event.button);
+        self.mouse_buttons &= !bit;
+        if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
+            && let Some(ref session) = self.session
+        {
+            session.send_pointer(rx, ry, self.mouse_buttons);
+        }
+    }
+
+    fn on_scroll(
+        &mut self,
+        event: &ScrollEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.observe_only {
+            return;
+        }
+        let Some((rx, ry)) = self.map_window_point_to_remote(event.position) else {
+            return;
+        };
+        let Some(ref session) = self.session else {
+            return;
+        };
+        let (dx, dy) = match event.delta {
+            ScrollDelta::Pixels(p) => (f32::from(p.x) / 24.0, f32::from(p.y) / 24.0),
+            ScrollDelta::Lines(l) => (l.x, l.y),
+        };
+
+        let v_ticks = dy.abs().round().clamp(0.0, 5.0) as u8;
+        if v_ticks > 0 {
+            let bit = if dy > 0.0 { 1 << 3 } else { 1 << 4 };
+            for _ in 0..v_ticks {
+                session.send_pointer(rx, ry, self.mouse_buttons | bit);
+                session.send_pointer(rx, ry, self.mouse_buttons);
+            }
+        }
+        let h_ticks = dx.abs().round().clamp(0.0, 5.0) as u8;
+        if h_ticks > 0 {
+            let bit = if dx > 0.0 { 1 << 5 } else { 1 << 6 };
+            for _ in 0..h_ticks {
+                session.send_pointer(rx, ry, self.mouse_buttons | bit);
+                session.send_pointer(rx, ry, self.mouse_buttons);
+            }
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.observe_only || self.session.is_none() {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+
+        // `Ctrl+Alt+G` always toggles keyboard capture rather than being swallowed.
+        if mods.control && mods.alt && !mods.platform && key == "g" {
+            self.toggle_keyboard_capture(cx);
+            cx.stop_propagation();
+            return;
+        }
+
+        // Unless Keyboard Capture is enabled, let local app shortcuts (Cmd+W, Cmd+T, Cmd+K, Cmd+Q, Cmd+0) bubble.
+        if !self.keyboard_capture && is_local_app_shortcut(mods, key) {
+            return;
+        }
+
+        // Sync local clipboard right before forwarding a Paste chord (`Cmd+V` / Windows `Ctrl+V`).
+        let is_paste = if cfg!(target_os = "windows")
+            && self.windows_modifier_map == WindowsModifierMap::CtrlToCommand
+        {
+            mods.control && key == "v"
+        } else {
+            mods.platform && key == "v"
+        };
+        if self.sync_clipboard && is_paste {
+            self.sync_local_clipboard_to_remote(cx);
+        }
+
+        self.sync_modifiers(mods);
+        if let Some(ks) = gpui_key_to_keysym(key, event.keystroke.key_char.as_deref())
+            && let Some(ref session) = self.session
+        {
+            session.send_key(ks, true);
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_key_up(&mut self, event: &KeyUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.observe_only || self.session.is_none() {
+            return;
+        }
+        let mods = event.keystroke.modifiers;
+        let key = event.keystroke.key.as_str();
+        self.sync_modifiers(mods);
+        if let Some(ks) = gpui_key_to_keysym(key, event.keystroke.key_char.as_deref())
+            && let Some(ref session) = self.session
+        {
+            session.send_key(ks, false);
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        if self.observe_only || self.session.is_none() {
+            return;
+        }
+        self.sync_modifiers(event.modifiers);
+    }
+
+    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let (dot_color, status_text) = match &self.state {
+            ConnectionState::Connected => (
+                theme.status_connected,
+                format!(
+                    "{}×{} · {} fps · {} ms",
+                    self.fb_width, self.fb_height, self.stats.fps, self.stats.rtt_ms
+                ),
+            ),
+            ConnectionState::Connecting(msg) => (theme.status_connecting, msg.clone()),
+            ConnectionState::Error(_) => (theme.status_error, "Error".to_string()),
+            ConnectionState::Disconnected => (theme.text_muted, "Disconnected".to_string()),
+        };
+
+        let scaling_label = match self.scaling {
+            ScalingMode::Fit => "Fit",
+            ScalingMode::Native => "1:1",
+        };
+        let observe_label = if self.observe_only {
+            "Observe"
+        } else {
+            "Control"
+        };
+        let capture_label = if self.keyboard_capture {
+            "Keys Captured"
+        } else {
+            "Capture Keys"
+        };
+
+        div()
+            .w_full()
+            .h(px(36.0))
+            .px(px(12.0))
+            .bg(theme.chrome_bg)
+            .border_b_1()
+            .border_color(theme.border_subtle)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(self.desktop_name.clone())),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(SharedString::from(status_text)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(toolbar_pill(
+                        "toggle-observe",
+                        observe_label,
+                        self.observe_only,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_observe_only(cx)),
+                    ))
+                    .child(toolbar_pill(
+                        "toggle-scaling",
+                        scaling_label,
+                        self.scaling == ScalingMode::Native,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_scaling(cx)),
+                    ))
+                    .child(toolbar_pill(
+                        "cycle-quality",
+                        self.quality.label(),
+                        false,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.cycle_quality(cx)),
+                    ))
+                    .child(toolbar_pill(
+                        "toggle-capture",
+                        capture_label,
+                        self.keyboard_capture,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.toggle_keyboard_capture(cx)),
+                    ))
+                    .child(toolbar_pill(
+                        "send-clipboard",
+                        "Paste Clip",
+                        false,
+                        theme,
+                        cx.listener(|this, _, _, cx| this.sync_local_clipboard_to_remote(cx)),
+                    ))
+                    .child(toolbar_pill(
+                        "lock-mac",
+                        "Lock Mac",
+                        false,
+                        theme,
+                        cx.listener(|this, _, _, _| {
+                            if let Some(ref s) = this.session {
+                                s.send_key_chord(&[x11::CONTROL_L, x11::SUPER_L, b'q' as u32]);
+                            }
+                        }),
+                    ))
+                    .child(toolbar_pill(
+                        "refresh-screen",
+                        "Refresh",
+                        false,
+                        theme,
+                        cx.listener(|this, _, _, _| {
+                            if let Some(ref s) = this.session {
+                                s.request_full_refresh();
+                            }
+                        }),
+                    ))
+                    .when(!self.is_standalone_window, |el| {
+                        el.child(toolbar_pill(
+                            "pop-out-win",
+                            "Pop Out",
+                            false,
+                            theme,
+                            cx.listener(|_, _, _, cx| {
+                                cx.emit(ScreenViewEvent::PopOutRequested);
+                            }),
+                        ))
+                    }),
+            )
+    }
+
+    fn render_status_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
+        let theme = &self.theme;
+        match &self.state {
+            ConnectionState::Connected => None,
+            ConnectionState::Connecting(msg) => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.overlay_backdrop)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(360.0))
+                            .p(px(24.0))
+                            .rounded(px(12.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(self.host_label())),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(SharedString::from(msg.clone())),
+                            ),
+                    ),
+            ),
+            ConnectionState::Error(err) => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.overlay_backdrop)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(420.0))
+                            .p(px(24.0))
+                            .rounded(px(12.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.status_error)
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(format!(
+                                        "Could not connect to {}",
+                                        self.host_label()
+                                    ))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(SharedString::from(err.clone())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("reconnect-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_fg)
+                                            .text_size(px(12.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reconnect(cx);
+                                            }))
+                                            .child("Reconnect"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("close-err-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.tab_hover_bg)
+                                            .text_color(theme.text_primary)
+                                            .text_size(px(12.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(ScreenViewEvent::CloseRequested);
+                                            }))
+                                            .child("Close"),
+                                    ),
+                            ),
+                    ),
+            ),
+            ConnectionState::Disconnected => Some(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .bg(theme.overlay_backdrop)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(
+                        div()
+                            .w(px(360.0))
+                            .p(px(24.0))
+                            .rounded(px(12.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .text_size(px(15.0))
+                                    .text_color(theme.text_primary)
+                                    .child("Session Disconnected"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .child(SharedString::from(self.host_label())),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("reconnect-disc-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent)
+                                            .text_color(theme.accent_fg)
+                                            .text_size(px(12.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.reconnect(cx);
+                                            }))
+                                            .child("Reconnect"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("close-disc-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.tab_hover_bg)
+                                            .text_color(theme.text_primary)
+                                            .text_size(px(12.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|_, _, _, cx| {
+                                                cx.emit(ScreenViewEvent::CloseRequested);
+                                            }))
+                                            .child("Close"),
+                                    ),
+                            ),
+                    ),
+            ),
+        }
+    }
+}
+
+impl Render for ScreenView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let entity = cx.entity().clone();
+        let overlay = self.render_status_overlay(cx);
+
+        div()
+            .id("screen-view-root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(self.theme.canvas_bg)
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::on_key_down))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
+            .child(self.render_toolbar(cx))
+            .child(
+                div()
+                    .id("screen-canvas-host")
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .overflow_hidden()
+                    .on_mouse_move(cx.listener(Self::on_mouse_move))
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+                    .on_scroll(cx.listener(Self::on_scroll))
+                    .child(ScreenCanvasElement { view: entity })
+                    .children(overlay),
+            )
+    }
+}
+
+fn toolbar_pill<F>(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: &Theme,
+    on_click: F,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let bg = if active {
+        theme.accent_soft
+    } else {
+        theme.tab_hover_bg
+    };
+    let fg = if active {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    let border = if active {
+        theme.accent
+    } else {
+        theme.border_subtle
+    };
+
+    div()
+        .id(id)
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.0))
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.card_hover_bg).text_color(theme.text_primary))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn mouse_button_bit(btn: MouseButton) -> u8 {
+    match btn {
+        MouseButton::Left => 1 << 0,
+        MouseButton::Middle => 1 << 1,
+        MouseButton::Right => 1 << 2,
+        _ => 0,
+    }
+}
+
+fn is_local_app_shortcut(mods: gpui::Modifiers, key: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        mods.platform && matches!(key, "k" | "t" | "n" | "w" | "q" | "0" | "[" | "]")
+    } else {
+        mods.control && mods.shift && matches!(key, "t" | "n" | "w" | "p" | "o")
+    }
+}
+
+/// Custom GPUI `Element` rendering the tiled BGRA remote desktop framebuffer and cursor sprite.
+struct ScreenCanvasElement {
+    view: Entity<ScreenView>,
+}
+
+struct ScreenCanvasPrepaint {
+    viewport: Bounds<Pixels>,
+    scale: f32,
+    tiles: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
+    cursor: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
+    bg_color: gpui::Hsla,
+}
+
+impl Element for ScreenCanvasElement {
+    type RequestLayoutState = ();
+    type PrepaintState = ScreenCanvasPrepaint;
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let mut style = Style::default();
+        style.size.width = relative(1.0).into();
+        style.size.height = relative(1.0).into();
+        (window.request_layout(style, [], cx), ())
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        self.view.update(cx, |view, _cx| {
+            // Pull incremental dirty tiles from the RFB framebuffer.
+            if let Some(ref session) = view.session {
+                let delta = session.pull_delta();
+                if delta.resized {
+                    for (_, old) in view.gpu_tiles.drain() {
+                        let _ = window.drop_image(old.image);
+                    }
+                    view.fb_width = delta.fb_width;
+                    view.fb_height = delta.fb_height;
+                }
+
+                for tile in delta.dirty_tiles {
+                    if let Some(buf) =
+                        image::RgbaImage::from_raw(tile.width, tile.height, tile.bgra)
+                    {
+                        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                        if let Some(old) = view.gpu_tiles.insert(
+                            (tile.tile_x, tile.tile_y),
+                            TileTexture {
+                                pixel_x: tile.pixel_x,
+                                pixel_y: tile.pixel_y,
+                                width: tile.width,
+                                height: tile.height,
+                                image: img,
+                            },
+                        ) {
+                            let _ = window.drop_image(old.image);
+                        }
+                    }
+                }
+
+                if let Some(cur) = delta.cursor {
+                    let needs_upload = view
+                        .gpu_cursor
+                        .as_ref()
+                        .is_none_or(|c| c.generation != cur.generation);
+                    if needs_upload {
+                        if let Some(old) = view.gpu_cursor.take() {
+                            let _ = window.drop_image(old.image);
+                        }
+                        if let Some(buf) = image::RgbaImage::from_raw(
+                            cur.width,
+                            cur.height,
+                            (*cur.bgra).clone(),
+                        ) {
+                            let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                            view.gpu_cursor = Some(CursorTexture {
+                                generation: cur.generation,
+                                width: cur.width,
+                                height: cur.height,
+                                hotspot_x: cur.hotspot_x,
+                                hotspot_y: cur.hotspot_y,
+                                image: img,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let fb_w = view.fb_width.max(1) as f32;
+            let fb_h = view.fb_height.max(1) as f32;
+            let avail_w = f32::from(bounds.size.width).max(1.0);
+            let avail_h = f32::from(bounds.size.height).max(1.0);
+
+            let scale = match view.scaling {
+                ScalingMode::Fit => (avail_w / fb_w).min(avail_h / fb_h),
+                ScalingMode::Native => 1.0 / window.scale_factor().max(1.0),
+            };
+
+            let draw_w = fb_w * scale;
+            let draw_h = fb_h * scale;
+            let origin_x = f32::from(bounds.origin.x) + ((avail_w - draw_w) * 0.5).max(0.0);
+            let origin_y = f32::from(bounds.origin.y) + ((avail_h - draw_h) * 0.5).max(0.0);
+            let viewport = Bounds::new(point(px(origin_x), px(origin_y)), size(px(draw_w), px(draw_h)));
+
+            view.viewport_bounds = viewport;
+            view.viewport_scale = scale;
+
+            let mut tiles = Vec::with_capacity(view.gpu_tiles.len());
+            for tile in view.gpu_tiles.values() {
+                let tx = origin_x + (tile.pixel_x as f32) * scale;
+                let ty = origin_y + (tile.pixel_y as f32) * scale;
+                // Expand by 0.5px on inner seams so subpixel scaling never leaves hairline gaps.
+                let tw = (tile.width as f32) * scale + 0.5;
+                let th = (tile.height as f32) * scale + 0.5;
+                tiles.push((
+                    Bounds::new(point(px(tx), px(ty)), size(px(tw), px(th))),
+                    Arc::clone(&tile.image),
+                ));
+            }
+
+            let cursor = view.hover_pos.and_then(|pos| {
+                let cur = view.gpu_cursor.as_ref()?;
+                if !viewport.contains(&pos) {
+                    return None;
+                }
+                let cx_px = f32::from(pos.x) - (cur.hotspot_x as f32) * scale;
+                let cy_px = f32::from(pos.y) - (cur.hotspot_y as f32) * scale;
+                let cw = (cur.width as f32) * scale;
+                let ch = (cur.height as f32) * scale;
+                Some((
+                    Bounds::new(point(px(cx_px), px(cy_px)), size(px(cw), px(ch))),
+                    Arc::clone(&cur.image),
+                ))
+            });
+
+            ScreenCanvasPrepaint {
+                viewport,
+                scale,
+                tiles,
+                cursor,
+                bg_color: view.theme.canvas_bg,
+            }
+        })
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&gpui::InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let _ = prepaint.scale;
+        window.paint_quad(fill(bounds, prepaint.bg_color));
+
+        let clip = prepaint.viewport.intersect(&bounds);
+        for (tile_bounds, img) in &prepaint.tiles {
+            let _ = window.paint_image(
+                clip,
+                *tile_bounds,
+                Corners::default(),
+                Arc::clone(img),
+                0,
+                false,
+            );
+        }
+
+        if let Some((cursor_bounds, ref cur_img)) = prepaint.cursor {
+            let _ = window.paint_image(
+                clip,
+                cursor_bounds,
+                Corners::default(),
+                Arc::clone(cur_img),
+                0,
+                false,
+            );
+        }
+    }
+}

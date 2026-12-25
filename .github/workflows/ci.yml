@@ -1,0 +1,242 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "README.md"
+      - "docs/**.md"
+  pull_request:
+    paths-ignore:
+      - "README.md"
+      - "docs/**.md"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Cache Cargo dependencies and build artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked --workspace --no-fail-fast
+
+  scripts:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint shell scripts
+        run: shellcheck scripts/*.sh
+
+  nightly-macos:
+    name: Nightly build (macOS)
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [test, scripts]
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Cache Cargo registry and release artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/release/
+          key: nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Build Blick.app, DMG installer, and app archive
+        env:
+          BLICK_NIGHTLY_COMMIT: ${{ github.sha }}
+        run: |
+          short="$(printf '%s' "$BLICK_NIGHTLY_COMMIT" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+          mkdir -p nightly-artifacts
+          ./scripts/bundle-macos.sh --release --dmg "nightly-artifacts/Blick-nightly-${short}-macos-arm64.dmg"
+          ditto -c -k --keepParent dist/Blick.app "nightly-artifacts/Blick-nightly-${short}-macos-arm64.app.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blick-nightly-macos-arm64
+          path: nightly-artifacts/*
+
+  nightly-windows:
+    name: Nightly build (Windows)
+    if: >-
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      github.ref == 'refs/heads/main'
+    needs: [test, scripts]
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
+      - name: Cache Cargo registry and release artifacts
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            target/release/
+          key: nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: |
+            nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - name: Build Windows portable archive
+        shell: pwsh
+        env:
+          BLICK_NIGHTLY_COMMIT: ${{ github.sha }}
+        run: |
+          $Short = $env:BLICK_NIGHTLY_COMMIT.Substring(0, 7).ToLowerInvariant()
+          New-Item -ItemType Directory -Force -Path nightly-artifacts | Out-Null
+          .\scripts\package-windows.ps1
+          Compress-Archive -Path dist\Blick-Windows\* -DestinationPath "nightly-artifacts\Blick-nightly-$Short-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blick-nightly-windows-x86_64
+          path: nightly-artifacts/*
+
+  nightly-publish:
+    name: Publish nightly release
+    needs: [nightly-macos, nightly-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: nightly-publish
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: artifacts
+        env:
+          SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          short="$(printf '%s' "$SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+          {
+            printf '# blick-meta: channel=nightly seq=%s\n' "$RUN_NUMBER"
+            sha256sum \
+              "Blick-nightly-${short}-macos-arm64.dmg" \
+              "Blick-nightly-${short}-macos-arm64.app.zip" \
+              "Blick-nightly-${short}-windows-x86_64.zip"
+          } > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/Blick-nightly-*-macos-arm64.dmg
+            artifacts/Blick-nightly-*-macos-arm64.app.zip
+            artifacts/Blick-nightly-*-windows-x86_64.zip
+      - name: Publish immutable nightly pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          short="$(printf '%s' "$SHA" | tr '[:upper:]' '[:lower:]' | cut -c1-7)"
+          build_date="$(date -u +%Y-%m-%d)"
+          tag_stamp="$(date -u +%Y%m%d-%H%M%S)"
+          tag="nightly-${tag_stamp}-${short}"
+          cat > notes.md <<NOTES
+          Automatic nightly build of \`main\` at \`${short}\` (run ${RUN_NUMBER}).
+
+          - **macOS (Apple Silicon):** open \`Blick-nightly-${short}-macos-arm64.dmg\` and drag \`Blick.app\` to \`Applications\`.
+            Because nightly builds are ad-hoc signed, remove the quarantine flag once if macOS prompts:
+            \`xattr -dr com.apple.quarantine /Applications/Blick.app\`
+          - **Windows (x86_64):** extract \`Blick-nightly-${short}-windows-x86_64.zip\` and run \`blick.exe\`.
+
+          Verify downloads:
+          \`\`\`sh
+          shasum -a 256 -c SHA256SUMS.txt
+          gh attestation verify Blick-nightly-${short}-macos-arm64.dmg -R ${GITHUB_REPOSITORY}
+          \`\`\`
+          NOTES
+          gh release create "$tag" \
+            --repo "$GH_REPO" \
+            "artifacts/Blick-nightly-${short}-macos-arm64.dmg" \
+            "artifacts/Blick-nightly-${short}-macos-arm64.app.zip" \
+            "artifacts/Blick-nightly-${short}-windows-x86_64.zip" \
+            artifacts/SHA256SUMS.txt \
+            --target "$SHA" \
+            --prerelease \
+            --title "Nightly ${build_date} (${short})" \
+            --notes-file notes.md
+
+          # Keep the newest 2 nightly pre-releases.
+          gh api --paginate "repos/${GH_REPO}/releases?per_page=100" \
+            --jq '.[] | select(.prerelease == true and (.tag_name | startswith("nightly-"))) | "\(.tag_name)\t\(.id)"' \
+            | LC_ALL=C sort -r \
+            | awk -v current="$tag" '$1 != current' \
+            | tail -n +2 \
+            | while IFS=$'\t' read -r old_tag rel_id; do
+                [ -n "$old_tag" ] && [ -n "$rel_id" ] || continue
+                echo "Pruning old nightly release ${old_tag} (id ${rel_id})..."
+                gh api -X DELETE "repos/${GH_REPO}/releases/${rel_id}" || true
+                gh api -X DELETE "repos/${GH_REPO}/git/refs/tags/${old_tag}" || true
+              done

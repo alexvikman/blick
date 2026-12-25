@@ -1,0 +1,12 @@
+/target
+/dist
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
+.env
+.env.*
+*.blick
+*.pem
+*.p12

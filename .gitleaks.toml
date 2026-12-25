@@ -1,0 +1,12 @@
+title = "blick gitleaks config"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore Cargo lockfile hashes and build outputs"
+paths = [
+    '''Cargo\.lock$''',
+    '''^target/''',
+    '''^dist/''',
+]
