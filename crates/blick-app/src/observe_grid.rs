@@ -256,7 +256,10 @@ impl ObserveGridView {
                 }
                 cx.notify();
             }
-            RfbEvent::ScreensChanged(_) | RfbEvent::ClipboardText(_) | RfbEvent::Bell => {}
+            RfbEvent::ScreensChanged(_)
+            | RfbEvent::DisplayModeChanged { .. }
+            | RfbEvent::ClipboardText(_)
+            | RfbEvent::Bell => {}
         }
     }
 }

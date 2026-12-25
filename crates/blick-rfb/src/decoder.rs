@@ -84,7 +84,7 @@ pub struct RectHeader {
 }
 
 /// Side effect returned from [`DecoderState::decode_rect`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RectOutcome {
     /// Normal rectangle decoded; continue processing remaining rectangles in this update.
     Continue,
@@ -95,6 +95,8 @@ pub enum RectOutcome {
         fb_width: u32,
         fb_height: u32,
         current_screen: u32,
+        is_virtual: bool,
+        density: f32,
     },
 }
 
@@ -225,6 +227,9 @@ impl DecoderState {
                 let mut payload = vec![0u8; payload_len];
                 reader.read_exact(&mut payload).await?;
                 let layout = parse_display_layout(&payload)?;
+                let is_virtual = layout.is_virtual_display();
+                let density = layout.density;
+                let current_screen = layout.current_screen;
                 let mut guard = fb.lock();
                 if layout.fb_width > 0 && layout.fb_height > 0 {
                     guard.resize(layout.fb_width, layout.fb_height);
@@ -233,7 +238,9 @@ impl DecoderState {
                 Ok(RectOutcome::DisplayLayout {
                     fb_width: guard.width(),
                     fb_height: guard.height(),
-                    current_screen: layout.current_screen,
+                    current_screen,
+                    is_virtual,
+                    density,
                 })
             }
             enc::APPLE_VENDOR_KEYSYMS | enc::APPLE_KEYBOARD_SOURCE => {

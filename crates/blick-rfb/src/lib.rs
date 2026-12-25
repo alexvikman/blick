@@ -80,6 +80,11 @@ pub struct ConnectionConfig {
     pub quality: QualityProfile,
     pub observe_only: bool,
     pub allow_no_auth: bool,
+    /// When true and supported by the remote Mac (`0x1d`), create a native virtual display
+    /// sized to match this window's exact logical points & Retina density.
+    pub virtual_display: bool,
+    /// Optional initial canvas viewport `(width_points, height_points, scale_factor)`.
+    pub initial_viewport: Option<(u16, u16, f32)>,
 }
 
 impl ConnectionConfig {
@@ -97,6 +102,8 @@ impl ConnectionConfig {
             quality: QualityProfile::Auto,
             observe_only: false,
             allow_no_auth: false,
+            virtual_display: true,
+            initial_viewport: None,
         }
     }
 }
@@ -149,6 +156,12 @@ pub enum RfbCommand {
     SetQuality(QualityProfile),
     SetObserveOnly(bool),
     SelectDisplay(Option<u32>),
+    /// Resize the active Apple `003.889` virtual display to match local window points & scale.
+    ResizeVirtualDisplay {
+        width_points: u16,
+        height_points: u16,
+        scale_factor: f32,
+    },
     Disconnect,
 }
 
@@ -183,6 +196,11 @@ pub enum RfbEvent {
         server_is_apple: bool,
         apple_889: bool,
         encrypted: bool,
+        supports_virtual_display: bool,
+    },
+    DisplayModeChanged {
+        on_virtual_display: bool,
+        density: f32,
     },
     DesktopResized {
         width: u32,
@@ -298,6 +316,15 @@ impl RfbSession {
     /// Ask an Apple `003.889` Mac to switch physical display (`None` = combined all displays).
     pub fn select_display(&self, display_id: Option<u32>) {
         let _ = self.cmd_tx.send(RfbCommand::SelectDisplay(display_id));
+    }
+
+    /// Resize the remote Mac's virtual display to match the local canvas points & Retina scale.
+    pub fn resize_virtual_display(&self, width_points: u16, height_points: u16, scale_factor: f32) {
+        let _ = self.cmd_tx.send(RfbCommand::ResizeVirtualDisplay {
+            width_points,
+            height_points,
+            scale_factor,
+        });
     }
 
     /// Send a single RFB key press/release event.

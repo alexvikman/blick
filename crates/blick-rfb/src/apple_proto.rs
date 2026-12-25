@@ -7,7 +7,7 @@
 //! - Smooth scroll-wheel event (`0x17`, kind 11)
 //! - Cached cursor shape decoding (`0x450`)
 
-use flate2::{Decompress, FlushDecompress};
+use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
 
 use crate::RfbError;
 use crate::framebuffer::RemoteScreen;
@@ -25,11 +25,284 @@ pub mod cli_msg {
     pub const SET_SERVER_SCALING: u8 = 0x08;
     pub const AUTO_FB_UPDATE: u8 = 0x09;
     pub const SET_MODE: u8 = 0x0a;
+    pub const PASTEBOARD_FETCH: u8 = 0x0b;
     pub const SET_DISPLAY: u8 = 0x0d;
     pub const SET_ENCRYPTION: u8 = 0x12;
     pub const AUTO_PASTEBOARD: u8 = 0x15;
     pub const INPUT_EVENT_2: u8 = 0x17;
+    pub const SET_DISPLAY_CONFIGURATION: u8 = 0x1d;
+    pub const PASTEBOARD_DATA: u8 = 0x1f;
     pub const VIEWER_INFO: u8 = 0x21;
+}
+
+/// Virtual display mode requested via `SetDisplayConfiguration` (`0x1d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDisplayMode {
+    /// Backing framebuffer resolution in pixels (e.g. `2880x1800` at 2x).
+    pub pixels: (u16, u16),
+    /// Logical macOS desktop resolution in points (e.g. `1440x900`).
+    pub scaled: (u16, u16),
+}
+
+/// Canonical initial mode used to create a virtual display before applying the live window size.
+pub const VIRTUAL_OPENING_MODE: VirtualDisplayMode = VirtualDisplayMode {
+    pixels: (3840, 2160),
+    scaled: (1920, 1080),
+};
+
+const DYNAMIC_MAX_WIDTH: u32 = 3840;
+const DYNAMIC_MAX_HEIGHT: u32 = 2160;
+const DYNAMIC_MIN_POINTS_W: u16 = 800;
+const DYNAMIC_MIN_POINTS_H: u16 = 600;
+const MM_PER_PIXEL: f64 = 25.4 / 264.0;
+const VIRTUAL_DISPLAY_HZ: f64 = 60.0;
+const DESCRIPTOR_HEAD: usize = 0x9c;
+const MODE_ENTRY: usize = 0x1c;
+
+/// Compute a macOS-safe virtual display mode from window logical points and display scale factor.
+///
+/// Enforces integer density (`1x` or `2x` only — macOS does not round fractional scales),
+/// minimum 800x600 points, even backing dimensions, and the 3840x2160 backing ceiling.
+pub fn compute_virtual_display_mode(
+    width_points: u16,
+    height_points: u16,
+    scale_factor: f32,
+) -> VirtualDisplayMode {
+    let density: u32 = if scale_factor >= 1.5 { 2 } else { 1 };
+    let req_w = u32::from(width_points.max(DYNAMIC_MIN_POINTS_W));
+    let req_h = u32::from(height_points.max(DYNAMIC_MIN_POINTS_H));
+
+    let max_pts_w = DYNAMIC_MAX_WIDTH / density;
+    let max_pts_h = DYNAMIC_MAX_HEIGHT / density;
+
+    let scaled_w = req_w.min(max_pts_w);
+    let scaled_h = req_h.min(max_pts_h);
+    // Keep backing pixels even for clean NV12 4:2:0 + 8x8 tile boundaries.
+    let mut pix_w = (scaled_w * density) & !1;
+    let mut pix_h = (scaled_h * density) & !1;
+    pix_w = pix_w.max(u32::from(DYNAMIC_MIN_POINTS_W));
+    pix_h = pix_h.max(u32::from(DYNAMIC_MIN_POINTS_H));
+
+    VirtualDisplayMode {
+        pixels: (pix_w as u16, pix_h as u16),
+        scaled: ((pix_w / density) as u16, (pix_h / density) as u16),
+    }
+}
+
+/// Build a `SetDisplayConfiguration` (`0x1d`) message requesting one virtual display.
+pub fn set_display_configuration(mode: VirtualDisplayMode, dynamic: bool) -> Vec<u8> {
+    const PRESETS: [VirtualDisplayMode; 4] = [
+        VirtualDisplayMode {
+            pixels: (2880, 1800),
+            scaled: (1440, 900),
+        },
+        VirtualDisplayMode {
+            pixels: (3840, 2160),
+            scaled: (1920, 1080),
+        },
+        VirtualDisplayMode {
+            pixels: (2880, 1620),
+            scaled: (1440, 810),
+        },
+        VirtualDisplayMode {
+            pixels: (2624, 1696),
+            scaled: (1312, 848),
+        },
+    ];
+    const MODE_COUNT: usize = 1 + PRESETS.len();
+    let descriptor_len = DESCRIPTOR_HEAD + MODE_COUNT * MODE_ENTRY;
+
+    let mut body = Vec::with_capacity(8 + descriptor_len);
+    body.extend_from_slice(&1u16.to_be_bytes()); // version
+    body.extend_from_slice(&1u16.to_be_bytes()); // display_count = 1
+    body.extend_from_slice(&0u32.to_be_bytes()); // flags
+
+    let mut desc = Vec::with_capacity(descriptor_len);
+    desc.extend_from_slice(&(descriptor_len as u16).to_be_bytes());
+    desc.extend_from_slice(b"Screen Sharing Virtual Display");
+    desc.resize(0x7a, 0); // 120-byte NUL-padded UTF-8 display name
+    desc.extend_from_slice(&u32::from(dynamic).to_be_bytes()); // display_flags (bit 0 = dynamic)
+    desc.extend_from_slice(&0u32.to_be_bytes()); // display_type
+
+    let all_modes = [mode, PRESETS[0], PRESETS[1], PRESETS[2], PRESETS[3]];
+    let max_w = all_modes.iter().map(|m| m.pixels.0).max().unwrap_or(3840);
+    let max_h = all_modes.iter().map(|m| m.pixels.1).max().unwrap_or(2160);
+
+    let mm_w = (f64::from(max_w) * MM_PER_PIXEL) as f32;
+    let mm_h = (f64::from(max_h) * MM_PER_PIXEL) as f32;
+    desc.extend_from_slice(&mm_w.to_be_bytes());
+    desc.extend_from_slice(&mm_h.to_be_bytes());
+    desc.extend_from_slice(&u32::from(max_w).to_be_bytes());
+    desc.extend_from_slice(&u32::from(max_h).to_be_bytes());
+    desc.extend_from_slice(&0u16.to_be_bytes()); // current_mode_index
+    desc.extend_from_slice(&0u16.to_be_bytes()); // preferred_mode_index
+    desc.extend_from_slice(&7u32.to_be_bytes()); // supported rotations mask
+    desc.extend_from_slice(&(MODE_COUNT as u16).to_be_bytes());
+    debug_assert_eq!(desc.len(), DESCRIPTOR_HEAD);
+
+    for m in all_modes {
+        for v in [m.pixels.0, m.pixels.1, m.scaled.0, m.scaled.1] {
+            desc.extend_from_slice(&u32::from(v).to_be_bytes());
+        }
+        desc.extend_from_slice(&VIRTUAL_DISPLAY_HZ.to_be_bytes());
+        desc.extend_from_slice(&0u32.to_be_bytes()); // mode flags
+    }
+    debug_assert_eq!(desc.len(), descriptor_len);
+    body.extend_from_slice(&desc);
+
+    let mut msg = Vec::with_capacity(4 + body.len());
+    msg.push(cli_msg::SET_DISPLAY_CONFIGURATION);
+    msg.push(0);
+    msg.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    msg.extend_from_slice(&body);
+    msg
+}
+
+/// Build `AutoPasteboard` (`0x15`) to enable (`true`) or disable (`false`) automatic
+/// clipboard change notifications (`MiscStatus` command 2) from the remote Mac.
+pub fn auto_pasteboard(enabled: bool) -> [u8; 8] {
+    [
+        cli_msg::AUTO_PASTEBOARD,
+        0,
+        0,
+        if enabled { 1 } else { 2 },
+        0,
+        0,
+        0,
+        0,
+    ]
+}
+
+/// Build a pasteboard fetch request (`0x0b`) sent after receiving `MiscStatus` command 2.
+pub fn pasteboard_fetch(request_id: u32) -> [u8; 8] {
+    let mut msg = [0u8; 8];
+    msg[0] = cli_msg::PASTEBOARD_FETCH;
+    msg[4..8].copy_from_slice(&request_id.to_be_bytes());
+    msg
+}
+
+const UTF8_FLAVOR: &[u8] = b"public.utf8-plain-text";
+const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+const MAX_PASTEBOARD_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Pack UTF-8 text into a zlib-compressed Apple `0x1f` pasteboard message.
+pub fn build_pasteboard_text(session_id: u32, text: &str) -> Result<Vec<u8>, RfbError> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(RfbError::Protocol("clipboard text exceeds 2 MiB limit".to_string()));
+    }
+    let archive = if text.is_empty() {
+        0u32.to_be_bytes().to_vec()
+    } else {
+        let bytes = text.as_bytes();
+        let mut out = Vec::with_capacity(24 + UTF8_FLAVOR.len() + bytes.len());
+        out.extend_from_slice(&1u32.to_be_bytes()); // flavor_count
+        out.extend_from_slice(&(UTF8_FLAVOR.len() as u32).to_be_bytes());
+        out.extend_from_slice(UTF8_FLAVOR);
+        out.extend_from_slice(&0u32.to_be_bytes()); // reserved
+        out.extend_from_slice(&0u32.to_be_bytes()); // tag_count
+        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        out.extend_from_slice(bytes);
+        out
+    };
+
+    let mut comp = Compress::new(Compression::best(), true);
+    let mut compressed = Vec::with_capacity(archive.len().min(64 * 1024) + 64);
+    let mut chunk = [0u8; 8192];
+    let mut in_pos = 0usize;
+    loop {
+        let before_in = comp.total_in();
+        let before_out = comp.total_out();
+        let status = comp
+            .compress(&archive[in_pos..], &mut chunk, FlushCompress::Sync)
+            .map_err(|e| RfbError::Protocol(format!("pasteboard deflate failed: {e}")))?;
+        let consumed = (comp.total_in() - before_in) as usize;
+        let produced = (comp.total_out() - before_out) as usize;
+        in_pos += consumed;
+        if produced > 0 {
+            compressed.extend_from_slice(&chunk[..produced]);
+        }
+        if in_pos >= archive.len() && produced < chunk.len() {
+            break;
+        }
+        if matches!(status, flate2::Status::StreamEnd) || (consumed == 0 && produced == 0) {
+            break;
+        }
+    }
+
+    let mut msg = Vec::with_capacity(16 + compressed.len());
+    msg.extend_from_slice(&[cli_msg::PASTEBOARD_DATA, 0, 0, 0]);
+    msg.extend_from_slice(&session_id.to_be_bytes());
+    msg.extend_from_slice(&(archive.len() as u32).to_be_bytes());
+    msg.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+    msg.extend_from_slice(&compressed);
+    Ok(msg)
+}
+
+/// Inflate an inbound Apple `0x1f` pasteboard archive and extract the first
+/// `public.utf8-plain-text` flavor, if present.
+pub fn parse_pasteboard_text(declared_uncompressed: u32, compressed: &[u8]) -> Option<String> {
+    let cap = (declared_uncompressed as usize).min(MAX_PASTEBOARD_ARCHIVE_BYTES);
+    if cap == 0 {
+        return None;
+    }
+
+    let mut stream = Decompress::new(true);
+    let mut raw = Vec::with_capacity(cap.min(256 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    let mut pos = 0usize;
+    loop {
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let status = stream
+            .decompress(&compressed[pos..], &mut chunk, FlushDecompress::Sync)
+            .ok()?;
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        pos += consumed;
+        if produced > 0 {
+            if raw.len() + produced > MAX_PASTEBOARD_ARCHIVE_BYTES {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..produced]);
+        }
+        if matches!(status, flate2::Status::StreamEnd) || (consumed == 0 && produced == 0) {
+            break;
+        }
+    }
+
+    let mut idx = 0usize;
+    let read_u32 = |buf: &[u8], off: &mut usize| -> Option<u32> {
+        let s = buf.get(*off..*off + 4)?;
+        *off += 4;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+
+    while idx < raw.len() {
+        let flavor_count = read_u32(&raw, &mut idx)? as usize;
+        for _ in 0..flavor_count {
+            let name_len = read_u32(&raw, &mut idx)? as usize;
+            let name = raw.get(idx..idx + name_len)?;
+            idx += name_len;
+            let _reserved = read_u32(&raw, &mut idx)?;
+            let tag_count = read_u32(&raw, &mut idx)? as usize;
+            for _ in 0..tag_count {
+                let klen = read_u32(&raw, &mut idx)? as usize;
+                idx = idx.checked_add(klen)?;
+                let vlen = read_u32(&raw, &mut idx)? as usize;
+                idx = idx.checked_add(vlen)?;
+                if idx > raw.len() {
+                    return None;
+                }
+            }
+            let data_len = read_u32(&raw, &mut idx)? as usize;
+            let data = raw.get(idx..idx + data_len)?;
+            idx += data_len;
+            if name == UTF8_FLAVOR && data_len <= MAX_CLIPBOARD_TEXT_BYTES {
+                return String::from_utf8(data.to_vec()).ok();
+            }
+        }
+    }
+    None
 }
 
 /// Parsed fields of Apple's extended `ServerInit` name block (requested via ClientInit `0x81`).
@@ -229,7 +502,16 @@ pub struct AppleDisplayLayout {
     pub fb_height: u32,
     pub current_screen: u32,
     pub flags: u32,
+    /// Native backing-pixel density (`1.0` or `2.0`) of the primary/active display.
+    pub density: f32,
     pub screens: Vec<RemoteScreen>,
+}
+
+impl AppleDisplayLayout {
+    /// True when the layout flags indicate a virtual/headless display (bit 0 set).
+    pub fn is_virtual_display(&self) -> bool {
+        (self.flags & 0x01) != 0
+    }
 }
 
 /// Parse the payload of an `AppleDisplayLayout` (`0x451`) rectangle (bytes *after* the leading `u16` length).
@@ -257,25 +539,44 @@ pub fn parse_display_layout(payload: &[u8]) -> Result<AppleDisplayLayout, RfbErr
     let count = u16::from_be_bytes([payload[0x12], payload[0x13]]) as usize;
 
     let mut screens = Vec::with_capacity(count.min(32));
+    let mut primary_density = 1.0f32;
     for i in 0..count {
         let base = 0x14 + i * 0x38;
         if base + 0x38 > payload.len() {
             break;
         }
         let rec = &payload[base..base + 0x38];
+        let raw_density = f64::from_be_bytes([
+            rec[0], rec[1], rec[2], rec[3], rec[4], rec[5], rec[6], rec[7],
+        ]);
         let id = u32::from_be_bytes([rec[0x10], rec[0x11], rec[0x12], rec[0x13]]);
+        // Logical bounds: (top, left, bottom, right) u16 edges in points.
+        let l_left = u16::from_be_bytes([rec[0x16], rec[0x17]]);
+        let l_right = u16::from_be_bytes([rec[0x1a], rec[0x1b]]);
+        let logical_w = l_right.saturating_sub(l_left);
         // Backing bounds: (top, left, bottom, right) u16 edges in framebuffer pixels.
         let top = u16::from_be_bytes([rec[0x1c], rec[0x1d]]);
         let left = u16::from_be_bytes([rec[0x1e], rec[0x1f]]);
         let bottom = u16::from_be_bytes([rec[0x20], rec[0x21]]);
         let right = u16::from_be_bytes([rec[0x22], rec[0x23]]);
+        let backing_w = right.saturating_sub(left);
         let rec_flags = u32::from_be_bytes([rec[0x24], rec[0x25], rec[0x26], rec[0x27]]);
+
+        if i == 0 || id == current_screen {
+            primary_density = if raw_density >= 0.5 {
+                raw_density as f32
+            } else if logical_w > 0 && backing_w > 0 {
+                (f32::from(backing_w) / f32::from(logical_w)).round().max(1.0)
+            } else {
+                1.0
+            };
+        }
 
         screens.push(RemoteScreen {
             id,
             x: left,
             y: top,
-            width: right.saturating_sub(left),
+            width: backing_w,
             height: bottom.saturating_sub(top),
             flags: rec_flags,
         });
@@ -286,6 +587,7 @@ pub fn parse_display_layout(payload: &[u8]) -> Result<AppleDisplayLayout, RfbErr
         fb_height,
         current_screen,
         flags,
+        density: primary_density,
         screens,
     })
 }
@@ -399,5 +701,28 @@ mod tests {
         assert_eq!(layout.screens.len(), 1);
         assert_eq!(layout.screens[0].id, 42);
         assert_eq!((layout.screens[0].width, layout.screens[0].height), (1920, 1080));
+    }
+
+    #[test]
+    fn pasteboard_text_roundtrips_through_zlib_archive() {
+        let msg = build_pasteboard_text(7, "Hej från Blick 🚀").unwrap();
+        assert_eq!(msg[0], cli_msg::PASTEBOARD_DATA);
+        let uncomp = u32::from_be_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        let comp = u32::from_be_bytes([msg[12], msg[13], msg[14], msg[15]]) as usize;
+        assert_eq!(msg.len(), 16 + comp);
+        let decoded = parse_pasteboard_text(uncomp, &msg[16..]).unwrap();
+        assert_eq!(decoded, "Hej från Blick 🚀");
+    }
+
+    #[test]
+    fn virtual_display_config_matches_exact_descriptor_layout() {
+        let mode = compute_virtual_display_mode(1512, 944, 2.0);
+        assert_eq!(mode.pixels, (3024, 1888));
+        assert_eq!(mode.scaled, (1512, 944));
+
+        let msg = set_display_configuration(mode, true);
+        assert_eq!(msg[0], cli_msg::SET_DISPLAY_CONFIGURATION);
+        let expected_desc = DESCRIPTOR_HEAD + 5 * MODE_ENTRY;
+        assert_eq!(msg.len(), 4 + 8 + expected_desc);
     }
 }

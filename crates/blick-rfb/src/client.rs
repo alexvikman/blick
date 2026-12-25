@@ -21,7 +21,8 @@ use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
 use crate::apple_proto::{
-    self, cli_msg, map_buttons_for_889, parse_extended_server_init, srv_msg,
+    self, VIRTUAL_OPENING_MODE, VirtualDisplayMode, cli_msg, compute_virtual_display_mode,
+    map_buttons_for_889, parse_extended_server_init, parse_pasteboard_text, srv_msg,
 };
 use crate::auth::{compute_ard_auth, compute_vnc_des_response};
 use crate::decoder::{DecoderState, PixelFormatMode, RectHeader, RectOutcome, enc};
@@ -52,6 +53,12 @@ enum WireOut {
         width: u16,
         height: u16,
     },
+    AppleSetDisplayConfig {
+        mode: VirtualDisplayMode,
+        dynamic: bool,
+    },
+    AppleAutoPasteboard(bool),
+    ApplePasteboardFetch(u32),
     EnableContinuous {
         enable: bool,
         width: u16,
@@ -238,12 +245,14 @@ async fn run_session_inner(
 
     let mut apple_supports_scroll = false;
     let mut apple_supports_display = false;
+    let mut supports_virtual_display = false;
     let mut encrypted = false;
 
     let desktop_name = if apple_889 {
         let ext = parse_extended_server_init(&name_raw);
         apple_supports_scroll = ext.supports_client_msg(cli_msg::INPUT_EVENT_2);
         apple_supports_display = ext.supports_client_msg(cli_msg::SET_DISPLAY);
+        supports_virtual_display = ext.supports_client_msg(cli_msg::SET_DISPLAY_CONFIGURATION);
         let supports_enc = ext.supports_client_msg(cli_msg::SET_ENCRYPTION);
         debug!(
             name = %ext.desktop_name,
@@ -251,6 +260,7 @@ async fn run_session_inner(
             supports_enc,
             apple_supports_scroll,
             apple_supports_display,
+            supports_virtual_display,
             "Parsed Apple RFB 003.889 extended ServerInit"
         );
 
@@ -259,6 +269,7 @@ async fn run_session_inner(
         writer
             .write_all(&apple_proto::set_mode(config.observe_only))
             .await?;
+        writer.write_all(&apple_proto::auto_pasteboard(true)).await?;
 
         if supports_enc && let Some(ref wrap_key) = ard_wrap_key {
             let _ = event_tx.send(RfbEvent::Status(
@@ -289,9 +300,8 @@ async fn run_session_inner(
         guard.resize(fb_width, fb_height);
     }
 
-    // 4. Negotiate pixel format + encodings + initial update arming
-    // - On Apple 003.889: always 32-bit BGRX (required by `0x3f3` Adaptive codec).
-    // - On plain RFB 003.008: use 16-bit RGB565 on VPN / LowBandwidth to cut wire traffic in half.
+    // 4. Negotiate pixel format + encodings + virtual display (if requested) + update arming
+    let use_virtual_display = apple_889 && config.virtual_display && supports_virtual_display;
     let pixel_format = if !apple_889
         && matches!(
             config.quality,
@@ -302,6 +312,15 @@ async fn run_session_inner(
         PixelFormatMode::Bgrx32
     };
 
+    if use_virtual_display {
+        writer
+            .write_all(&apple_proto::set_display_configuration(
+                VIRTUAL_OPENING_MODE,
+                false,
+            ))
+            .await?;
+    }
+
     send_set_pixel_format(&mut writer, pixel_format).await?;
     send_set_encodings(&mut writer, config.quality, server_is_apple, apple_889).await?;
 
@@ -311,14 +330,21 @@ async fn run_session_inner(
         } else {
             APPLE_AUTO_INTERVAL_ACTIVE_US
         };
-        writer
-            .write_all(&apple_proto::auto_framebuffer_update(
-                interval,
-                fb_width as u16,
-                fb_height as u16,
-            ))
-            .await?;
-        send_fb_update_request(&mut writer, false, fb_width as u16, fb_height as u16).await?;
+        if use_virtual_display {
+            // Safe 1x1 arming while macOS spins up the virtual display and sends its first layout.
+            writer
+                .write_all(&apple_proto::auto_framebuffer_update(interval, 1, 1))
+                .await?;
+        } else {
+            writer
+                .write_all(&apple_proto::auto_framebuffer_update(
+                    interval,
+                    fb_width as u16,
+                    fb_height as u16,
+                ))
+                .await?;
+            send_fb_update_request(&mut writer, false, fb_width as u16, fb_height as u16).await?;
+        }
     } else {
         send_fb_update_request(&mut writer, false, fb_width as u16, fb_height as u16).await?;
     }
@@ -332,6 +358,7 @@ async fn run_session_inner(
         server_is_apple,
         apple_889,
         encrypted,
+        use_virtual_display,
         ?pixel_format,
         "RFB session authenticated and initialized"
     );
@@ -343,6 +370,7 @@ async fn run_session_inner(
         server_is_apple,
         apple_889,
         encrypted,
+        supports_virtual_display,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop
@@ -427,6 +455,20 @@ async fn run_session_inner(
                             ))
                             .await
                     }
+                    WireOut::AppleSetDisplayConfig { mode, dynamic } => {
+                        let msg = apple_proto::set_display_configuration(mode, dynamic);
+                        writer.write_all(&msg).await
+                    }
+                    WireOut::AppleAutoPasteboard(enabled) => {
+                        writer
+                            .write_all(&apple_proto::auto_pasteboard(enabled))
+                            .await
+                    }
+                    WireOut::ApplePasteboardFetch(req_id) => {
+                        writer
+                            .write_all(&apple_proto::pasteboard_fetch(req_id))
+                            .await
+                    }
                     WireOut::EnableContinuous {
                         enable,
                         width,
@@ -496,7 +538,14 @@ async fn run_session_inner(
                         }
                         RfbCommand::Clipboard(text) => {
                             if !obs_w.load(Ordering::Relaxed) {
-                                send_client_cut_text(&mut writer, &text).await
+                                if apple_889 {
+                                    match apple_proto::build_pasteboard_text(0, &text) {
+                                        Ok(msg) => writer.write_all(&msg).await,
+                                        Err(_) => Ok(()),
+                                    }
+                                } else {
+                                    send_client_cut_text(&mut writer, &text).await
+                                }
                             } else {
                                 Ok(())
                             }
@@ -554,6 +603,7 @@ async fn run_session_inner(
                                 Ok(())
                             }
                         }
+                        RfbCommand::ResizeVirtualDisplay { .. } => Ok(()),
                         RfbCommand::Disconnect => {
                             disconnect = true;
                             Ok(())
@@ -578,6 +628,19 @@ async fn run_session_inner(
     let mut cur_height = fb_height;
     let mut last_screens: Vec<crate::RemoteScreen> = Vec::new();
 
+    // Virtual Display (0x1d) state machine: at most 1 configuration in flight, safe 1x1 pre-arming.
+    let mut vd_opening_pending = use_virtual_display;
+    let mut vd_resize_in_flight: Option<Instant> = None;
+    let mut vd_active_mode: Option<VirtualDisplayMode> = None;
+    let mut vd_queued_mode: Option<VirtualDisplayMode> = if use_virtual_display {
+        config
+            .initial_viewport
+            .map(|(w, h, s)| compute_virtual_display_mode(w, h, s))
+    } else {
+        None
+    };
+    let mut pasteboard_req_seq = 0u32;
+
     let mut frames_in_window = 0u32;
     let mut rects_in_window = 0u32;
     let mut last_frame_ms = 0u32;
@@ -593,6 +656,46 @@ async fn run_session_inner(
                     Some(RfbCommand::Disconnect) | None => {
                         let _ = wire_tx_ui.send(WireOut::Shutdown);
                         break Ok(());
+                    }
+                    Some(RfbCommand::ResizeVirtualDisplay {
+                        width_points,
+                        height_points,
+                        scale_factor,
+                    }) => {
+                        if use_virtual_display {
+                            let target = compute_virtual_display_mode(
+                                width_points,
+                                height_points,
+                                scale_factor,
+                            );
+                            if vd_active_mode != Some(target) {
+                                let busy = vd_opening_pending
+                                    || vd_resize_in_flight
+                                        .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                                if busy {
+                                    vd_queued_mode = Some(target);
+                                } else {
+                                    vd_queued_mode = None;
+                                    vd_active_mode = Some(target);
+                                    vd_resize_in_flight = Some(Instant::now());
+                                    let interval = if observe_flag.load(Ordering::Relaxed) {
+                                        APPLE_AUTO_INTERVAL_OBSERVE_US
+                                    } else {
+                                        APPLE_AUTO_INTERVAL_ACTIVE_US
+                                    };
+                                    // Safe 1x1 pre-arm before shrink/resize so ScreensharingAgent never crashes.
+                                    let _ = wire_tx_ui.send(WireOut::AppleAutoUpdate {
+                                        interval_us: interval,
+                                        width: 1,
+                                        height: 1,
+                                    });
+                                    let _ = wire_tx_ui.send(WireOut::AppleSetDisplayConfig {
+                                        mode: target,
+                                        dynamic: true,
+                                    });
+                                }
+                            }
+                        }
                     }
                     Some(cmd) => {
                         if wire_tx_ui.send(WireOut::Command(cmd)).is_err() {
@@ -613,7 +716,7 @@ async fn run_session_inner(
                         let _pad = reader.read_u8().await?;
                         let num_rects = reader.read_u16().await?;
                         let mut resized = false;
-                        let mut saw_apple_layout = false;
+                        let mut apple_layout_info: Option<(bool, f32)> = None;
                         let mut drew_pixels = false;
 
                         for _ in 0..num_rects {
@@ -657,8 +760,12 @@ async fn run_session_inner(
                             rects_in_window = rects_in_window.saturating_add(1);
                             match outcome {
                                 RectOutcome::StopRects => break,
-                                RectOutcome::DisplayLayout { .. } => {
-                                    saw_apple_layout = true;
+                                RectOutcome::DisplayLayout {
+                                    is_virtual,
+                                    density,
+                                    ..
+                                } => {
+                                    apple_layout_info = Some((is_virtual, density));
                                 }
                                 RectOutcome::Continue => {}
                             }
@@ -684,19 +791,55 @@ async fn run_session_inner(
                         }
 
                         // AppleDisplayLayout (0x451) clears update arming on macOS screensharingd —
-                        // we MUST immediately re-send AutoFrameBufferUpdate (0x09)!
+                        // re-arm AutoFrameBufferUpdate (0x09) and advance Virtual Display transitions!
                         if apple_889 {
-                            if saw_apple_layout {
+                            if let Some((is_virtual, density)) = apple_layout_info {
+                                let _ = event_tx.send(RfbEvent::DisplayModeChanged {
+                                    on_virtual_display: is_virtual,
+                                    density,
+                                });
+                                if is_virtual {
+                                    let _ = wire_tx.send(WireOut::AppleAutoPasteboard(true));
+                                }
                                 let interval = if observe_flag.load(Ordering::Relaxed) {
                                     APPLE_AUTO_INTERVAL_OBSERVE_US
                                 } else {
                                     APPLE_AUTO_INTERVAL_ACTIVE_US
                                 };
-                                let _ = wire_tx.send(WireOut::AppleAutoUpdate {
-                                    interval_us: interval,
-                                    width: cur_width as u16,
-                                    height: cur_height as u16,
-                                });
+
+                                if vd_opening_pending {
+                                    vd_opening_pending = false;
+                                }
+                                vd_resize_in_flight = None;
+
+                                if use_virtual_display
+                                    && let Some(next_mode) = vd_queued_mode.take()
+                                    && (u32::from(next_mode.pixels.0) != cur_width
+                                        || u32::from(next_mode.pixels.1) != cur_height)
+                                {
+                                    vd_active_mode = Some(next_mode);
+                                    vd_resize_in_flight = Some(Instant::now());
+                                    let _ = wire_tx.send(WireOut::AppleAutoUpdate {
+                                        interval_us: interval,
+                                        width: 1,
+                                        height: 1,
+                                    });
+                                    let _ = wire_tx.send(WireOut::AppleSetDisplayConfig {
+                                        mode: next_mode,
+                                        dynamic: true,
+                                    });
+                                } else {
+                                    let _ = wire_tx.send(WireOut::AppleAutoUpdate {
+                                        interval_us: interval,
+                                        width: cur_width as u16,
+                                        height: cur_height as u16,
+                                    });
+                                    let _ = wire_tx.send(WireOut::FbUpdateReq {
+                                        incremental: false,
+                                        width: cur_width as u16,
+                                        height: cur_height as u16,
+                                    });
+                                }
                             }
                         } else if !continuous_updates {
                             if observe_flag.load(Ordering::Relaxed) {
@@ -753,16 +896,30 @@ async fn run_session_inner(
                         reader.read_exact(&mut body).await?;
                         let cmd = u16::from_be_bytes([body[5], body[6]]);
                         debug!(cmd, "Apple MiscStatus");
+                        // Command 2 = remote Mac pasteboard changed -> fetch latest clipboard!
+                        if cmd == 2 && apple_889 {
+                            pasteboard_req_seq = pasteboard_req_seq.wrapping_add(1);
+                            let _ = wire_tx.send(WireOut::ApplePasteboardFetch(pasteboard_req_seq));
+                        }
                     }
                     // Apple PasteboardData (0x1f): 15-byte header + compressed archive
                     srv_msg::PASTEBOARD_DATA => {
                         let mut hdr = [0u8; 15];
                         reader.read_exact(&mut hdr).await?;
+                        let uncomp_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]);
                         let comp_len = u32::from_be_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]) as usize;
-                        if comp_len > 64 * 1024 * 1024 {
+                        if comp_len > 100 * 1024 * 1024 {
                             break Err(RfbError::Protocol("Apple pasteboard archive too large".to_string()));
                         }
-                        skip_exact(&mut reader, comp_len).await?;
+                        if comp_len <= 32 * 1024 * 1024 && uncomp_len <= 32 * 1024 * 1024 {
+                            let mut comp_buf = vec![0u8; comp_len];
+                            reader.read_exact(&mut comp_buf).await?;
+                            if let Some(text) = parse_pasteboard_text(uncomp_len, &comp_buf) {
+                                let _ = event_tx.send(RfbEvent::ClipboardText(text));
+                            }
+                        } else {
+                            skip_exact(&mut reader, comp_len).await?;
+                        }
                     }
                     // Apple ServerSentDrag (0x20): 15-byte header + trailing length
                     srv_msg::SERVER_SENT_DRAG => {

@@ -80,6 +80,8 @@ pub struct Workspace {
     theme: Theme,
     is_standalone_window: bool,
     sidebar_open: bool,
+    /// Temporary overlay Macs drawer when viewing an active remote desktop session.
+    session_drawer_open: bool,
 
     // Encrypted Vault + live folder watcher
     vault: VaultStore,
@@ -131,6 +133,7 @@ impl Workspace {
             theme,
             is_standalone_window: false,
             sidebar_open,
+            session_drawer_open: false,
             vault,
             vault_snapshot,
             _vault_watcher: None,
@@ -167,6 +170,7 @@ impl Workspace {
             theme,
             is_standalone_window: true,
             sidebar_open: false,
+            session_drawer_open: false,
             vault,
             vault_snapshot: VaultSnapshot::default(),
             _vault_watcher: None,
@@ -836,6 +840,9 @@ impl Workspace {
                     }
                     cx.notify();
                 }
+                ScreenViewEvent::ToolbarStateChanged => {
+                    cx.notify();
+                }
                 ScreenViewEvent::OpenFileTransfer { host_label, ssh } => {
                     this.open_file_transfer(host_label.clone(), ssh.clone(), window, cx);
                 }
@@ -855,6 +862,7 @@ impl Workspace {
             _sub: sub,
         });
         self.active_tab = ActiveTab::Session(id);
+        self.session_drawer_open = false;
         cx.notify();
     }
 
@@ -922,6 +930,7 @@ impl Workspace {
 
     fn switch_to_tab(&mut self, target: ActiveTab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = target;
+        self.session_drawer_open = false;
         self.focus_active_view(window, cx);
         cx.notify();
     }
@@ -951,9 +960,13 @@ impl Workspace {
         if self.is_standalone_window {
             return;
         }
-        self.sidebar_open = !self.sidebar_open;
-        self.config.sidebar_open = self.sidebar_open;
-        let _ = self.config.save();
+        if matches!(self.active_tab, ActiveTab::Session(_)) {
+            self.session_drawer_open = !self.session_drawer_open;
+        } else {
+            self.sidebar_open = !self.sidebar_open;
+            self.config.sidebar_open = self.sidebar_open;
+            let _ = self.config.save();
+        }
         cx.notify();
     }
 
@@ -986,6 +999,16 @@ impl Workspace {
         let home_active = self.active_tab == ActiveTab::Home;
         let observe_active = self.active_tab == ActiveTab::ObserveGrid;
         let settings_active = self.active_tab == ActiveTab::Settings;
+        let in_session = matches!(self.active_tab, ActiveTab::Session(_));
+        let macs_active = if in_session {
+            self.session_drawer_open
+        } else {
+            self.sidebar_open
+        };
+        let active_session = self.active_session_view();
+        let active_snap = active_session
+            .as_ref()
+            .map(|v| v.read(cx).toolbar_snapshot());
 
         div()
             .id("titlebar")
@@ -1013,7 +1036,7 @@ impl Workspace {
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(6.0))
-                        .bg(if self.sidebar_open {
+                        .bg(if macs_active {
                             theme.tab_hover_bg
                         } else {
                             gpui::transparent_black()
@@ -1210,11 +1233,145 @@ impl Workspace {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(!self.is_standalone_window, |el| {
+                    .when_some(active_session.zip(active_snap), |el, (sv, snap)| {
+                        let sv_vd = sv.clone();
+                        let sv_disp = sv.clone();
+                        let sv_qual = sv.clone();
+                        let sv_cap = sv.clone();
+                        let sv_act = sv.clone();
+                        let sv_files = sv.clone();
+                        let sv_pop = sv.clone();
+                        let badge = if snap.apple_889 {
+                            if snap.on_virtual_display && snap.density >= 1.5 {
+                                "ARD · 2×"
+                            } else if snap.encrypted {
+                                "ARD · Enc"
+                            } else {
+                                "ARD"
+                            }
+                        } else if snap.ssh_tunnel {
+                            "SSH"
+                        } else {
+                            ""
+                        };
+                        let res_label = if snap.state == ConnectionState::Connected {
+                            format!("{}×{}", snap.fb_width, snap.fb_height)
+                        } else {
+                            String::new()
+                        };
+                        let disp_label: &'static str = match snap.selected_display {
+                            None => "All Displays",
+                            Some(0) => "Display 1",
+                            Some(1) => "Display 2",
+                            Some(2) => "Display 3",
+                            Some(_) => "Display N",
+                        };
+                        el.when(!badge.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .bg(theme.accent_soft)
+                                    .text_size(px(10.0))
+                                    .text_color(theme.accent)
+                                    .child(badge),
+                            )
+                        })
+                        .when(!res_label.is_empty(), |row| {
+                            row.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(res_label)),
+                            )
+                        })
+                        .when(snap.apple_889 && snap.supports_virtual_display, |row| {
+                            row.child(titlebar_session_pill(
+                                "tb-vd-mode",
+                                if snap.virtual_display {
+                                    "Match Win"
+                                } else {
+                                    "Physical"
+                                },
+                                snap.on_virtual_display,
+                                theme,
+                                move |_, _, cx| {
+                                    sv_vd.update(cx, |v, cx| v.toggle_virtual_display(cx));
+                                },
+                            ))
+                        })
+                        .when(!snap.on_virtual_display && snap.screens_len > 1, |row| {
+                            row.child(titlebar_session_pill(
+                                "tb-disp-cycle",
+                                disp_label,
+                                snap.selected_display.is_some(),
+                                theme,
+                                move |_, _, cx| {
+                                    sv_disp.update(cx, |v, cx| v.cycle_display(cx));
+                                },
+                            ))
+                        })
+                        .child(titlebar_session_pill(
+                            "tb-quality",
+                            snap.quality.label(),
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                sv_qual.update(cx, |v, cx| v.cycle_quality(cx));
+                            },
+                        ))
+                        .child(titlebar_session_pill(
+                            "tb-capture",
+                            if snap.keyboard_capture {
+                                "Captured"
+                            } else {
+                                "Capture"
+                            },
+                            snap.keyboard_capture,
+                            theme,
+                            move |_, _, cx| {
+                                sv_cap.update(cx, |v, cx| v.toggle_keyboard_capture(cx));
+                            },
+                        ))
+                        .child(titlebar_session_pill(
+                            "tb-actions",
+                            "Actions",
+                            snap.special_keys_open,
+                            theme,
+                            move |_, _, cx| {
+                                sv_act.update(cx, |v, cx| v.toggle_special_keys(cx));
+                            },
+                        ))
+                        .child(titlebar_session_pill(
+                            "tb-files",
+                            "Files",
+                            false,
+                            theme,
+                            move |_, _, cx| {
+                                sv_files.update(cx, |v, cx| v.emit_open_files(cx));
+                            },
+                        ))
+                        .when(!self.is_standalone_window, |row| {
+                            row.child(titlebar_session_pill(
+                                "tb-popout",
+                                "Pop Out",
+                                false,
+                                theme,
+                                move |_, _, cx| {
+                                    sv_pop.update(cx, |v, cx| v.emit_pop_out(cx));
+                                },
+                            ))
+                        })
+                    })
+                    .when(!in_session && !self.is_standalone_window, |el| {
                         el.child(
                             div()
                                 .id("titlebar-palette")
@@ -1249,7 +1406,7 @@ impl Workspace {
                     .child(
                         div()
                             .id("titlebar-connect")
-                            .px(px(10.0))
+                            .px(px(if in_session { 8.0 } else { 10.0 }))
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(theme.accent)
@@ -1259,7 +1416,7 @@ impl Workspace {
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open_quick_connect(None, None, None, window, cx);
                             }))
-                            .child("+ Connect"),
+                            .child(if in_session { "+" } else { "+ Connect" }),
                     ),
             )
     }
@@ -2095,8 +2252,14 @@ impl Workspace {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_session = self.active_session_view();
+        let in_session = active_session.is_some();
+        let hide_titlebar = in_session && window.is_fullscreen();
+        let show_docked_sidebar = !self.is_standalone_window && !in_session && self.sidebar_open;
+        let show_overlay_drawer =
+            !self.is_standalone_window && in_session && self.session_drawer_open;
+
         let active_observe = if self.active_tab == ActiveTab::ObserveGrid {
             self.observe_grid.as_ref().map(|(v, _)| v.clone())
         } else {
@@ -2189,16 +2352,15 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
             }))
-            .child(self.render_titlebar(cx))
+            .when(!hide_titlebar, |el| el.child(self.render_titlebar(cx)))
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .w_full()
                     .flex()
                     .overflow_hidden()
-                    .when(!self.is_standalone_window && self.sidebar_open, |el| {
-                        el.child(self.render_sidebar(cx))
-                    })
+                    .when(show_docked_sidebar, |el| el.child(self.render_sidebar(cx)))
                     .child(div().flex_1().h_full().overflow_hidden().child(
                         if let Some(session_view) = active_session {
                             session_view.into_any_element()
@@ -2209,10 +2371,79 @@ impl Render for Workspace {
                         } else {
                             self.render_home(cx).into_any_element()
                         },
-                    )),
+                    ))
+                    .when(show_overlay_drawer, |el| {
+                        let backdrop = self.theme.overlay_backdrop;
+                        el.child(
+                            div()
+                                .id("session-drawer-backdrop")
+                                .absolute()
+                                .inset_0()
+                                .flex()
+                                .child(self.render_sidebar(cx))
+                                .child(
+                                    div()
+                                        .id("session-drawer-dismiss")
+                                        .flex_1()
+                                        .h_full()
+                                        .bg(backdrop)
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.session_drawer_open = false;
+                                                this.focus_active_view(window, cx);
+                                                cx.notify();
+                                            }),
+                                        ),
+                                ),
+                        )
+                    }),
             )
             .when_some(modal_el, |el, m| el.child(m))
     }
+}
+
+fn titlebar_session_pill<F>(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    active: bool,
+    theme: &Theme,
+    on_click: F,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let bg = if active {
+        theme.accent_soft
+    } else {
+        theme.tab_hover_bg
+    };
+    let fg = if active {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    let border = if active {
+        theme.accent
+    } else {
+        theme.border_subtle
+    };
+
+    div()
+        .id(id)
+        .flex_shrink_0()
+        .px(px(7.0))
+        .py(px(2.0))
+        .rounded(px(5.0))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_size(px(11.0))
+        .text_color(fg)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.card_hover_bg).text_color(theme.text_primary))
+        .on_click(on_click)
+        .child(label.into())
 }
 
 fn map_quality_preset(preset: QualityPreset) -> QualityProfile {

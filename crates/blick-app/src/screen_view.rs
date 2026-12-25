@@ -12,8 +12,10 @@ use blick_rfb::{
     SessionStats, gpui_key_to_keysym, x11,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
+#[cfg(not(target_os = "macos"))]
+use gpui::Corners;
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Corners, Element, ElementId, Entity, EventEmitter,
+    App, Bounds, ClipboardItem, Context, Element, ElementId, Entity, EventEmitter,
     FocusHandle, Focusable, GlobalElementId, KeyDownEvent, KeyUpEvent, LayoutId,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Style, Task, Window, div,
@@ -32,6 +34,7 @@ use crate::theme::Theme;
 #[derive(Debug, Clone)]
 pub enum ScreenViewEvent {
     TitleChanged(String),
+    ToolbarStateChanged,
     OpenFileTransfer {
         host_label: String,
         ssh: SshConnectConfig,
@@ -67,6 +70,26 @@ struct CursorTexture {
     image: Arc<RenderImage>,
 }
 
+/// Snapshot of active session metadata rendered in the workspace's single top titlebar.
+#[derive(Debug, Clone)]
+pub struct SessionToolbarSnapshot {
+    pub state: ConnectionState,
+    pub fb_width: u32,
+    pub fb_height: u32,
+    pub density: f32,
+    pub apple_889: bool,
+    pub encrypted: bool,
+    pub ssh_tunnel: bool,
+    pub supports_virtual_display: bool,
+    pub virtual_display: bool,
+    pub on_virtual_display: bool,
+    pub quality: QualityProfile,
+    pub keyboard_capture: bool,
+    pub special_keys_open: bool,
+    pub screens_len: usize,
+    pub selected_display: Option<usize>,
+}
+
 /// Active remote Mac screen session view.
 pub struct ScreenView {
     config: ConnectionConfig,
@@ -74,17 +97,23 @@ pub struct ScreenView {
     _ssh_tunnel: Option<SshTunnel>,
     session: Option<RfbSession>,
     _event_task: Option<Task<()>>,
+    _resize_debounce_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     theme: Theme,
     state: ConnectionState,
     desktop_name: String,
     fb_width: u32,
     fb_height: u32,
+    display_density: f32,
     screens: Vec<RemoteScreen>,
     selected_display: Option<usize>,
     server_is_apple: bool,
     apple_889: bool,
     encrypted: bool,
+    supports_virtual_display: bool,
+    on_virtual_display: bool,
+    last_requested_viewport: Option<(u16, u16, u8)>,
+    fullscreen_hud_visible: bool,
     stats: SessionStats,
     scaling: ScalingMode,
     quality: QualityProfile,
@@ -94,7 +123,7 @@ pub struct ScreenView {
     special_keys_open: bool,
     sync_clipboard: bool,
     windows_modifier_map: WindowsModifierMap,
-    is_standalone_window: bool,
+    _is_standalone_window: bool,
 
     // GPU presentation state:
     // - macOS: zero-copy double-buffered CVPixelBuffer (`window.paint_surface`)
@@ -142,6 +171,21 @@ impl ScreenView {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let mut config = config;
+        if config.initial_viewport.is_none() {
+            let vp = window.viewport_size();
+            let titlebar_h = if window.is_fullscreen() {
+                0.0
+            } else {
+                theme.titlebar_height
+            };
+            let w_pts = f32::from(vp.width).round().clamp(800.0, 3840.0) as u16;
+            let h_pts = (f32::from(vp.height) - titlebar_h)
+                .round()
+                .clamp(600.0, 2160.0) as u16;
+            config.initial_viewport = Some((w_pts, h_pts, window.scale_factor()));
+        }
+
         let initial_name = config.host.clone();
         let quality = config.quality;
         let observe_only = config.observe_only;
@@ -158,17 +202,23 @@ impl ScreenView {
             _ssh_tunnel: None,
             session: None,
             _event_task: None,
+            _resize_debounce_task: None,
             focus_handle,
             theme,
             state: ConnectionState::Connecting("Connecting…".to_string()),
             desktop_name: initial_name,
             fb_width: 0,
             fb_height: 0,
+            display_density: 1.0,
             screens: Vec::new(),
             selected_display: None,
             server_is_apple: false,
             apple_889: false,
             encrypted: false,
+            supports_virtual_display: false,
+            on_virtual_display: false,
+            last_requested_viewport: None,
+            fullscreen_hud_visible: false,
             stats: SessionStats::default(),
             scaling,
             quality,
@@ -178,7 +228,7 @@ impl ScreenView {
             special_keys_open: false,
             sync_clipboard,
             windows_modifier_map,
-            is_standalone_window,
+            _is_standalone_window: is_standalone_window,
             #[cfg(target_os = "macos")]
             metal_surface: MetalSurface::new(),
             #[cfg(target_os = "macos")]
@@ -219,6 +269,94 @@ impl ScreenView {
         &self.state
     }
 
+    /// Lightweight snapshot for the workspace's unified top titlebar controls.
+    pub fn toolbar_snapshot(&self) -> SessionToolbarSnapshot {
+        SessionToolbarSnapshot {
+            state: self.state.clone(),
+            fb_width: self.fb_width,
+            fb_height: self.fb_height,
+            density: self.display_density,
+            apple_889: self.apple_889,
+            encrypted: self.encrypted,
+            ssh_tunnel: self.ssh_tunnel_cfg.is_some(),
+            supports_virtual_display: self.supports_virtual_display,
+            virtual_display: self.config.virtual_display,
+            on_virtual_display: self.on_virtual_display,
+            quality: self.quality,
+            keyboard_capture: self.keyboard_capture,
+            special_keys_open: self.special_keys_open,
+            screens_len: self.screens.len(),
+            selected_display: self.selected_display,
+        }
+    }
+
+    pub fn toggle_special_keys(&mut self, cx: &mut Context<Self>) {
+        self.special_keys_open = !self.special_keys_open;
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+        cx.notify();
+    }
+
+    /// Toggle between native Window-Matched Virtual Display (`0x1d`) and Physical Display mode.
+    pub fn toggle_virtual_display(&mut self, cx: &mut Context<Self>) {
+        self.config.virtual_display = !self.config.virtual_display;
+        self.last_requested_viewport = None;
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+        self.reconnect(cx);
+    }
+
+    pub fn emit_open_files(&mut self, cx: &mut Context<Self>) {
+        let ssh = self.ssh_tunnel_cfg.clone().unwrap_or_else(|| {
+            SshConnectConfig::new(
+                self.config.host.clone(),
+                22,
+                self.config
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| "root".to_string()),
+                self.config.password.clone(),
+            )
+        });
+        cx.emit(ScreenViewEvent::OpenFileTransfer {
+            host_label: self.desktop_name.clone(),
+            ssh,
+        });
+    }
+
+    pub fn emit_pop_out(&mut self, cx: &mut Context<Self>) {
+        cx.emit(ScreenViewEvent::PopOutRequested);
+    }
+
+    fn schedule_virtual_display_resize(
+        &mut self,
+        width_pts: u16,
+        height_pts: u16,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let density_key: u8 = if scale_factor >= 1.5 { 2 } else { 1 };
+        let key = (width_pts, height_pts, density_key);
+        if self.last_requested_viewport == Some(key) {
+            return;
+        }
+        self.last_requested_viewport = Some(key);
+        self.config.initial_viewport = Some((width_pts, height_pts, scale_factor));
+
+        self._resize_debounce_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, _| {
+                        if let Some(ref session) = this.session {
+                            session.resize_virtual_display(width_pts, height_pts, scale_factor);
+                        }
+                    });
+                }
+            });
+        }));
+    }
+
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
         cx.notify();
@@ -237,6 +375,7 @@ impl ScreenView {
         if !self.keyboard_capture {
             self.release_all_modifiers();
         }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
     }
 
@@ -248,6 +387,7 @@ impl ScreenView {
         if let Some(ref session) = self.session {
             session.set_observe_only(self.observe_only);
         }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
     }
 
@@ -256,6 +396,7 @@ impl ScreenView {
         if let Some(ref session) = self.session {
             session.set_quality(self.quality);
         }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
     }
 
@@ -282,6 +423,7 @@ impl ScreenView {
         {
             self.surface_dirty = true;
         }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
     }
 
@@ -437,6 +579,7 @@ impl ScreenView {
                 server_is_apple,
                 apple_889,
                 encrypted,
+                supports_virtual_display,
             } => {
                 self.state = ConnectionState::Connected;
                 if !desktop_name.trim().is_empty() {
@@ -448,10 +591,23 @@ impl ScreenView {
                 self.server_is_apple = server_is_apple;
                 self.apple_889 = apple_889;
                 self.encrypted = encrypted;
+                self.supports_virtual_display = supports_virtual_display;
+                self.on_virtual_display =
+                    apple_889 && self.config.virtual_display && supports_virtual_display;
                 #[cfg(target_os = "macos")]
                 {
                     self.surface_dirty = true;
                 }
+                cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                cx.notify();
+            }
+            RfbEvent::DisplayModeChanged {
+                on_virtual_display,
+                density,
+            } => {
+                self.on_virtual_display = on_virtual_display;
+                self.display_density = density;
+                cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
             RfbEvent::DesktopResized { width, height } => {
@@ -461,6 +617,7 @@ impl ScreenView {
                 {
                     self.surface_dirty = true;
                 }
+                cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
             RfbEvent::ScreensChanged(screens) => {
@@ -470,6 +627,7 @@ impl ScreenView {
                 {
                     self.selected_display = None;
                 }
+                cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
             RfbEvent::FrameUpdated => {
@@ -566,10 +724,25 @@ impl ScreenView {
     fn on_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.hover_pos = Some(event.position);
+        if window.is_fullscreen() {
+            let y = f32::from(event.position.y);
+            let want_hud = if self.fullscreen_hud_visible {
+                y < 54.0
+            } else {
+                y < 8.0
+            };
+            if want_hud != self.fullscreen_hud_visible {
+                self.fullscreen_hud_visible = want_hud;
+                cx.notify();
+            }
+        } else if self.fullscreen_hud_visible {
+            self.fullscreen_hud_visible = false;
+            cx.notify();
+        }
         // Coalesce pointer-move packets to ~60Hz (16ms) so 120Hz trackpads never flood screensharingd.
         let now = Instant::now();
         let should_send = now.duration_since(self.last_pointer_sent) >= Duration::from_millis(16);
@@ -580,9 +753,6 @@ impl ScreenView {
         {
             self.last_pointer_sent = now;
             session.send_pointer(rx, ry, self.mouse_buttons);
-        }
-        if self.gpu_cursor.is_some() && should_send {
-            cx.notify();
         }
     }
 
@@ -655,7 +825,7 @@ impl ScreenView {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.observe_only || self.session.is_none() {
             return;
         }
@@ -669,8 +839,12 @@ impl ScreenView {
             return;
         }
 
+        // In Full Screen, capture Mac shortcuts automatically (except Ctrl+Cmd+F to exit fullscreen).
+        let is_exit_fs = cfg!(target_os = "macos") && mods.control && mods.platform && key == "f";
+        let effective_capture = self.keyboard_capture || (window.is_fullscreen() && !is_exit_fs);
+
         // Unless Keyboard Capture is enabled, let local app shortcuts (Cmd+W, Cmd+T, Cmd+K, Cmd+Q, Cmd+0) bubble.
-        if !self.keyboard_capture && is_local_app_shortcut(mods, key) {
+        if !effective_capture && is_local_app_shortcut(mods, key) {
             return;
         }
 
@@ -722,208 +896,77 @@ impl ScreenView {
         self.sync_modifiers(event.modifiers);
     }
 
-    fn render_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_fullscreen_hud(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
-        let (dot_color, status_text) = match &self.state {
-            ConnectionState::Connected => (
-                theme.status_connected,
-                format!(
-                    "{}×{} · {} fps · {} ms · {}",
-                    self.fb_width,
-                    self.fb_height,
-                    self.stats.fps,
-                    self.stats.frame_ms,
-                    self.stats.encoding
-                ),
-            ),
-            ConnectionState::Connecting(msg) => (theme.status_connecting, msg.clone()),
-            ConnectionState::Error(_) => (theme.status_error, "Error".to_string()),
-            ConnectionState::Disconnected => (theme.text_muted, "Disconnected".to_string()),
-        };
-
-        let scaling_label = match self.scaling {
-            ScalingMode::Fit => "Fit",
-            ScalingMode::Native => "1:1",
-        };
-        let observe_label = if self.observe_only {
-            "Observe"
+        let density_badge = if self.display_density >= 1.5 {
+            "2× Retina"
         } else {
-            "Control"
+            "1×"
         };
-        let capture_label = if self.keyboard_capture {
-            "Captured"
+        let mode_label = if self.on_virtual_display {
+            format!("Match Win · {density_badge}")
         } else {
-            "Capture"
+            "Physical".to_string()
         };
-
         div()
-            .w_full()
-            .h(px(36.0))
+            .id("fullscreen-hud-pill")
             .px(px(10.0))
+            .py(px(5.0))
+            .rounded(px(10.0))
             .bg(theme.chrome_bg)
-            .border_b_1()
-            .border_color(theme.border_subtle)
+            .border_1()
+            .border_color(theme.border)
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(8.0))
-            .overflow_hidden()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
+                    .w(px(7.0))
+                    .h(px(7.0))
+                    .rounded_full()
+                    .bg(theme.status_connected),
+            )
+            .child(
+                div()
+                    .max_w(px(180.0))
                     .overflow_hidden()
-                    .child(
-                        div()
-                            .w(px(7.0))
-                            .h(px(7.0))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(dot_color),
-                    )
-                    .child(
-                        div()
-                            .max_w(px(210.0))
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .truncate()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_primary)
-                            .child(SharedString::from(self.desktop_name.clone())),
-                    )
-                    .when(self.ssh_tunnel_cfg.is_some(), |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme.accent_soft)
-                                .text_size(px(10.0))
-                                .text_color(theme.accent)
-                                .child("SSH"),
-                        )
-                    })
-                    .when(self.apple_889, |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(theme.accent_soft)
-                                .text_size(px(10.0))
-                                .text_color(theme.accent)
-                                .child(if self.encrypted { "ARD · Enc" } else { "ARD" }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(status_text)),
-                    ),
+                    .whitespace_nowrap()
+                    .truncate()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_primary)
+                    .child(SharedString::from(self.desktop_name.clone())),
             )
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .child(toolbar_pill(
-                        "toggle-observe",
-                        observe_label,
-                        self.observe_only,
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_observe_only(cx)),
-                    ))
-                    .child(toolbar_pill(
-                        "toggle-scaling",
-                        scaling_label,
-                        self.scaling == ScalingMode::Native,
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_scaling(cx)),
-                    ))
-                    .child(toolbar_pill(
-                        "cycle-quality",
-                        self.quality.label(),
-                        false,
-                        theme,
-                        cx.listener(|this, _, _, cx| this.cycle_quality(cx)),
-                    ))
-                    .child(toolbar_pill(
-                        "toggle-capture",
-                        capture_label,
-                        self.keyboard_capture,
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_keyboard_capture(cx)),
-                    ))
-                    .when(self.screens.len() > 1, |el| {
-                        let disp_label: &'static str = match self.selected_display {
-                            None => "All Displays",
-                            Some(0) => "Display 1",
-                            Some(1) => "Display 2",
-                            Some(2) => "Display 3",
-                            Some(_) => "Display N",
-                        };
-                        el.child(toolbar_pill(
-                            "cycle-display",
-                            disp_label,
-                            self.selected_display.is_some(),
-                            theme,
-                            cx.listener(|this, _, _, cx| this.cycle_display(cx)),
-                        ))
-                    })
-                    .child(toolbar_pill(
-                        "toggle-keys-bar",
-                        "Actions",
-                        self.special_keys_open,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.special_keys_open = !this.special_keys_open;
-                            cx.notify();
-                        }),
-                    ))
-                    .child(toolbar_pill(
-                        "open-files",
-                        "Files",
-                        false,
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            let ssh = this.ssh_tunnel_cfg.clone().unwrap_or_else(|| {
-                                SshConnectConfig::new(
-                                    this.config.host.clone(),
-                                    22,
-                                    this.config
-                                        .username
-                                        .clone()
-                                        .unwrap_or_else(|| "root".to_string()),
-                                    this.config.password.clone(),
-                                )
-                            });
-                            cx.emit(ScreenViewEvent::OpenFileTransfer {
-                                host_label: this.desktop_name.clone(),
-                                ssh,
-                            });
-                        }),
-                    ))
-                    .when(!self.is_standalone_window, |el| {
-                        el.child(toolbar_pill(
-                            "pop-out-win",
-                            "Pop Out",
-                            false,
-                            theme,
-                            cx.listener(|_, _, _, cx| {
-                                cx.emit(ScreenViewEvent::PopOutRequested);
-                            }),
-                        ))
-                    }),
-            )
+            .when(self.supports_virtual_display && self.apple_889, |el| {
+                el.child(toolbar_pill(
+                    "fs-toggle-vd",
+                    SharedString::from(mode_label),
+                    self.on_virtual_display,
+                    theme,
+                    cx.listener(|this, _, _, cx| this.toggle_virtual_display(cx)),
+                ))
+            })
+            .child(toolbar_pill(
+                "fs-quality",
+                self.quality.label(),
+                false,
+                theme,
+                cx.listener(|this, _, _, cx| this.cycle_quality(cx)),
+            ))
+            .child(toolbar_pill(
+                "fs-actions",
+                "Actions",
+                self.special_keys_open,
+                theme,
+                cx.listener(|this, _, _, cx| this.toggle_special_keys(cx)),
+            ))
+            .child(toolbar_pill(
+                "fs-exit",
+                "Exit Full Screen",
+                false,
+                theme,
+                cx.listener(|_, _, window, _| window.toggle_fullscreen()),
+            ))
     }
 
     fn render_status_overlay(&self, cx: &mut Context<Self>) -> Option<impl IntoElement + use<>> {
@@ -1109,9 +1152,19 @@ impl ScreenView {
 }
 
 impl Render for ScreenView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let entity = cx.entity().clone();
         let overlay = self.render_status_overlay(cx);
+        let is_fullscreen = window.is_fullscreen();
+        let stats_summary = format!(
+            "{}×{} · {:.0}× · {} fps · {} ms · {}",
+            self.fb_width,
+            self.fb_height,
+            self.display_density,
+            self.stats.fps,
+            self.stats.frame_ms,
+            self.stats.encoding
+        );
 
         div()
             .id("screen-view-root")
@@ -1123,7 +1176,6 @@ impl Render for ScreenView {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_key_up(cx.listener(Self::on_key_up))
             .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
-            .child(self.render_toolbar(cx))
             .when(self.special_keys_open, |el| {
                 let theme = &self.theme;
                 el.child(
@@ -1137,11 +1189,13 @@ impl Render for ScreenView {
                         .flex()
                         .items_center()
                         .gap(px(6.0))
+                        .overflow_hidden()
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(10.0))
                                 .text_color(theme.text_muted)
-                                .child("SEND MAC CHORD:"),
+                                .child("CHORDS:"),
                         )
                         .child(chord_btn(
                             "sk-spotlight",
@@ -1166,7 +1220,7 @@ impl Render for ScreenView {
                         ))
                         .child(chord_btn(
                             "sk-mission",
-                            "⌃ ↑ Mission Ctrl",
+                            "⌃ ↑",
                             &[x11::CONTROL_L, x11::UP],
                             theme,
                             cx,
@@ -1180,26 +1234,36 @@ impl Render for ScreenView {
                         ))
                         .child(chord_btn(
                             "sk-lock",
-                            "⌃ ⌘ Q Lock",
+                            "⌃ ⌘ Q",
                             &[x11::CONTROL_L, x11::SUPER_L, b'q' as u32],
                             theme,
                             cx,
                         ))
-                        .child(chord_btn(
-                            "sk-quitapp",
-                            "⌘ Q",
-                            &[x11::SUPER_L, b'q' as u32],
-                            theme,
-                            cx,
-                        ))
-                        .child(chord_btn(
-                            "sk-closewin",
-                            "⌘ W",
-                            &[x11::SUPER_L, b'w' as u32],
-                            theme,
-                            cx,
-                        ))
                         .child(div().flex_1())
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(10.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(stats_summary)),
+                        )
+                        .child(toolbar_pill(
+                            "sk-observe",
+                            if self.observe_only { "Observe" } else { "Control" },
+                            self.observe_only,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.toggle_observe_only(cx)),
+                        ))
+                        .child(toolbar_pill(
+                            "sk-scaling",
+                            match self.scaling {
+                                ScalingMode::Fit => "Fit",
+                                ScalingMode::Native => "1:1",
+                            },
+                            self.scaling == ScalingMode::Native,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.toggle_scaling(cx)),
+                        ))
                         .child(toolbar_pill(
                             "sk-curtain",
                             if self.curtain_active {
@@ -1247,6 +1311,18 @@ impl Render for ScreenView {
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                     .on_scroll(cx.listener(Self::on_scroll))
                     .child(ScreenCanvasElement { view: entity })
+                    .when(is_fullscreen && self.fullscreen_hud_visible, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .top(px(8.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(self.render_fullscreen_hud(cx)),
+                        )
+                    })
                     .when(self.curtain_active, |el| {
                         let theme = &self.theme;
                         el.child(
@@ -1310,7 +1386,7 @@ fn chord_btn(
 
 fn toolbar_pill<F>(
     id: &'static str,
-    label: &'static str,
+    label: impl Into<SharedString>,
     active: bool,
     theme: &Theme,
     on_click: F,
@@ -1336,6 +1412,7 @@ where
 
     div()
         .id(id)
+        .flex_shrink_0()
         .px(px(8.0))
         .py(px(3.0))
         .rounded(px(6.0))
@@ -1347,7 +1424,7 @@ where
         .cursor_pointer()
         .hover(|s| s.bg(theme.card_hover_bg).text_color(theme.text_primary))
         .on_click(on_click)
-        .child(label)
+        .child(label.into())
 }
 
 fn mouse_button_bit(btn: MouseButton) -> u8 {
@@ -1418,7 +1495,25 @@ impl Element for ScreenCanvasElement {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.view.update(cx, |view, _cx| {
+        self.view.update(cx, |view, cx| {
+            // Auto-resize the remote Mac's virtual display (0x1d) to match exact canvas points & Retina scale.
+            let avail_w = f32::from(bounds.size.width).max(1.0);
+            let avail_h = f32::from(bounds.size.height).max(1.0);
+            if view.apple_889
+                && view.config.virtual_display
+                && view.supports_virtual_display
+                && view.state == ConnectionState::Connected
+                && avail_w >= 200.0
+                && avail_h >= 200.0
+            {
+                view.schedule_virtual_display_resize(
+                    avail_w.round() as u16,
+                    avail_h.round() as u16,
+                    window.scale_factor(),
+                    cx,
+                );
+            }
+
             // Pull updated framebuffer data ONLY when the RFB generation counter actually advanced.
             #[cfg(target_os = "macos")]
             {
@@ -1491,8 +1586,6 @@ impl Element for ScreenCanvasElement {
             }
 
             let (_src_x, _src_y, src_w, src_h) = view.active_source_rect();
-            let avail_w = f32::from(bounds.size.width).max(1.0);
-            let avail_h = f32::from(bounds.size.height).max(1.0);
 
             let scale = match view.scaling {
                 ScalingMode::Fit => (avail_w / src_w).min(avail_h / src_h),
@@ -1581,17 +1674,8 @@ impl Element for ScreenCanvasElement {
                 false,
             );
         }
-
-        if let Some((cursor_bounds, ref cur_img)) = prepaint.cursor {
-            let _ = window.paint_image(
-                clip,
-                cursor_bounds,
-                Corners::default(),
-                Arc::clone(cur_img),
-                0,
-                false,
-            );
-        }
+        // Keep the native 120Hz OS hardware cursor without drawing a duplicate software cursor over it.
+        let _ = (clip, &prepaint.cursor);
     }
 }
 
