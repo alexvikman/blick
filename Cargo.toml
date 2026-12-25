@@ -15,6 +15,9 @@ repository = "https://github.com/alexvikman/blick"
 
 [workspace.dependencies]
 aes = "0.8"
+argon2 = "0.5"
+base64 = "0.22"
+chacha20poly1305 = "0.10"
 des = "0.8"
 dirs = "6"
 flate2 = "1.1"
@@ -22,7 +25,10 @@ getrandom = "0.3"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
 image = { version = "0.25", default-features = false, features = ["jpeg"] }
+keyring = { version = "3", features = ["apple-native", "windows-native"] }
 md-5 = "0.10"
+mdns-sd = "0.13"
+notify = "8"
 num-bigint = "0.4"
 parking_lot = "0.12"
 serde = { version = "1.0", features = ["derive"] }

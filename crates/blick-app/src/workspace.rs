@@ -1,21 +1,34 @@
-//! Main Blick workspace window: transparent titlebar, session tabs, Home dashboard,
-//! Quick Connect modal, and standalone popped-out session windows.
+//! Main Blick workspace window: transparent titlebar, session tabs, collapsible Macs sidebar,
+//! Home dashboard with Bonjour LAN discovery and encrypted Vault, Settings tab, Command Palette,
+//! Host Editor, Quick Connect modal, and standalone popped-out session windows.
 
-use blick_rfb::ConnectionConfig;
-use blick_vault::{LocalAppConfig, RecentHost};
-use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Subscription, Window,
-    div, prelude::*, px,
+use std::path::PathBuf;
+
+use blick_net::{DiscoveredMac, LanDiscovery, parse_mac_address, send_wol_packet};
+use blick_rfb::{ConnectionConfig, QualityProfile};
+use blick_vault::{
+    LocalAppConfig, MacHost, QualityPreset, RecentHost, VaultSnapshot, VaultStore, keychain,
+    start_vault_watcher,
 };
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Subscription, Task,
+    Window, div, prelude::*, px,
+};
+use tracing::warn;
 use uuid::Uuid;
 
 use crate::actions::{
-    CloseTab, NextTab, PopOutSession, PrevTab, QuickConnect, ToggleKeyboardCapture,
-    ToggleObserveOnly, ToggleScaling, ToggleTheme,
+    AddHost, CloseTab, LockVault, NextTab, OpenCommandPalette, OpenSettings, PopOutSession,
+    PrevTab, QuickConnect, ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleSidebar,
+    ToggleTheme,
 };
+use crate::command_palette::{CommandPalette, CommandPaletteEvent, PaletteAction};
+use crate::host_editor::{HostEditorEvent, HostEditorModal};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
 use crate::screen_view::{ConnectionState, ScreenView, ScreenViewEvent};
+use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::theme::Theme;
+use crate::vault_modal::{VaultModal, VaultModalEvent, VaultModalMode};
 
 struct SessionTab {
     id: Uuid,
@@ -27,7 +40,27 @@ struct SessionTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveTab {
     Home,
+    Settings,
     Session(Uuid),
+}
+
+enum ActiveModal {
+    QuickConnect {
+        view: Entity<QuickConnectModal>,
+        _sub: Subscription,
+    },
+    CommandPalette {
+        view: Entity<CommandPalette>,
+        _sub: Subscription,
+    },
+    HostEditor {
+        view: Entity<HostEditorModal>,
+        _sub: Subscription,
+    },
+    Vault {
+        view: Entity<VaultModal>,
+        _sub: Subscription,
+    },
 }
 
 /// Top-level window view for both the main tabbed workspace and standalone popped-out Mac windows.
@@ -36,9 +69,25 @@ pub struct Workspace {
     config: LocalAppConfig,
     theme: Theme,
     is_standalone_window: bool,
+    sidebar_open: bool,
+
+    // Encrypted Vault + live folder watcher
+    vault: VaultStore,
+    vault_snapshot: VaultSnapshot,
+    _vault_watcher: Option<Box<dyn std::any::Any>>,
+    _vault_watch_task: Option<Task<()>>,
+
+    // Live mDNS / Bonjour LAN discovery
+    _discovery_handle: Option<LanDiscovery>,
+    _discovery_task: Option<Task<()>>,
+    discovered_macs: Vec<DiscoveredMac>,
+
+    // Tabs, Settings view, active modal, and toast notification
     tabs: Vec<SessionTab>,
     active_tab: ActiveTab,
-    quick_connect: Option<(Entity<QuickConnectModal>, Subscription)>,
+    settings_view: Option<(Entity<SettingsView>, Subscription)>,
+    modal: Option<ActiveModal>,
+    toast: Option<String>,
 }
 
 impl Focusable for Workspace {
@@ -51,18 +100,42 @@ impl Workspace {
     pub fn new_main(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = LocalAppConfig::load();
         let theme = Theme::by_id(&config.theme_id);
+        let sidebar_open = config.sidebar_open;
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
-        Self {
+        let mut vault = VaultStore::open(&config.vault_dir);
+        if vault.exists()
+            && config.use_keychain_unlock
+            && let Ok(Some(key)) = keychain::load_vault_key()
+            && let Err(err) = vault.unlock_with_key(key)
+        {
+            warn!(%err, "Stored keychain key did not unlock vault");
+        }
+        let vault_snapshot = vault.snapshot();
+
+        let mut ws = Self {
             focus_handle,
             config,
             theme,
             is_standalone_window: false,
+            sidebar_open,
+            vault,
+            vault_snapshot,
+            _vault_watcher: None,
+            _vault_watch_task: None,
+            _discovery_handle: None,
+            _discovery_task: None,
+            discovered_macs: Vec::new(),
             tabs: Vec::new(),
             active_tab: ActiveTab::Home,
-            quick_connect: None,
-        }
+            settings_view: None,
+            modal: None,
+            toast: None,
+        };
+        ws.start_bonjour_discovery(cx);
+        ws.restart_vault_watcher(cx);
+        ws
     }
 
     pub fn new_standalone(
@@ -73,18 +146,461 @@ impl Workspace {
         let config = LocalAppConfig::load();
         let theme = Theme::by_id(&config.theme_id);
         let focus_handle = cx.focus_handle();
+        let vault = VaultStore::open(&config.vault_dir);
 
         let mut ws = Self {
             focus_handle,
             config,
             theme,
             is_standalone_window: true,
+            sidebar_open: false,
+            vault,
+            vault_snapshot: VaultSnapshot::default(),
+            _vault_watcher: None,
+            _vault_watch_task: None,
+            _discovery_handle: None,
+            _discovery_task: None,
+            discovered_macs: Vec::new(),
             tabs: Vec::new(),
             active_tab: ActiveTab::Home,
-            quick_connect: None,
+            settings_view: None,
+            modal: None,
+            toast: None,
         };
         ws.open_session_tab(initial_conn, window, cx);
         ws
+    }
+
+    fn start_bonjour_discovery(&mut self, cx: &mut Context<Self>) {
+        match LanDiscovery::start() {
+            Ok((handle, mut rx)) => {
+                self._discovery_handle = Some(handle);
+                let task = cx.spawn(async move |weak, cx| {
+                    while let Some(macs) = rx.recv().await {
+                        let keep = cx.update(|cx| {
+                            let Some(entity) = weak.upgrade() else {
+                                return false;
+                            };
+                            entity.update(cx, |this, cx| {
+                                this.discovered_macs = macs;
+                                cx.notify();
+                            });
+                            true
+                        });
+                        if !keep {
+                            break;
+                        }
+                    }
+                });
+                self._discovery_task = Some(task);
+            }
+            Err(err) => {
+                warn!(%err, "Bonjour LAN discovery unavailable");
+            }
+        }
+    }
+
+    fn restart_vault_watcher(&mut self, cx: &mut Context<Self>) {
+        self._vault_watcher = None;
+        self._vault_watch_task = None;
+
+        let dir = self.vault.root().to_path_buf();
+        if !dir.exists() {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+        match start_vault_watcher(&dir, move || {
+            let _ = tx.send(());
+        }) {
+            Ok(watcher) => {
+                self._vault_watcher = Some(Box::new(watcher));
+                let task = cx.spawn(async move |weak, cx| {
+                    while rx.recv().await.is_some() {
+                        // Drain burst events
+                        while rx.try_recv().is_ok() {}
+                        let keep = cx.update(|cx| {
+                            let Some(entity) = weak.upgrade() else {
+                                return false;
+                            };
+                            entity.update(cx, |this, cx| {
+                                if this.vault.is_unlocked() && this.vault.reload_from_disk().is_ok()
+                                {
+                                    this.vault_snapshot = this.vault.snapshot();
+                                    cx.notify();
+                                }
+                            });
+                            true
+                        });
+                        if !keep {
+                            break;
+                        }
+                    }
+                });
+                self._vault_watch_task = Some(task);
+            }
+            Err(err) => warn!(%err, "Could not watch vault directory"),
+        }
+    }
+
+    fn sync_settings_view(&self, cx: &mut Context<Self>) {
+        if let Some((ref view, _)) = self.settings_view {
+            let cfg = self.config.clone();
+            let exists = self.vault.exists();
+            let unlocked = self.vault.is_unlocked();
+            let theme = self.theme.clone();
+            view.update(cx, |v, cx| v.sync_state(cfg, exists, unlocked, theme, cx));
+        }
+    }
+
+    fn open_settings_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.is_standalone_window {
+            return;
+        }
+        if self.settings_view.is_none() {
+            let cfg = self.config.clone();
+            let exists = self.vault.exists();
+            let unlocked = self.vault.is_unlocked();
+            let theme = self.theme.clone();
+            let view = cx.new(|cx| SettingsView::new(cfg, exists, unlocked, theme, cx));
+            let sub = cx.subscribe_in(
+                &view,
+                window,
+                |this, _view, event: &SettingsEvent, window, cx| match event {
+                    SettingsEvent::ConfigUpdated(new_cfg) => {
+                        this.config = new_cfg.clone();
+                        this.theme = Theme::by_id(&this.config.theme_id);
+                        for tab in &this.tabs {
+                            let t = this.theme.clone();
+                            tab.view.update(cx, |v, cx| v.set_theme(t, cx));
+                        }
+                        this.sync_settings_view(cx);
+                        cx.notify();
+                    }
+                    SettingsEvent::VaultPathChanged(path) => {
+                        this.switch_vault_dir(path.clone(), cx);
+                    }
+                    SettingsEvent::RequestVaultUnlockOrSetup => {
+                        this.open_vault_modal(window, cx);
+                    }
+                    SettingsEvent::RequestVaultLock => {
+                        this.lock_vault(cx);
+                    }
+                },
+            );
+            self.settings_view = Some((view, sub));
+        } else {
+            self.sync_settings_view(cx);
+        }
+        self.active_tab = ActiveTab::Settings;
+        cx.notify();
+    }
+
+    fn switch_vault_dir(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.config.vault_dir = path.clone();
+        let _ = self.config.save();
+        self.vault = VaultStore::open(&path);
+        if self.vault.exists()
+            && self.config.use_keychain_unlock
+            && let Ok(Some(key)) = keychain::load_vault_key()
+        {
+            let _ = self.vault.unlock_with_key(key);
+        }
+        self.vault_snapshot = self.vault.snapshot();
+        self.restart_vault_watcher(cx);
+        self.sync_settings_view(cx);
+        cx.notify();
+    }
+
+    fn lock_vault(&mut self, cx: &mut Context<Self>) {
+        self.vault.lock();
+        self.vault_snapshot = VaultSnapshot::default();
+        self.toast = Some("Vault locked — credentials cleared from memory.".to_string());
+        self.sync_settings_view(cx);
+        cx.notify();
+    }
+
+    fn open_vault_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mode = if self.vault.exists() {
+            VaultModalMode::Unlock
+        } else {
+            VaultModalMode::Setup
+        };
+        let has_keychain = keychain::load_vault_key().ok().flatten().is_some();
+        let modal = cx.new(|cx| {
+            VaultModal::new(
+                mode,
+                self.config.vault_dir.clone(),
+                self.config.use_keychain_unlock,
+                has_keychain,
+                self.theme.clone(),
+                window,
+                cx,
+            )
+        });
+        let modal_for_err = modal.clone();
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            move |this, _m, event: &VaultModalEvent, window, cx| match event {
+                VaultModalEvent::Initialize {
+                    vault_dir,
+                    passphrase,
+                    save_to_keychain,
+                } => {
+                    this.config.vault_dir = vault_dir.clone();
+                    this.config.use_keychain_unlock = *save_to_keychain;
+                    let _ = this.config.save();
+                    this.vault = VaultStore::open(vault_dir);
+                    match this.vault.initialize(passphrase) {
+                        Ok(key) => {
+                            if *save_to_keychain {
+                                let _ = keychain::store_vault_key(&key);
+                            } else {
+                                let _ = keychain::delete_vault_key();
+                            }
+                            this.vault_snapshot = this.vault.snapshot();
+                            this.restart_vault_watcher(cx);
+                            this.modal = None;
+                            this.toast = Some("Encrypted vault created and unlocked.".to_string());
+                            this.sync_settings_view(cx);
+                            this.focus_active_view(window, cx);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            modal_for_err.update(cx, |m, cx| m.set_error(err.to_string(), cx));
+                        }
+                    }
+                }
+                VaultModalEvent::Unlock {
+                    passphrase,
+                    save_to_keychain,
+                } => {
+                    this.config.use_keychain_unlock = *save_to_keychain;
+                    let _ = this.config.save();
+                    match this.vault.unlock_with_passphrase(passphrase) {
+                        Ok(key) => {
+                            if *save_to_keychain {
+                                let _ = keychain::store_vault_key(&key);
+                            } else {
+                                let _ = keychain::delete_vault_key();
+                            }
+                            this.vault_snapshot = this.vault.snapshot();
+                            this.restart_vault_watcher(cx);
+                            this.modal = None;
+                            this.toast = Some("Vault unlocked.".to_string());
+                            this.sync_settings_view(cx);
+                            this.focus_active_view(window, cx);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            modal_for_err.update(cx, |m, cx| m.set_error(err.to_string(), cx));
+                        }
+                    }
+                }
+                VaultModalEvent::UnlockWithKeychain => match keychain::load_vault_key() {
+                    Ok(Some(key)) => match this.vault.unlock_with_key(key) {
+                        Ok(()) => {
+                            this.vault_snapshot = this.vault.snapshot();
+                            this.restart_vault_watcher(cx);
+                            this.modal = None;
+                            this.toast = Some("Vault unlocked via OS Keychain.".to_string());
+                            this.sync_settings_view(cx);
+                            this.focus_active_view(window, cx);
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            modal_for_err.update(cx, |m, cx| m.set_error(err.to_string(), cx));
+                        }
+                    },
+                    _ => {
+                        modal_for_err.update(cx, |m, cx| {
+                            m.set_error("No valid key stored in OS Keychain.".to_string(), cx);
+                        });
+                    }
+                },
+                VaultModalEvent::Cancel => {
+                    this.modal = None;
+                    this.focus_active_view(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.modal = Some(ActiveModal::Vault {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn open_host_editor(
+        &mut self,
+        existing: Option<MacHost>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vault.is_unlocked() {
+            self.open_vault_modal(window, cx);
+            return;
+        }
+        let modal = cx.new(|cx| HostEditorModal::new(existing, self.theme.clone(), window, cx));
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _m, event: &HostEditorEvent, window, cx| match event {
+                HostEditorEvent::Save(host) => {
+                    let mut h = (**host).clone();
+                    let name = h.name.clone();
+                    if let Err(err) = this.vault.save_host(&mut h) {
+                        this.toast = Some(format!("Failed to save host: {err}"));
+                    } else {
+                        this.vault_snapshot = this.vault.snapshot();
+                        this.toast = Some(format!("Saved {name} to encrypted vault."));
+                    }
+                    this.modal = None;
+                    this.focus_active_view(window, cx);
+                    cx.notify();
+                }
+                HostEditorEvent::Delete(id) => {
+                    let _ = this.vault.delete_host(*id);
+                    this.vault_snapshot = this.vault.snapshot();
+                    this.modal = None;
+                    this.toast = Some("Removed Mac from vault.".to_string());
+                    this.focus_active_view(window, cx);
+                    cx.notify();
+                }
+                HostEditorEvent::Cancel => {
+                    this.modal = None;
+                    this.focus_active_view(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.modal = Some(ActiveModal::HostEditor {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let modal = cx.new(|cx| {
+            CommandPalette::new(
+                &self.vault_snapshot.hosts,
+                &self.discovered_macs,
+                &self.config.recent_hosts,
+                self.vault.is_unlocked(),
+                self.theme.clone(),
+                window,
+                cx,
+            )
+        });
+        let sub = cx.subscribe_in(
+            &modal,
+            window,
+            |this, _m, event: &CommandPaletteEvent, window, cx| match event {
+                CommandPaletteEvent::Selected(action) => {
+                    this.modal = None;
+                    this.run_palette_action(action.clone(), window, cx);
+                }
+                CommandPaletteEvent::Cancel => {
+                    this.modal = None;
+                    this.focus_active_view(window, cx);
+                    cx.notify();
+                }
+            },
+        );
+        self.modal = Some(ActiveModal::CommandPalette {
+            view: modal,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    fn run_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match action {
+            PaletteAction::ConnectSaved { id, use_vpn } => {
+                if let Some(host) = self
+                    .vault_snapshot
+                    .hosts
+                    .iter()
+                    .find(|h| h.id == id)
+                    .cloned()
+                {
+                    self.connect_saved_host(&host, use_vpn, false, window, cx);
+                }
+            }
+            PaletteAction::ConnectDiscovered(mac) => {
+                let addr = mac.preferred_address();
+                self.open_quick_connect(Some(&addr), Some(mac.port), None, window, cx);
+            }
+            PaletteAction::ConnectRecent(rec) => {
+                self.open_quick_connect(
+                    Some(&rec.host),
+                    Some(rec.port),
+                    rec.username.as_deref(),
+                    window,
+                    cx,
+                );
+            }
+            PaletteAction::QuickConnect => self.open_quick_connect(None, None, None, window, cx),
+            PaletteAction::AddHost => self.open_host_editor(None, window, cx),
+            PaletteAction::OpenSettings => self.open_settings_tab(window, cx),
+            PaletteAction::ToggleSidebar => self.toggle_sidebar(cx),
+            PaletteAction::ToggleTheme => self.toggle_theme(cx),
+            PaletteAction::LockOrUnlockVault => {
+                if self.vault.is_unlocked() {
+                    self.lock_vault(cx);
+                } else {
+                    self.open_vault_modal(window, cx);
+                }
+            }
+        }
+    }
+
+    fn connect_saved_host(
+        &mut self,
+        host: &MacHost,
+        use_vpn: bool,
+        observe_only: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let addr = host.display_address(use_vpn).to_string();
+        let mut conn = ConnectionConfig::new(
+            addr.clone(),
+            host.port,
+            host.username.clone(),
+            host.password.clone(),
+        );
+        conn.quality = map_quality_preset(host.default_quality);
+        conn.observe_only = observe_only;
+
+        self.config
+            .record_recent(&addr, host.port, host.username.as_deref());
+        let _ = self.config.save();
+        self.open_session_tab(conn, window, cx);
+    }
+
+    fn send_wol_for_host(&mut self, host: &MacHost, cx: &mut Context<Self>) {
+        let Some(ref mac_str) = host.mac_address else {
+            self.toast = Some(format!("No MAC address saved for {}.", host.name));
+            cx.notify();
+            return;
+        };
+        match parse_mac_address(mac_str).and_then(|mac| send_wol_packet(mac, None, 9)) {
+            Ok(()) => {
+                self.toast = Some(format!("Wake-on-LAN magic packet sent to {} ({mac_str}).", host.name));
+            }
+            Err(err) => {
+                self.toast = Some(format!("Wake-on-LAN failed for {}: {err}", host.name));
+            }
+        }
+        cx.notify();
     }
 
     fn open_quick_connect(
@@ -107,7 +623,7 @@ impl Workspace {
                     config,
                     open_in_new_window,
                 } => {
-                    this.quick_connect = None;
+                    this.modal = None;
                     this.config.record_recent(
                         &config.host,
                         config.port,
@@ -123,13 +639,16 @@ impl Workspace {
                     cx.notify();
                 }
                 QuickConnectEvent::Cancel => {
-                    this.quick_connect = None;
+                    this.modal = None;
                     this.focus_active_view(window, cx);
                     cx.notify();
                 }
             },
         );
-        self.quick_connect = Some((modal, sub));
+        self.modal = Some(ActiveModal::QuickConnect {
+            view: modal,
+            _sub: sub,
+        });
         cx.notify();
     }
 
@@ -235,8 +754,8 @@ impl Workspace {
 
     fn active_session_view(&self) -> Option<Entity<ScreenView>> {
         match self.active_tab {
-            ActiveTab::Home => None,
             ActiveTab::Session(id) => self.tabs.iter().find(|t| t.id == id).map(|t| t.view.clone()),
+            ActiveTab::Home | ActiveTab::Settings => None,
         }
     }
 
@@ -258,14 +777,17 @@ impl Workspace {
     }
 
     fn cycle_tab(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.tabs.is_empty() {
-            return;
-        }
-        let mut order = Vec::with_capacity(self.tabs.len() + 1);
+        let mut order = Vec::with_capacity(self.tabs.len() + 2);
         if !self.is_standalone_window {
             order.push(ActiveTab::Home);
         }
         order.extend(self.tabs.iter().map(|t| ActiveTab::Session(t.id)));
+        if self.settings_view.is_some() {
+            order.push(ActiveTab::Settings);
+        }
+        if order.len() <= 1 {
+            return;
+        }
         let cur = order.iter().position(|&t| t == self.active_tab).unwrap_or(0);
         let next = if forward {
             (cur + 1) % order.len()
@@ -273,6 +795,16 @@ impl Workspace {
             (cur + order.len() - 1) % order.len()
         };
         self.switch_to_tab(order[next], window, cx);
+    }
+
+    fn toggle_sidebar(&mut self, cx: &mut Context<Self>) {
+        if self.is_standalone_window {
+            return;
+        }
+        self.sidebar_open = !self.sidebar_open;
+        self.config.sidebar_open = self.sidebar_open;
+        let _ = self.config.save();
+        cx.notify();
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -288,6 +820,7 @@ impl Workspace {
             let t = self.theme.clone();
             tab.view.update(cx, |v, cx| v.set_theme(t, cx));
         }
+        self.sync_settings_view(cx);
         cx.notify();
     }
 
@@ -300,6 +833,7 @@ impl Workspace {
         };
 
         let home_active = self.active_tab == ActiveTab::Home;
+        let settings_active = self.active_tab == ActiveTab::Settings;
 
         div()
             .id("titlebar")
@@ -316,9 +850,27 @@ impl Workspace {
             .on_mouse_down(MouseButton::Left, |_, window, _| {
                 window.start_window_move();
             })
-            // Home pill tab (main workspace only)
             .when(!self.is_standalone_window, |el| {
                 el.child(
+                    div()
+                        .id("titlebar-sidebar-btn")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(6.0))
+                        .bg(if self.sidebar_open {
+                            theme.tab_hover_bg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_size(px(11.0))
+                        .text_color(theme.text_secondary)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                        .child("Macs"),
+                )
+                .child(
                     div()
                         .id("tab-home")
                         .px(px(11.0))
@@ -347,7 +899,7 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.switch_to_tab(ActiveTab::Home, window, cx);
                         }))
-                        .child("Blick"),
+                        .child("Home"),
                 )
             })
             // Open Mac session tabs
@@ -411,28 +963,77 @@ impl Workspace {
                             .child("×"),
                     )
             }))
-            // Flexible drag spacer
+            .when(!self.is_standalone_window && self.settings_view.is_some(), |el| {
+                el.child(
+                    div()
+                        .id("tab-settings")
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(if settings_active {
+                            theme.tab_active_bg
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .border_1()
+                        .border_color(if settings_active {
+                            theme.border
+                        } else {
+                            gpui::transparent_black()
+                        })
+                        .text_size(px(12.0))
+                        .text_color(if settings_active {
+                            theme.text_primary
+                        } else {
+                            theme.text_secondary
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.switch_to_tab(ActiveTab::Settings, window, cx);
+                        }))
+                        .child("Settings"),
+                )
+            })
             .child(div().flex_1())
-            // Right-side titlebar actions
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(6.0))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(
-                        div()
-                            .id("titlebar-theme")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.text_secondary)
-                            .cursor_pointer()
-                            .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
-                            .on_click(cx.listener(|this, _, _, cx| this.toggle_theme(cx)))
-                            .child(if theme.is_dark { "Light" } else { "Dark" }),
-                    )
+                    .when(!self.is_standalone_window, |el| {
+                        el.child(
+                            div()
+                                .id("titlebar-palette")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_command_palette(window, cx);
+                                }))
+                                .child(if cfg!(target_os = "macos") { "⌘K" } else { "Ctrl+K" }),
+                        )
+                        .child(
+                            div()
+                                .id("titlebar-settings")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(6.0))
+                                .text_size(px(11.0))
+                                .text_color(theme.text_secondary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_settings_tab(window, cx);
+                                }))
+                                .child("Settings"),
+                        )
+                    })
                     .child(
                         div()
                             .id("titlebar-connect")
@@ -451,34 +1052,332 @@ impl Workspace {
             )
     }
 
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let saved = self.vault_snapshot.hosts.clone();
+        let nearby = self.discovered_macs.clone();
+        let unlocked = self.vault.is_unlocked();
+        let exists = self.vault.exists();
+
+        div()
+            .w(px(248.0))
+            .h_full()
+            .bg(theme.chrome_bg)
+            .border_r_1()
+            .border_color(theme.border_subtle)
+            .p(px(12.0))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            // Saved Macs header
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("SAVED MACS"),
+                    )
+                    .child(if unlocked {
+                        div()
+                            .id("sb-add-host")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(theme.tab_hover_bg)
+                            .text_size(px(11.0))
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_host_editor(None, window, cx);
+                            }))
+                            .child("+ Add")
+                    } else {
+                        div()
+                            .id("sb-unlock-vault")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(5.0))
+                            .bg(theme.accent_soft)
+                            .text_size(px(11.0))
+                            .text_color(theme.accent)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open_vault_modal(window, cx);
+                            }))
+                            .child(if exists { "Unlock" } else { "Setup Vault" })
+                    }),
+            )
+            // Saved Macs list
+            .child(if !unlocked {
+                div()
+                    .p(px(10.0))
+                    .rounded(px(8.0))
+                    .bg(theme.card_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child(if exists {
+                        "Vault is locked. Unlock to view your saved Macs."
+                    } else {
+                        "Create an encrypted vault to sync your Macs across macOS & Windows."
+                    })
+                    .into_any_element()
+            } else if saved.is_empty() {
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child("No saved Macs yet.")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(saved.into_iter().map(|host| {
+                        let host_lan = host.clone();
+                        let host_vpn = host.clone();
+                        let host_edit = host.clone();
+                        let has_vpn = host
+                            .vpn_hostname
+                            .as_deref()
+                            .is_some_and(|v| !v.trim().is_empty());
+                        let id_u64 = host.id.as_u128() as u64;
+
+                        div()
+                            .id(("sb-host", id_u64))
+                            .px(px(8.0))
+                            .py(px(7.0))
+                            .rounded(px(7.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .hover(|s| s.bg(theme.card_hover_bg).border_color(theme.border))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .id(("sb-conn", id_u64))
+                                            .flex_1()
+                                            .cursor_pointer()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.connect_saved_host(
+                                                    &host_lan, false, false, window, cx,
+                                                );
+                                            }))
+                                            .child(SharedString::from(host.name.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("sb-edit", id_u64))
+                                            .px(px(5.0))
+                                            .rounded(px(4.0))
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .cursor_pointer()
+                                            .hover(|s| s.text_color(theme.text_primary))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.open_host_editor(
+                                                    Some(host_edit.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Edit"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .child(
+                                        div()
+                                            .text_size(px(10.0))
+                                            .text_color(theme.text_muted)
+                                            .child(SharedString::from(host.hostname.clone())),
+                                    )
+                                    .when(has_vpn, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("sb-vpn", id_u64))
+                                                .px(px(5.0))
+                                                .py(px(1.0))
+                                                .rounded(px(4.0))
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(9.0))
+                                                .text_color(theme.accent)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.connect_saved_host(
+                                                            &host_vpn, true, false, window, cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("VPN"),
+                                        )
+                                    }),
+                            )
+                    }))
+                    .into_any_element()
+            })
+            // Nearby Bonjour Macs
+            .child(
+                div()
+                    .pt(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("NEARBY ON LAN"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.0))
+                            .text_color(theme.status_connected)
+                            .child(SharedString::from(format!("{}", nearby.len()))),
+                    ),
+            )
+            .child(if nearby.is_empty() {
+                div()
+                    .text_size(px(11.0))
+                    .text_color(theme.text_muted)
+                    .child("Scanning Bonjour (_rfb._tcp)…")
+                    .into_any_element()
+            } else {
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .children(nearby.into_iter().enumerate().map(|(idx, mac)| {
+                        let addr = mac.preferred_address();
+                        let port = mac.port;
+                        div()
+                            .id(("sb-bonjour", idx))
+                            .px(px(8.0))
+                            .py(px(6.0))
+                            .rounded(px(7.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.card_hover_bg).border_color(theme.border))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_quick_connect(Some(&addr), Some(port), None, window, cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .w(px(6.0))
+                                            .h(px(6.0))
+                                            .rounded_full()
+                                            .bg(theme.status_connected),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child(SharedString::from(mac.name)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(format!(
+                                        "{}:{}",
+                                        mac.hostname, mac.port
+                                    ))),
+                            )
+                    }))
+                    .into_any_element()
+            })
+    }
+
     fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
+        let saved = self.vault_snapshot.hosts.clone();
+        let nearby = self.discovered_macs.clone();
         let recents: Vec<RecentHost> = self.config.recent_hosts.clone();
-        let shortcut = if cfg!(target_os = "macos") {
-            "⌘K"
-        } else {
-            "Ctrl+K"
-        };
+        let vault_unlocked = self.vault.is_unlocked();
+        let vault_exists = self.vault.exists();
 
         div()
             .id("home-dashboard")
             .size_full()
             .bg(theme.surface_bg)
-            .p(px(32.0))
+            .p(px(28.0))
             .flex()
             .flex_col()
             .items_center()
+            .overflow_hidden()
             .child(
                 div()
                     .w_full()
-                    .max_w(px(820.0))
+                    .max_w(px(960.0))
                     .flex()
                     .flex_col()
-                    .gap(px(24.0))
+                    .gap(px(22.0))
+                    // Optional toast banner
+                    .when_some(self.toast.clone(), |el, msg| {
+                        el.child(
+                            div()
+                                .px(px(14.0))
+                                .py(px(9.0))
+                                .rounded(px(9.0))
+                                .bg(theme.accent_soft)
+                                .border_1()
+                                .border_color(theme.accent)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_primary)
+                                        .child(SharedString::from(msg)),
+                                )
+                                .child(
+                                    div()
+                                        .id("dismiss-toast")
+                                        .text_size(px(11.0))
+                                        .text_color(theme.accent)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.toast = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Dismiss"),
+                                ),
+                        )
+                    })
                     // Hero Header
                     .child(
                         div()
-                            .p(px(24.0))
+                            .p(px(22.0))
                             .rounded(px(14.0))
                             .bg(theme.card_bg)
                             .border_1()
@@ -491,41 +1390,72 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(6.0))
+                                    .gap(px(4.0))
                                     .child(
                                         div()
-                                            .text_size(px(22.0))
+                                            .text_size(px(20.0))
                                             .text_color(theme.text_primary)
                                             .child("Blick"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.0))
+                                            .text_size(px(12.0))
                                             .text_color(theme.text_secondary)
                                             .child(
-                                                "Native Apple Remote Desktop & Screen Sharing client for LAN and VPN.",
+                                                "Native Apple Remote Desktop client for macOS & Windows — LAN discovery, VPN hosts, and encrypted cross-device vault.",
                                             ),
                                     ),
                             )
                             .child(
                                 div()
-                                    .id("home-quick-connect")
-                                    .px(px(16.0))
-                                    .py(px(10.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.accent)
-                                    .text_size(px(13.0))
-                                    .text_color(theme.accent_fg)
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_quick_connect(None, None, None, window, cx);
-                                    }))
-                                    .child(SharedString::from(format!(
-                                        "Connect to Mac ({shortcut})"
-                                    ))),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("home-vault-action")
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.tab_hover_bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                if vault_unlocked {
+                                                    this.open_host_editor(None, window, cx);
+                                                } else {
+                                                    this.open_vault_modal(window, cx);
+                                                }
+                                            }))
+                                            .child(if vault_unlocked {
+                                                "+ Save Mac"
+                                            } else if vault_exists {
+                                                "Unlock Vault"
+                                            } else {
+                                                "Setup Vault"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("home-quick-connect")
+                                            .px(px(14.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.accent)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.accent_fg)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_quick_connect(None, None, None, window, cx);
+                                            }))
+                                            .child("Quick Connect"),
+                                    ),
                             ),
                     )
-                    // Recent Macs
+                    // Saved Macs section
                     .child(
                         div()
                             .flex()
@@ -533,39 +1463,80 @@ impl Workspace {
                             .gap(px(10.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(11.0))
                                     .text_color(theme.text_muted)
-                                    .child("RECENT MACS"),
+                                    .child("SAVED MACS (ENCRYPTED VAULT)"),
                             )
-                            .child(if recents.is_empty() {
+                            .child(if !vault_unlocked {
                                 div()
-                                    .p(px(20.0))
+                                    .p(px(16.0))
                                     .rounded(px(10.0))
                                     .bg(theme.card_bg)
                                     .border_1()
                                     .border_color(theme.border_subtle)
-                                    .text_size(px(13.0))
-                                    .text_color(theme.text_muted)
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
                                     .child(
-                                        "No recent connections yet. Click Connect to Mac and enter a .local hostname or VPN IP (port 5900).",
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(if vault_exists {
+                                                "Unlock your vault to connect to saved LAN & VPN Macs with one click."
+                                            } else {
+                                                "Set up an encrypted vault (Argon2id + XChaCha20-Poly1305) to store Macs and sync via iCloud, Dropbox, OneDrive, or Git."
+                                            }),
                                     )
+                                    .child(
+                                        div()
+                                            .id("home-banner-vault-btn")
+                                            .px(px(12.0))
+                                            .py(px(6.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent_soft)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, window, cx| {
+                                                this.open_vault_modal(window, cx);
+                                            }))
+                                            .child(if vault_exists { "Unlock…" } else { "Create Vault…" }),
+                                    )
+                                    .into_any_element()
+                            } else if saved.is_empty() {
+                                div()
+                                    .p(px(16.0))
+                                    .rounded(px(10.0))
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Vault unlocked. Click '+ Save Mac' or save a discovered Mac below.")
                                     .into_any_element()
                             } else {
                                 div()
                                     .flex()
                                     .flex_wrap()
                                     .gap(px(10.0))
-                                    .children(recents.into_iter().map(|r| {
-                                        let host_c = r.host.clone();
-                                        let port_c = r.port;
-                                        let user_c = r.username.clone();
-                                        let subtitle = match &r.username {
-                                            Some(u) => format!("{u}@{}:{}", r.host, r.port),
-                                            None => format!("{}:{}", r.host, r.port),
-                                        };
+                                    .children(saved.into_iter().map(|host| {
+                                        let id_u64 = host.id.as_u128() as u64;
+                                        let h_lan = host.clone();
+                                        let h_vpn = host.clone();
+                                        let h_wol = host.clone();
+                                        let h_edit = host.clone();
+                                        let has_vpn = host
+                                            .vpn_hostname
+                                            .as_deref()
+                                            .is_some_and(|v| !v.trim().is_empty());
+                                        let has_mac = host
+                                            .mac_address
+                                            .as_deref()
+                                            .is_some_and(|m| !m.trim().is_empty());
+
                                         div()
-                                            .id(("recent-mac", r.id.as_u128() as u64))
-                                            .w(px(260.0))
+                                            .id(("home-saved", id_u64))
+                                            .w(px(296.0))
                                             .p(px(14.0))
                                             .rounded(px(10.0))
                                             .bg(theme.card_bg)
@@ -573,11 +1544,284 @@ impl Workspace {
                                             .border_color(theme.border_subtle)
                                             .flex()
                                             .flex_col()
-                                            .gap(px(4.0))
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(14.0))
+                                                            .text_color(theme.text_primary)
+                                                            .child(SharedString::from(host.name.clone())),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("home-edit", id_u64))
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.text_color(theme.text_primary))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_host_editor(
+                                                                        Some(h_edit.clone()),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("Edit"),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(format!(
+                                                        "{}:{}",
+                                                        host.hostname, host.port
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .child(
+                                                        div()
+                                                            .id(("home-conn-lan", id_u64))
+                                                            .px(px(10.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(theme.accent)
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.accent_fg)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.connect_saved_host(
+                                                                        &h_lan, false, false,
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("Connect"),
+                                                    )
+                                                    .when(has_vpn, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id(("home-conn-vpn", id_u64))
+                                                                .px(px(9.0))
+                                                                .py(px(4.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(theme.accent_soft)
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.accent)
+                                                                .cursor_pointer()
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        this.connect_saved_host(
+                                                                            &h_vpn, true, false,
+                                                                            window, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("VPN"),
+                                                        )
+                                                    })
+                                                    .when(has_mac, |el| {
+                                                        el.child(
+                                                            div()
+                                                                .id(("home-wol", id_u64))
+                                                                .px(px(9.0))
+                                                                .py(px(4.0))
+                                                                .rounded(px(6.0))
+                                                                .bg(theme.tab_hover_bg)
+                                                                .text_size(px(11.0))
+                                                                .text_color(theme.text_secondary)
+                                                                .cursor_pointer()
+                                                                .hover(|s| {
+                                                                    s.text_color(theme.text_primary)
+                                                                })
+                                                                .on_click(cx.listener(
+                                                                    move |this, _, _, cx| {
+                                                                        this.send_wol_for_host(
+                                                                            &h_wol, cx,
+                                                                        );
+                                                                    },
+                                                                ))
+                                                                .child("Wake"),
+                                                        )
+                                                    }),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                    // Nearby on LAN (Bonjour)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("NEARBY ON LAN (BONJOUR / MDNS)"),
+                            )
+                            .child(if nearby.is_empty() {
+                                div()
+                                    .p(px(14.0))
+                                    .rounded(px(10.0))
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Listening for Macs advertising Screen Sharing / Apple Remote Desktop (_rfb._tcp.local.)…")
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(10.0))
+                                    .children(nearby.into_iter().enumerate().map(|(idx, mac)| {
+                                        let addr = mac.preferred_address();
+                                        let port = mac.port;
+                                        let save_draft = MacHost::new(
+                                            mac.name.clone(),
+                                            mac.hostname.clone(),
+                                            mac.port,
+                                            None,
+                                        );
+                                        div()
+                                            .id(("home-lan", idx))
+                                            .w(px(296.0))
+                                            .p(px(14.0))
+                                            .rounded(px(10.0))
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .child(
+                                                        div()
+                                                            .w(px(7.0))
+                                                            .h(px(7.0))
+                                                            .rounded_full()
+                                                            .bg(theme.status_connected),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .text_size(px(13.0))
+                                                            .text_color(theme.text_primary)
+                                                            .child(SharedString::from(mac.name)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.0))
+                                                    .text_color(theme.text_muted)
+                                                    .child(SharedString::from(format!(
+                                                        "{} ({}:{})",
+                                                        mac.hostname, addr, port
+                                                    ))),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(6.0))
+                                                    .pt(px(2.0))
+                                                    .child(
+                                                        div()
+                                                            .id(("home-lan-conn", idx))
+                                                            .px(px(10.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(theme.accent)
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.accent_fg)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_quick_connect(
+                                                                        Some(&addr),
+                                                                        Some(port),
+                                                                        None,
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("Connect"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("home-lan-save", idx))
+                                                            .px(px(9.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(6.0))
+                                                            .bg(theme.tab_hover_bg)
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_secondary)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_host_editor(
+                                                                        Some(save_draft.clone()),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            ))
+                                                            .child("Save"),
+                                                    ),
+                                            )
+                                    }))
+                                    .into_any_element()
+                            }),
+                    )
+                    // Recent Macs strip
+                    .when(!recents.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_muted)
+                                        .child("RECENT CONNECTIONS"),
+                                )
+                                .child(div().flex().flex_wrap().gap(px(8.0)).children(
+                                    recents.into_iter().map(|r| {
+                                        let host_c = r.host.clone();
+                                        let port_c = r.port;
+                                        let user_c = r.username.clone();
+                                        div()
+                                            .id(("recent-mac", r.id.as_u128() as u64))
+                                            .px(px(12.0))
+                                            .py(px(7.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
                                             .cursor_pointer()
                                             .hover(|s| {
                                                 s.bg(theme.card_hover_bg)
-                                                    .border_color(theme.border)
+                                                    .text_color(theme.text_primary)
                                             })
                                             .on_click(cx.listener(move |this, _, window, cx| {
                                                 this.open_quick_connect(
@@ -588,48 +1832,14 @@ impl Workspace {
                                                     cx,
                                                 );
                                             }))
-                                            .child(
-                                                div()
-                                                    .text_size(px(14.0))
-                                                    .text_color(theme.text_primary)
-                                                    .child(SharedString::from(r.name)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(theme.text_muted)
-                                                    .child(SharedString::from(subtitle)),
-                                            )
-                                    }))
-                                    .into_any_element()
-                            }),
-                    )
-                    // Helpful ARD setup tip
-                    .child(
-                        div()
-                            .p(px(16.0))
-                            .rounded(px(10.0))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Tip: Connecting to a Mac"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted)
-                                    .child(
-                                        "Enable System Settings -> General -> Sharing -> Screen Sharing (or Remote Management) on the target Mac, then sign in with your macOS username and password via ARD Diffie-Hellman (Type 30). Press Ctrl+Option+G inside a session to toggle Keyboard Capture.",
-                                    ),
-                            ),
-                    ),
+                                            .child(SharedString::from(format!(
+                                                "{}:{}",
+                                                r.host, r.port
+                                            )))
+                                    }),
+                                )),
+                        )
+                    }),
             )
     }
 }
@@ -637,7 +1847,17 @@ impl Workspace {
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_session = self.active_session_view();
-        let quick_connect_modal = self.quick_connect.as_ref().map(|(m, _)| m.clone());
+        let active_settings = if self.active_tab == ActiveTab::Settings {
+            self.settings_view.as_ref().map(|(v, _)| v.clone())
+        } else {
+            None
+        };
+        let modal_el = self.modal.as_ref().map(|m| match m {
+            ActiveModal::QuickConnect { view, .. } => view.clone().into_any_element(),
+            ActiveModal::CommandPalette { view, .. } => view.clone().into_any_element(),
+            ActiveModal::HostEditor { view, .. } => view.clone().into_any_element(),
+            ActiveModal::Vault { view, .. } => view.clone().into_any_element(),
+        });
 
         div()
             .id("workspace-root")
@@ -647,15 +1867,31 @@ impl Render for Workspace {
             .flex_col()
             .bg(self.theme.surface_bg)
             .track_focus(&self.focus_handle)
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
                 this.open_quick_connect(None, None, None, window, cx);
             }))
-            .on_action(cx.listener(|this, _: &CloseTab, window, cx| {
-                if let ActiveTab::Session(id) = this.active_tab {
-                    this.close_tab_by_id(id, window, cx);
-                } else {
-                    window.remove_window();
+            .on_action(cx.listener(|this, _: &AddHost, window, cx| {
+                this.open_host_editor(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &LockVault, _, cx| {
+                this.lock_vault(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| match this.active_tab {
+                ActiveTab::Session(id) => this.close_tab_by_id(id, window, cx),
+                ActiveTab::Settings => {
+                    this.settings_view = None;
+                    this.switch_to_tab(ActiveTab::Home, window, cx);
                 }
+                ActiveTab::Home => window.remove_window(),
             }))
             .on_action(cx.listener(|this, _: &NextTab, window, cx| {
                 this.cycle_tab(true, window, cx);
@@ -689,13 +1925,34 @@ impl Render for Workspace {
                 this.toggle_theme(cx);
             }))
             .child(self.render_titlebar(cx))
-            .child(div().flex_1().w_full().overflow_hidden().child(
-                if let Some(session_view) = active_session {
-                    session_view.into_any_element()
-                } else {
-                    self.render_home(cx).into_any_element()
-                },
-            ))
-            .when_some(quick_connect_modal, |el, modal| el.child(modal))
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .flex()
+                    .overflow_hidden()
+                    .when(!self.is_standalone_window && self.sidebar_open, |el| {
+                        el.child(self.render_sidebar(cx))
+                    })
+                    .child(div().flex_1().h_full().overflow_hidden().child(
+                        if let Some(session_view) = active_session {
+                            session_view.into_any_element()
+                        } else if let Some(settings) = active_settings {
+                            settings.into_any_element()
+                        } else {
+                            self.render_home(cx).into_any_element()
+                        },
+                    )),
+            )
+            .when_some(modal_el, |el, m| el.child(m))
+    }
+}
+
+fn map_quality_preset(preset: QualityPreset) -> QualityProfile {
+    match preset {
+        QualityPreset::Auto => QualityProfile::Auto,
+        QualityPreset::LanCrisp => QualityProfile::LanCrisp,
+        QualityPreset::VpnBalanced => QualityProfile::VpnBalanced,
+        QualityPreset::LowBandwidth => QualityProfile::LowBandwidth,
     }
 }

@@ -1,10 +1,14 @@
-//! Networking helpers for Blick: Wake-on-LAN, LAN mDNS discovery, and SSH tunneling.
+//! Networking helpers for Blick: Wake-on-LAN, mDNS/Bonjour LAN discovery, and SSH tunneling.
 
 #![forbid(unsafe_code)]
+
+pub mod discovery;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 
 use thiserror::Error;
+
+pub use discovery::{DiscoveredMac, LanDiscovery};
 
 /// Errors returned by networking utilities.
 #[derive(Debug, Error)]

@@ -4,10 +4,14 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod actions;
+mod command_palette;
+mod host_editor;
 mod quick_connect;
 mod screen_view;
+mod settings_view;
 mod text_input;
 mod theme;
+mod vault_modal;
 mod workspace;
 
 use blick_rfb::ConnectionConfig;
@@ -17,8 +21,9 @@ use gpui::{
 };
 
 use crate::actions::{
-    CloseTab, CloseWindow, NewWindow, NextTab, PopOutSession, PrevTab, QuickConnect, Quit,
-    ToggleFullScreen, ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleTheme,
+    AddHost, CloseTab, CloseWindow, LockVault, NewWindow, NextTab, OpenCommandPalette,
+    OpenSettings, PopOutSession, PrevTab, QuickConnect, Quit, ToggleFullScreen,
+    ToggleKeyboardCapture, ToggleObserveOnly, ToggleScaling, ToggleSidebar, ToggleTheme,
 };
 use crate::workspace::Workspace;
 
@@ -58,10 +63,10 @@ fn main() {
 
 /// Open the primary tabbed Blick workspace window.
 pub fn open_main_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1220.0), px(780.0)), cx);
+    let bounds = Bounds::centered(None, size(px(1260.0), px(800.0)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
-        window_min_size: Some(size(px(640.0), px(420.0))),
+        window_min_size: Some(size(px(680.0), px(440.0))),
         titlebar: Some(TitlebarOptions {
             title: Some("Blick".into()),
             appears_transparent: true,
@@ -109,7 +114,10 @@ fn configure_menus(cx: &mut App) {
         Menu {
             name: "Blick".into(),
             items: vec![
+                MenuItem::action("Settings…", OpenSettings),
                 MenuItem::action("Toggle Light / Dark Theme", ToggleTheme),
+                MenuItem::separator(),
+                MenuItem::action("Lock Vault", LockVault),
                 MenuItem::separator(),
                 MenuItem::action("Quit Blick", Quit),
             ],
@@ -118,7 +126,9 @@ fn configure_menus(cx: &mut App) {
         Menu {
             name: "Session".into(),
             items: vec![
-                MenuItem::action("Connect to Mac…", QuickConnect),
+                MenuItem::action("Command Palette…", OpenCommandPalette),
+                MenuItem::action("Quick Connect…", QuickConnect),
+                MenuItem::action("Save New Mac to Vault…", AddHost),
                 MenuItem::action("New Window", NewWindow),
                 MenuItem::separator(),
                 MenuItem::action("Pop Out Session to Window", PopOutSession),
@@ -133,6 +143,8 @@ fn configure_menus(cx: &mut App) {
         Menu {
             name: "View".into(),
             items: vec![
+                MenuItem::action("Toggle Macs Sidebar", ToggleSidebar),
+                MenuItem::separator(),
                 MenuItem::action("Toggle Fit / 1:1 Scaling", ToggleScaling),
                 MenuItem::action("Toggle Observe Only", ToggleObserveOnly),
                 MenuItem::action("Toggle Keyboard Capture", ToggleKeyboardCapture),

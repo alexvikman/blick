@@ -11,11 +11,14 @@ default = []
 runtime-shaders = ["gpui_platform/runtime_shaders"]
 
 [dependencies]
+blick-net = { path = "../blick-net" }
 blick-rfb = { path = "../blick-rfb" }
 blick-vault = { path = "../blick-vault" }
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 image.workspace = true
+tokio.workspace = true
+tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
 zeroize.workspace = true

@@ -5,7 +5,12 @@ use gpui::{App, KeyBinding, actions};
 actions!(
     blick,
     [
+        OpenCommandPalette,
         QuickConnect,
+        AddHost,
+        OpenSettings,
+        ToggleSidebar,
+        LockVault,
         NewWindow,
         CloseTab,
         CloseWindow,
@@ -25,8 +30,13 @@ actions!(
 pub fn bind_default_keys(cx: &mut App) {
     if cfg!(target_os = "macos") {
         cx.bind_keys([
-            KeyBinding::new("cmd-k", QuickConnect, None),
+            KeyBinding::new("cmd-k", OpenCommandPalette, None),
             KeyBinding::new("cmd-t", QuickConnect, None),
+            KeyBinding::new("cmd-shift-c", QuickConnect, None),
+            KeyBinding::new("cmd-shift-a", AddHost, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-b", ToggleSidebar, None),
+            KeyBinding::new("cmd-shift-l", LockVault, None),
             KeyBinding::new("cmd-n", NewWindow, None),
             KeyBinding::new("cmd-w", CloseTab, None),
             KeyBinding::new("cmd-shift-w", CloseWindow, None),
@@ -43,8 +53,13 @@ pub fn bind_default_keys(cx: &mut App) {
         ]);
     } else {
         cx.bind_keys([
-            KeyBinding::new("ctrl-k", QuickConnect, None),
+            KeyBinding::new("ctrl-k", OpenCommandPalette, None),
             KeyBinding::new("ctrl-shift-t", QuickConnect, None),
+            KeyBinding::new("ctrl-shift-c", QuickConnect, None),
+            KeyBinding::new("ctrl-shift-a", AddHost, None),
+            KeyBinding::new("ctrl-,", OpenSettings, None),
+            KeyBinding::new("ctrl-b", ToggleSidebar, None),
+            KeyBinding::new("ctrl-shift-l", LockVault, None),
             KeyBinding::new("ctrl-shift-n", NewWindow, None),
             KeyBinding::new("ctrl-shift-w", CloseTab, None),
             KeyBinding::new("ctrl-tab", NextTab, None),

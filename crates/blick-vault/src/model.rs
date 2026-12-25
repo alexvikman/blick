@@ -1,0 +1,405 @@
+//! Data models for Blick's encrypted vault (`hosts/`, `groups/`) and plaintext dotfiles.
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+use zeroize::Zeroize;
+
+/// Canonical OS identifier for per-OS plaintext overrides (`os/<os>.json`).
+pub const fn current_os_id() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "macos"
+    } else if cfg!(target_os = "windows") {
+        "windows"
+    } else {
+        "linux"
+    }
+}
+
+/// Current UTC Unix timestamp in milliseconds.
+pub fn now_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Preferred modifier remapping when controlling a remote Mac from Windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WindowsModifierMap {
+    /// Map Windows Ctrl -> macOS Command, and Windows Alt -> macOS Option (natural copy/paste).
+    #[default]
+    CtrlToCommand,
+    /// Map Windows Super/Win -> macOS Command, and Windows Ctrl -> macOS Control (1:1 keys).
+    SuperToCommand,
+}
+
+/// Default remote display scaling behavior.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum ScalingMode {
+    /// Scale smoothly to fit the viewport while preserving aspect ratio.
+    #[default]
+    Fit,
+    /// Render 1:1 native remote pixels.
+    Native,
+}
+
+/// Quality preset trading off bandwidth vs sharpness for LAN and VPN connections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum QualityPreset {
+    #[default]
+    Auto,
+    LanCrisp,
+    VpnBalanced,
+    LowBandwidth,
+}
+
+/// Saved Mac profile stored as an encrypted file (`hosts/<id>.blick`).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MacHost {
+    pub id: Uuid,
+    pub name: String,
+    /// Primary LAN hostname or IP (e.g. `mac-studio.local` or `192.168.1.40`).
+    pub hostname: String,
+    /// Optional VPN hostname or IP (e.g. Tailscale / WireGuard address).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_hostname: Option<String>,
+    #[serde(default = "default_rfb_port")]
+    pub port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+    /// Optional Ethernet/Wi-Fi MAC address for Wake-on-LAN (`aa:bb:cc:dd:ee:ff`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    /// Tunnel RFB over SSH when connecting.
+    #[serde(default)]
+    pub use_ssh_tunnel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_host: Option<String>,
+    #[serde(default = "default_ssh_port")]
+    pub ssh_port: u16,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh_username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_id: Option<Uuid>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    /// Include this Mac in the live Observe thumbnail grid on the Home dashboard.
+    #[serde(default)]
+    pub pinned_observe: bool,
+    #[serde(default)]
+    pub default_quality: QualityPreset,
+    #[serde(default)]
+    pub default_scaling: ScalingMode,
+    #[serde(default)]
+    pub notes: String,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+fn default_rfb_port() -> u16 {
+    5900
+}
+
+fn default_ssh_port() -> u16 {
+    22
+}
+
+impl MacHost {
+    pub fn new(
+        name: impl Into<String>,
+        hostname: impl Into<String>,
+        port: u16,
+        username: Option<String>,
+    ) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            hostname: hostname.into(),
+            vpn_hostname: None,
+            port,
+            username,
+            password: None,
+            mac_address: None,
+            use_ssh_tunnel: false,
+            ssh_host: None,
+            ssh_port: 22,
+            ssh_username: None,
+            group_id: None,
+            tags: Vec::new(),
+            color: None,
+            pinned_observe: false,
+            default_quality: QualityPreset::Auto,
+            default_scaling: ScalingMode::Fit,
+            notes: String::new(),
+            updated_at: now_millis(),
+            deleted: false,
+        }
+    }
+
+    pub fn display_address(&self, prefer_vpn: bool) -> &str {
+        if prefer_vpn
+            && let Some(ref vpn) = self.vpn_hostname
+            && !vpn.trim().is_empty()
+        {
+            return vpn.as_str();
+        }
+        &self.hostname
+    }
+}
+
+impl fmt::Debug for MacHost {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MacHost")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("hostname", &"[REDACTED]")
+            .field("port", &self.port)
+            .field("has_password", &self.password.is_some())
+            .field("use_ssh_tunnel", &self.use_ssh_tunnel)
+            .field("pinned_observe", &self.pinned_observe)
+            .field("deleted", &self.deleted)
+            .finish()
+    }
+}
+
+impl Zeroize for MacHost {
+    fn zeroize(&mut self) {
+        self.name.zeroize();
+        self.hostname.zeroize();
+        if let Some(ref mut v) = self.vpn_hostname {
+            v.zeroize();
+        }
+        if let Some(ref mut u) = self.username {
+            u.zeroize();
+        }
+        if let Some(ref mut p) = self.password {
+            p.zeroize();
+        }
+        if let Some(ref mut m) = self.mac_address {
+            m.zeroize();
+        }
+        if let Some(ref mut sh) = self.ssh_host {
+            sh.zeroize();
+        }
+        if let Some(ref mut su) = self.ssh_username {
+            su.zeroize();
+        }
+        for t in &mut self.tags {
+            t.zeroize();
+        }
+        self.tags.clear();
+        self.notes.zeroize();
+    }
+}
+
+impl Drop for MacHost {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Logical group/folder for organizing saved Macs (`groups/<id>.blick`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostGroup {
+    pub id: Uuid,
+    pub name: String,
+    #[serde(default)]
+    pub updated_at: u64,
+    #[serde(default)]
+    pub deleted: bool,
+}
+
+impl HostGroup {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            updated_at: now_millis(),
+            deleted: false,
+        }
+    }
+}
+
+/// Active (non-deleted) in-memory snapshot of the unlocked vault.
+#[derive(Clone, Default)]
+pub struct VaultSnapshot {
+    pub hosts: Vec<MacHost>,
+    pub groups: Vec<HostGroup>,
+}
+
+impl Zeroize for VaultSnapshot {
+    fn zeroize(&mut self) {
+        for h in &mut self.hosts {
+            h.zeroize();
+        }
+        self.hosts.clear();
+    }
+}
+
+impl Drop for VaultSnapshot {
+    fn drop(&mut self) {
+        self.zeroize();
+    }
+}
+
+/// Non-secret recent connection record stored in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecentHost {
+    pub id: Uuid,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub username: Option<String>,
+}
+
+/// Per-OS plaintext overrides stored in `<vault_dir>/os/<os>.json` so macOS and Windows
+/// never overwrite each other's OS-specific preferences during cloud sync.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OsSettings {
+    pub windows_modifier_map: Option<WindowsModifierMap>,
+    pub default_scaling: Option<ScalingMode>,
+}
+
+/// Plaintext local application configuration (`settings.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalAppConfig {
+    pub vault_dir: PathBuf,
+    pub theme_id: String,
+    pub default_scaling: ScalingMode,
+    pub default_quality: QualityPreset,
+    pub windows_modifier_map: WindowsModifierMap,
+    pub sync_clipboard: bool,
+    pub sidebar_open: bool,
+    pub use_keychain_unlock: bool,
+    pub recent_hosts: Vec<RecentHost>,
+}
+
+impl Default for LocalAppConfig {
+    fn default() -> Self {
+        Self {
+            vault_dir: Self::default_vault_dir(),
+            theme_id: "slate".to_string(),
+            default_scaling: ScalingMode::Fit,
+            default_quality: QualityPreset::Auto,
+            windows_modifier_map: WindowsModifierMap::CtrlToCommand,
+            sync_clipboard: true,
+            sidebar_open: true,
+            use_keychain_unlock: true,
+            recent_hosts: Vec::new(),
+        }
+    }
+}
+
+impl LocalAppConfig {
+    pub fn config_dir() -> PathBuf {
+        dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Blick")
+    }
+
+    pub fn default_vault_dir() -> PathBuf {
+        Self::config_dir().join("vault")
+    }
+
+    pub fn config_path() -> PathBuf {
+        Self::config_dir().join("settings.json")
+    }
+
+    pub fn load() -> Self {
+        let mut cfg: Self = fs::read_to_string(Self::config_path())
+            .ok()
+            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .unwrap_or_default();
+
+        // Layer per-OS settings file from the sync vault directory if present.
+        let os_path = cfg
+            .vault_dir
+            .join("os")
+            .join(format!("{}.json", current_os_id()));
+        if let Ok(raw) = fs::read_to_string(&os_path)
+            && let Ok(os_cfg) = serde_json::from_str::<OsSettings>(&raw)
+        {
+            if let Some(wm) = os_cfg.windows_modifier_map {
+                cfg.windows_modifier_map = wm;
+            }
+            if let Some(sc) = os_cfg.default_scaling {
+                cfg.default_scaling = sc;
+            }
+        }
+        cfg
+    }
+
+    pub fn save(&self) -> Result<(), std::io::Error> {
+        let dir = Self::config_dir();
+        fs::create_dir_all(&dir)?;
+        let raw = serde_json::to_string_pretty(self)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        write_atomic(&Self::config_path(), raw.as_bytes())?;
+
+        // Also mirror per-OS settings cleanly inside `<vault_dir>/os/<os>.json` when vault dir exists.
+        if self.vault_dir.exists() {
+            let os_dir = self.vault_dir.join("os");
+            if fs::create_dir_all(&os_dir).is_ok() {
+                let os_cfg = OsSettings {
+                    windows_modifier_map: Some(self.windows_modifier_map),
+                    default_scaling: Some(self.default_scaling),
+                };
+                if let Ok(os_raw) = serde_json::to_string_pretty(&os_cfg) {
+                    let _ = write_atomic(
+                        &os_dir.join(format!("{}.json", current_os_id())),
+                        os_raw.as_bytes(),
+                    );
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Record a recently connected Mac target (keeping up to 12 entries, zero secrets stored).
+    pub fn record_recent(&mut self, host: &str, port: u16, username: Option<&str>) {
+        let clean_host = host.trim().to_string();
+        if clean_host.is_empty() {
+            return;
+        }
+        let clean_user = username
+            .map(str::trim)
+            .filter(|u| !u.is_empty())
+            .map(ToString::to_string);
+        self.recent_hosts
+            .retain(|r| !(r.host.eq_ignore_ascii_case(&clean_host) && r.port == port));
+        self.recent_hosts.insert(
+            0,
+            RecentHost {
+                id: Uuid::new_v4(),
+                name: clean_host.clone(),
+                host: clean_host,
+                port,
+                username: clean_user,
+            },
+        );
+        self.recent_hosts.truncate(12);
+    }
+}
+
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
+    fs::write(&tmp, bytes)?;
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
