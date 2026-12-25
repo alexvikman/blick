@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
@@ -87,12 +88,14 @@ pub struct ScreenView {
     // GPU texture caches (explicitly released via `window.drop_image` on replace/close).
     gpu_tiles: HashMap<(u32, u32), TileTexture>,
     gpu_cursor: Option<CursorTexture>,
+    last_pulled_gen: u64,
     viewport_bounds: Bounds<Pixels>,
     viewport_scale: f32,
 
     // Pointer & modifier tracking
     mouse_buttons: u8,
     hover_pos: Option<Point<Pixels>>,
+    last_pointer_sent: Instant,
     remote_modifiers: ModifierState,
     last_remote_clipboard: Option<String>,
 }
@@ -158,10 +161,12 @@ impl ScreenView {
             is_standalone_window,
             gpu_tiles: HashMap::new(),
             gpu_cursor: None,
+            last_pulled_gen: u64::MAX,
             viewport_bounds: Bounds::default(),
             viewport_scale: 1.0,
             mouse_buttons: 0,
             hover_pos: None,
+            last_pointer_sent: Instant::now() - Duration::from_secs(1),
             remote_modifiers: ModifierState::default(),
             last_remote_clipboard: None,
         };
@@ -349,6 +354,7 @@ impl ScreenView {
     }
 
     fn start_rfb_direct(&mut self, cfg: ConnectionConfig, cx: &mut Context<Self>) {
+        self.last_pulled_gen = u64::MAX;
         let (session, mut event_rx) = RfbSession::connect(cfg);
         self.session = Some(session);
 
@@ -505,13 +511,18 @@ impl ScreenView {
         cx: &mut Context<Self>,
     ) {
         self.hover_pos = Some(event.position);
+        // Coalesce pointer-move packets to ~60Hz (16ms) so 120Hz trackpads never flood screensharingd.
+        let now = Instant::now();
+        let should_send = now.duration_since(self.last_pointer_sent) >= Duration::from_millis(16);
         if !self.observe_only
+            && should_send
             && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
             && let Some(ref session) = self.session
         {
+            self.last_pointer_sent = now;
             session.send_pointer(rx, ry, self.mouse_buttons);
         }
-        if self.gpu_cursor.is_some() {
+        if self.gpu_cursor.is_some() && should_send {
             cx.notify();
         }
     }
@@ -664,8 +675,12 @@ impl ScreenView {
             ConnectionState::Connected => (
                 theme.status_connected,
                 format!(
-                    "{}×{} · {} fps · {} ms",
-                    self.fb_width, self.fb_height, self.stats.fps, self.stats.rtt_ms
+                    "{}×{} · {} fps · {} ms · {}",
+                    self.fb_width,
+                    self.fb_height,
+                    self.stats.fps,
+                    self.stats.frame_ms,
+                    self.stats.encoding
                 ),
             ),
             ConnectionState::Connecting(msg) => (theme.status_connecting, msg.clone()),
@@ -683,15 +698,15 @@ impl ScreenView {
             "Control"
         };
         let capture_label = if self.keyboard_capture {
-            "Keys Captured"
+            "Captured"
         } else {
-            "Capture Keys"
+            "Capture"
         };
 
         div()
             .w_full()
             .h(px(36.0))
-            .px(px(12.0))
+            .px(px(10.0))
             .bg(theme.chrome_bg)
             .border_b_1()
             .border_color(theme.border_subtle)
@@ -699,14 +714,30 @@ impl ScreenView {
             .items_center()
             .justify_between()
             .gap(px(8.0))
+            .overflow_hidden()
             .child(
                 div()
+                    .flex_1()
+                    .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(div().w(px(7.0)).h(px(7.0)).rounded_full().bg(dot_color))
+                    .gap(px(7.0))
+                    .overflow_hidden()
                     .child(
                         div()
+                            .w(px(7.0))
+                            .h(px(7.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(210.0))
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
                             .text_size(px(12.0))
                             .text_color(theme.text_primary)
                             .child(SharedString::from(self.desktop_name.clone())),
@@ -714,7 +745,8 @@ impl ScreenView {
                     .when(self.ssh_tunnel_cfg.is_some(), |el| {
                         el.child(
                             div()
-                                .px(px(6.0))
+                                .flex_shrink_0()
+                                .px(px(5.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
                                 .bg(theme.accent_soft)
@@ -725,6 +757,7 @@ impl ScreenView {
                     })
                     .child(
                         div()
+                            .flex_shrink_0()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
                             .child(SharedString::from(status_text)),
@@ -732,9 +765,10 @@ impl ScreenView {
             )
             .child(
                 div()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .child(toolbar_pill(
                         "toggle-observe",
                         observe_label,
@@ -781,24 +815,13 @@ impl ScreenView {
                     })
                     .child(toolbar_pill(
                         "toggle-keys-bar",
-                        "Keys",
+                        "Actions",
                         self.special_keys_open,
                         theme,
                         cx.listener(|this, _, _, cx| {
                             this.special_keys_open = !this.special_keys_open;
                             cx.notify();
                         }),
-                    ))
-                    .child(toolbar_pill(
-                        "toggle-curtain",
-                        if self.curtain_active {
-                            "Curtain On"
-                        } else {
-                            "Curtain"
-                        },
-                        self.curtain_active,
-                        theme,
-                        cx.listener(|this, _, _, cx| this.toggle_curtain(cx)),
                     ))
                     .child(toolbar_pill(
                         "open-files",
@@ -821,35 +844,6 @@ impl ScreenView {
                                 host_label: this.desktop_name.clone(),
                                 ssh,
                             });
-                        }),
-                    ))
-                    .child(toolbar_pill(
-                        "send-clipboard",
-                        "Paste Clip",
-                        false,
-                        theme,
-                        cx.listener(|this, _, _, cx| this.sync_local_clipboard_to_remote(cx)),
-                    ))
-                    .child(toolbar_pill(
-                        "lock-mac",
-                        "Lock Mac",
-                        false,
-                        theme,
-                        cx.listener(|this, _, _, _| {
-                            if let Some(ref s) = this.session {
-                                s.send_key_chord(&[x11::CONTROL_L, x11::SUPER_L, b'q' as u32]);
-                            }
-                        }),
-                    ))
-                    .child(toolbar_pill(
-                        "refresh-screen",
-                        "Refresh",
-                        false,
-                        theme,
-                        cx.listener(|this, _, _, _| {
-                            if let Some(ref s) = this.session {
-                                s.request_full_refresh();
-                            }
                         }),
                     ))
                     .when(!self.is_standalone_window, |el| {
@@ -1138,6 +1132,36 @@ impl Render for ScreenView {
                             &[x11::SUPER_L, b'w' as u32],
                             theme,
                             cx,
+                        ))
+                        .child(div().flex_1())
+                        .child(toolbar_pill(
+                            "sk-curtain",
+                            if self.curtain_active {
+                                "Curtain On"
+                            } else {
+                                "Curtain"
+                            },
+                            self.curtain_active,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.toggle_curtain(cx)),
+                        ))
+                        .child(toolbar_pill(
+                            "sk-clip",
+                            "Paste Clip",
+                            false,
+                            theme,
+                            cx.listener(|this, _, _, cx| this.sync_local_clipboard_to_remote(cx)),
+                        ))
+                        .child(toolbar_pill(
+                            "sk-refresh",
+                            "Refresh",
+                            false,
+                            theme,
+                            cx.listener(|this, _, _, _| {
+                                if let Some(ref s) = this.session {
+                                    s.request_full_refresh();
+                                }
+                            }),
                         )),
                 )
             })
@@ -1325,60 +1349,65 @@ impl Element for ScreenCanvasElement {
         cx: &mut App,
     ) -> Self::PrepaintState {
         self.view.update(cx, |view, _cx| {
-            // Pull incremental dirty tiles from the RFB framebuffer.
+            // Pull incremental dirty tiles ONLY when the RFB generation counter actually advanced
+            // (zero mutex contention on mouse-move or resize repaints).
             if let Some(ref session) = view.session {
-                let delta = session.pull_delta();
-                if delta.resized {
-                    for (_, old) in view.gpu_tiles.drain() {
-                        let _ = window.drop_image(old.image);
-                    }
-                    view.fb_width = delta.fb_width;
-                    view.fb_height = delta.fb_height;
-                }
-
-                for tile in delta.dirty_tiles {
-                    if let Some(buf) =
-                        image::RgbaImage::from_raw(tile.width, tile.height, tile.bgra)
-                    {
-                        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                        if let Some(old) = view.gpu_tiles.insert(
-                            (tile.tile_x, tile.tile_y),
-                            TileTexture {
-                                pixel_x: tile.pixel_x,
-                                pixel_y: tile.pixel_y,
-                                width: tile.width,
-                                height: tile.height,
-                                image: img,
-                            },
-                        ) {
+                let cur_gen = session.generation();
+                if cur_gen != view.last_pulled_gen {
+                    view.last_pulled_gen = cur_gen;
+                    let delta = session.pull_delta();
+                    if delta.resized {
+                        for (_, old) in view.gpu_tiles.drain() {
                             let _ = window.drop_image(old.image);
                         }
+                        view.fb_width = delta.fb_width;
+                        view.fb_height = delta.fb_height;
                     }
-                }
 
-                if let Some(cur) = delta.cursor {
-                    let needs_upload = view
-                        .gpu_cursor
-                        .as_ref()
-                        .is_none_or(|c| c.generation != cur.generation);
-                    if needs_upload {
-                        if let Some(old) = view.gpu_cursor.take() {
-                            let _ = window.drop_image(old.image);
-                        }
-                        if let Some(buf) = image::RgbaImage::from_raw(
-                            cur.width,
-                            cur.height,
-                            (*cur.bgra).clone(),
-                        ) {
+                    for tile in delta.dirty_tiles {
+                        if let Some(buf) =
+                            image::RgbaImage::from_raw(tile.width, tile.height, tile.bgra)
+                        {
                             let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-                            view.gpu_cursor = Some(CursorTexture {
-                                generation: cur.generation,
-                                width: cur.width,
-                                height: cur.height,
-                                hotspot_x: cur.hotspot_x,
-                                hotspot_y: cur.hotspot_y,
-                                image: img,
-                            });
+                            if let Some(old) = view.gpu_tiles.insert(
+                                (tile.tile_x, tile.tile_y),
+                                TileTexture {
+                                    pixel_x: tile.pixel_x,
+                                    pixel_y: tile.pixel_y,
+                                    width: tile.width,
+                                    height: tile.height,
+                                    image: img,
+                                },
+                            ) {
+                                let _ = window.drop_image(old.image);
+                            }
+                        }
+                    }
+
+                    if let Some(cur) = delta.cursor {
+                        let needs_upload = view
+                            .gpu_cursor
+                            .as_ref()
+                            .is_none_or(|c| c.generation != cur.generation);
+                        if needs_upload {
+                            if let Some(old) = view.gpu_cursor.take() {
+                                let _ = window.drop_image(old.image);
+                            }
+                            if let Some(buf) = image::RgbaImage::from_raw(
+                                cur.width,
+                                cur.height,
+                                (*cur.bgra).clone(),
+                            ) {
+                                let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                                view.gpu_cursor = Some(CursorTexture {
+                                    generation: cur.generation,
+                                    width: cur.width,
+                                    height: cur.height,
+                                    hotspot_x: cur.hotspot_x,
+                                    hotspot_y: cur.hotspot_y,
+                                    image: img,
+                                });
+                            }
                         }
                     }
                 }

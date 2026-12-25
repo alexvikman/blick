@@ -1,11 +1,16 @@
 //! Async Tokio RFB 3.8 / 3.889 client session loop with Apple Remote Desktop (ARD) support.
+//!
+//! Splits TCP reading and writing into independent concurrent tasks so pointer/keyboard input
+//! never stalls framebuffer decoding, coalesces bursts of mouse-move events, and negotiates
+//! low-latency macOS `screensharingd` encodings (`CopyRect` + `Hextile` / fast `Zlib` on LAN).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 use flate2::{Decompress, FlushDecompress};
 use parking_lot::Mutex;
-use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
@@ -20,6 +25,22 @@ const SEC_VNC_AUTH: u8 = 2;
 const SEC_APPLE_DH: u8 = 30;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Internal writer messages sent from both the UI command channel and the reader task.
+enum WireOut {
+    Command(RfbCommand),
+    FbUpdateReq {
+        incremental: bool,
+        width: u16,
+        height: u16,
+    },
+    EnableContinuous {
+        enable: bool,
+        width: u16,
+        height: u16,
+    },
+    Shutdown,
+}
 
 /// Run the full RFB session lifecycle on a Tokio task.
 pub async fn run_session(
@@ -54,8 +75,9 @@ async fn run_session_inner(
         .map_err(RfbError::Io)?;
     let _ = stream.set_nodelay(true);
 
-    let (read_half, mut writer) = stream.into_split();
-    let mut reader = BufReader::with_capacity(256 * 1024, read_half);
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = BufReader::with_capacity(1024 * 1024, read_half);
+    let mut writer = BufWriter::with_capacity(64 * 1024, write_half);
 
     // 1. ProtocolVersion handshake
     let mut banner = [0u8; 12];
@@ -69,8 +91,6 @@ async fn run_session_inner(
     let server_is_apple = banner_str.contains("003.889");
     debug!(banner = %banner_str.trim(), server_is_apple, "RFB server banner received");
 
-    // Respond with RFB 003.008 (standard RFB 3.8: supported by all macOS screensharingd versions
-    // along with ARD Security Type 30, without triggering proprietary unframed Apple extensions).
     writer.write_all(b"RFB 003.008\n").await?;
     writer.flush().await?;
 
@@ -184,11 +204,9 @@ async fn run_session_inner(
         "RFB session authenticated and initialized"
     );
 
-    // 4. Negotiate native 32-bit BGRX pixel format (matches GPUI BGRA8888 directly)
+    // 4. Negotiate 32-bit little-endian BGRX (zero channel-swizzle for GPUI) + low-latency encodings
     send_set_pixel_format_bgrx(&mut writer).await?;
-    send_set_encodings(&mut writer, config.quality).await?;
-
-    // Request initial full framebuffer
+    send_set_encodings(&mut writer, config.quality, server_is_apple).await?;
     send_fb_update_request(&mut writer, false, fb_width as u16, fb_height as u16).await?;
     writer.flush().await?;
 
@@ -199,31 +217,171 @@ async fn run_session_inner(
         server_is_apple,
     });
 
-    // 5. Main bidirectional message loop
+    // 5. Split concurrent writer task + UI command pump + dedicated reader loop
+    let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<WireOut>();
+    let observe_flag = Arc::new(AtomicBool::new(config.observe_only));
+    let cur_w_atomic = Arc::new(AtomicU32::new(fb_width));
+    let cur_h_atomic = Arc::new(AtomicU32::new(fb_height));
+
+    let obs_w = Arc::clone(&observe_flag);
+    let w_atomic = Arc::clone(&cur_w_atomic);
+    let h_atomic = Arc::clone(&cur_h_atomic);
+    let mut current_quality = config.quality;
+
+    let writer_handle = tokio::spawn(async move {
+        while let Some(first) = wire_rx.recv().await {
+            // Drain all immediately queued outgoing messages into a single TCP flush,
+            // coalescing redundant pointer-move updates that share the same button mask!
+            let mut batch = vec![first];
+            while let Ok(next) = wire_rx.try_recv() {
+                if let (
+                    Some(WireOut::Command(RfbCommand::Pointer {
+                        buttons: prev_btn, ..
+                    })),
+                    WireOut::Command(RfbCommand::Pointer { buttons: cur_btn, .. }),
+                ) = (batch.last(), &next)
+                    && prev_btn == cur_btn
+                {
+                    *batch.last_mut().unwrap() = next;
+                    continue;
+                }
+                batch.push(next);
+            }
+
+            let mut disconnect = false;
+            for item in batch {
+                let res = match item {
+                    WireOut::Shutdown => {
+                        disconnect = true;
+                        Ok(())
+                    }
+                    WireOut::FbUpdateReq {
+                        incremental,
+                        width,
+                        height,
+                    } => send_fb_update_request(&mut writer, incremental, width, height).await,
+                    WireOut::EnableContinuous {
+                        enable,
+                        width,
+                        height,
+                    } => {
+                        send_enable_continuous_updates(&mut writer, enable, width, height).await
+                    }
+                    WireOut::Command(cmd) => match cmd {
+                        RfbCommand::Pointer { x, y, buttons } => {
+                            if !obs_w.load(Ordering::Relaxed) {
+                                let mut buf = [0u8; 6];
+                                buf[0] = 5;
+                                buf[1] = buttons;
+                                buf[2..4].copy_from_slice(&x.to_be_bytes());
+                                buf[4..6].copy_from_slice(&y.to_be_bytes());
+                                writer.write_all(&buf).await.map_err(RfbError::Io)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::Key { keysym, down } => {
+                            if !obs_w.load(Ordering::Relaxed) {
+                                let mut buf = [0u8; 8];
+                                buf[0] = 4;
+                                buf[1] = u8::from(down);
+                                buf[4..8].copy_from_slice(&keysym.to_be_bytes());
+                                writer.write_all(&buf).await.map_err(RfbError::Io)
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::Clipboard(text) => {
+                            if !obs_w.load(Ordering::Relaxed) {
+                                send_client_cut_text(&mut writer, &text).await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::RequestFullRefresh => {
+                            let w = w_atomic.load(Ordering::Relaxed) as u16;
+                            let h = h_atomic.load(Ordering::Relaxed) as u16;
+                            send_fb_update_request(&mut writer, false, w, h).await
+                        }
+                        RfbCommand::SetQuality(q) => {
+                            if q != current_quality {
+                                current_quality = q;
+                                if let Err(err) =
+                                    send_set_encodings(&mut writer, current_quality, server_is_apple)
+                                        .await
+                                {
+                                    Err(err)
+                                } else {
+                                    let w = w_atomic.load(Ordering::Relaxed) as u16;
+                                    let h = h_atomic.load(Ordering::Relaxed) as u16;
+                                    send_fb_update_request(&mut writer, true, w, h).await
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::SetObserveOnly(obs) => {
+                            obs_w.store(obs, Ordering::Relaxed);
+                            Ok(())
+                        }
+                        RfbCommand::Disconnect => {
+                            disconnect = true;
+                            Ok(())
+                        }
+                    },
+                };
+                if res.is_err() || disconnect {
+                    let _ = writer.flush().await;
+                    let _ = writer.shutdown().await;
+                    return;
+                }
+            }
+            if writer.flush().await.is_err() {
+                return;
+            }
+        }
+    });
+
+    // Forward UI commands into the writer channel in parallel with reading.
+    let wire_tx_ui = wire_tx.clone();
     let mut decoder = DecoderState::new();
     let mut continuous_updates = false;
-    let mut update_in_flight = true;
     let mut cur_width = fb_width;
     let mut cur_height = fb_height;
-    let mut current_quality = config.quality;
-    let mut effective_auto_quality = QualityProfile::Auto;
-    let mut observe_only = config.observe_only;
     let mut last_screen_count = 0usize;
 
     let mut frames_in_window = 0u32;
     let mut rects_in_window = 0u32;
+    let mut last_frame_ms = 0u32;
+    let mut last_encoding_name: &'static str = "Init";
     let mut stats_tick = tokio::time::interval(Duration::from_secs(1));
     stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_frame_req = Instant::now();
-    let mut last_rtt_ms = 0u32;
 
-    loop {
+    let read_res: Result<(), RfbError> = loop {
         tokio::select! {
+            biased;
+            maybe_cmd = cmd_rx.recv() => {
+                match maybe_cmd {
+                    Some(RfbCommand::Disconnect) | None => {
+                        let _ = wire_tx_ui.send(WireOut::Shutdown);
+                        break Ok(());
+                    }
+                    Some(cmd) => {
+                        if wire_tx_ui.send(WireOut::Command(cmd)).is_err() {
+                            break Ok(());
+                        }
+                    }
+                }
+            }
             msg_res = reader.read_u8() => {
-                let msg_type = msg_res?;
+                let msg_type = match msg_res {
+                    Ok(t) => t,
+                    Err(e) => break Err(RfbError::Io(e)),
+                };
                 match msg_type {
                     // FramebufferUpdate
                     0 => {
+                        let frame_t0 = Instant::now();
                         let _pad = reader.read_u8().await?;
                         let num_rects = reader.read_u16().await?;
                         let mut resized = false;
@@ -234,6 +392,10 @@ async fn run_session_inner(
                             let w = reader.read_u16().await?;
                             let h = reader.read_u16().await?;
                             let encoding = reader.read_i32().await?;
+
+                            if let Some(name) = encoding_label(encoding) {
+                                last_encoding_name = name;
+                            }
 
                             let stop = decoder
                                 .decode_rect(&mut reader, fb, RectHeader { x, y, w, h, encoding })
@@ -255,6 +417,8 @@ async fn run_session_inner(
                             if new_w != cur_width || new_h != cur_height {
                                 cur_width = new_w;
                                 cur_height = new_h;
+                                cur_w_atomic.store(cur_width, Ordering::Relaxed);
+                                cur_h_atomic.store(cur_height, Ordering::Relaxed);
                                 resized = true;
                             }
                             rects_in_window = rects_in_window.saturating_add(1);
@@ -263,11 +427,8 @@ async fn run_session_inner(
                             }
                         }
 
+                        last_frame_ms = frame_t0.elapsed().as_millis().min(9999) as u32;
                         frames_in_window = frames_in_window.saturating_add(1);
-                        if update_in_flight {
-                            last_rtt_ms = last_frame_req.elapsed().as_millis().min(9999) as u32;
-                            update_in_flight = false;
-                        }
 
                         if resized {
                             let _ = event_tx.send(RfbEvent::DesktopResized {
@@ -275,34 +436,28 @@ async fn run_session_inner(
                                 height: cur_height,
                             });
                             if continuous_updates {
-                                send_enable_continuous_updates(
-                                    &mut writer,
-                                    true,
-                                    cur_width as u16,
-                                    cur_height as u16,
-                                )
-                                .await?;
+                                let _ = wire_tx.send(WireOut::EnableContinuous {
+                                    enable: true,
+                                    width: cur_width as u16,
+                                    height: cur_height as u16,
+                                });
                             }
+                        }
+
+                        // Immediately ask the remote Mac for the next incremental frame
+                        // BEFORE waking the UI so network & GPU work overlap cleanly!
+                        if !continuous_updates {
+                            if observe_flag.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(250)).await;
+                            }
+                            let _ = wire_tx.send(WireOut::FbUpdateReq {
+                                incremental: true,
+                                width: cur_width as u16,
+                                height: cur_height as u16,
+                            });
                         }
 
                         let _ = event_tx.send(RfbEvent::FrameUpdated);
-
-                        if !continuous_updates {
-                            if observe_only {
-                                // Throttle observe thumbnail updates gently to save bandwidth.
-                                tokio::time::sleep(Duration::from_millis(250)).await;
-                            }
-                            last_frame_req = Instant::now();
-                            update_in_flight = true;
-                            send_fb_update_request(
-                                &mut writer,
-                                true,
-                                cur_width as u16,
-                                cur_height as u16,
-                            )
-                            .await?;
-                            writer.flush().await?;
-                        }
                     }
                     // SetColourMapEntries (skip)
                     1 => {
@@ -316,7 +471,7 @@ async fn run_session_inner(
                     2 => {
                         let _ = event_tx.send(RfbEvent::Bell);
                     }
-                    // ServerCutText (standard Latin-1/UTF-8 or ExtendedClipboard)
+                    // ServerCutText
                     3 => {
                         let mut pad = [0u8; 3];
                         reader.read_exact(&mut pad).await?;
@@ -340,117 +495,52 @@ async fn run_session_inner(
                     }
                     // EndOfContinuousUpdates
                     150 => {
-                        if !continuous_updates && !observe_only {
+                        if !continuous_updates && !observe_flag.load(Ordering::Relaxed) {
                             continuous_updates = true;
-                            send_enable_continuous_updates(
-                                &mut writer,
-                                true,
-                                cur_width as u16,
-                                cur_height as u16,
-                            )
-                            .await?;
-                            writer.flush().await?;
+                            let _ = wire_tx.send(WireOut::EnableContinuous {
+                                enable: true,
+                                width: cur_width as u16,
+                                height: cur_height as u16,
+                            });
                         }
                     }
                     other => {
                         warn!(msg_type = other, "Ignoring unknown RFB server message type");
-                        return Err(RfbError::Protocol(format!(
+                        break Err(RfbError::Protocol(format!(
                             "unknown RFB server message type {other}"
                         )));
                     }
                 }
             }
-            maybe_cmd = cmd_rx.recv() => {
-                let Some(cmd) = maybe_cmd else {
-                    // UI dropped session handle -> cleanly close connection.
-                    break;
-                };
-                let mut should_flush = true;
-                match cmd {
-                    RfbCommand::Pointer { x, y, buttons } => {
-                        if !observe_only {
-                            let mut buf = [0u8; 6];
-                            buf[0] = 5; // PointerEvent
-                            buf[1] = buttons;
-                            buf[2..4].copy_from_slice(&x.to_be_bytes());
-                            buf[4..6].copy_from_slice(&y.to_be_bytes());
-                            writer.write_all(&buf).await?;
-                        } else {
-                            should_flush = false;
-                        }
-                    }
-                    RfbCommand::Key { keysym, down } => {
-                        if !observe_only {
-                            let mut buf = [0u8; 8];
-                            buf[0] = 4; // KeyEvent
-                            buf[1] = u8::from(down);
-                            buf[4..8].copy_from_slice(&keysym.to_be_bytes());
-                            writer.write_all(&buf).await?;
-                        } else {
-                            should_flush = false;
-                        }
-                    }
-                    RfbCommand::Clipboard(text) => {
-                        if !observe_only {
-                            send_client_cut_text(&mut writer, &text).await?;
-                        } else {
-                            should_flush = false;
-                        }
-                    }
-                    RfbCommand::RequestFullRefresh => {
-                        send_fb_update_request(&mut writer, false, cur_width as u16, cur_height as u16).await?;
-                    }
-                    RfbCommand::SetQuality(q) => {
-                        if q != current_quality {
-                            current_quality = q;
-                            send_set_encodings(&mut writer, current_quality).await?;
-                            send_fb_update_request(&mut writer, false, cur_width as u16, cur_height as u16).await?;
-                        } else {
-                            should_flush = false;
-                        }
-                    }
-                    RfbCommand::SetObserveOnly(obs) => {
-                        observe_only = obs;
-                        should_flush = false;
-                    }
-                    RfbCommand::Disconnect => {
-                        let _ = writer.shutdown().await;
-                        break;
-                    }
-                }
-                if should_flush {
-                    writer.flush().await?;
-                }
-            }
             _ = stats_tick.tick() => {
-                // Adaptive quality: when on Auto, automatically switch between LAN Crisp (<15ms)
-                // and VPN Balanced (>45ms) without disturbing manual overrides.
-                if current_quality == QualityProfile::Auto && !observe_only && last_rtt_ms > 0 {
-                    let desired = if last_rtt_ms >= 45 {
-                        QualityProfile::VpnBalanced
-                    } else if last_rtt_ms <= 15 {
-                        QualityProfile::LanCrisp
-                    } else {
-                        effective_auto_quality
-                    };
-                    if desired != effective_auto_quality && desired != QualityProfile::Auto {
-                        effective_auto_quality = desired;
-                        let _ = send_set_encodings(&mut writer, desired).await;
-                        let _ = writer.flush().await;
-                    }
-                }
                 let _ = event_tx.send(RfbEvent::Stats(SessionStats {
                     fps: frames_in_window,
                     rects_per_sec: rects_in_window,
-                    rtt_ms: last_rtt_ms,
+                    frame_ms: last_frame_ms,
+                    encoding: last_encoding_name,
                 }));
                 frames_in_window = 0;
                 rects_in_window = 0;
             }
         }
-    }
+    };
 
-    Ok(())
+    let _ = wire_tx.send(WireOut::Shutdown);
+    let _ = writer_handle.await;
+    read_res
+}
+
+fn encoding_label(enc_id: i32) -> Option<&'static str> {
+    match enc_id {
+        enc::RAW => Some("Raw"),
+        enc::COPY_RECT => Some("CopyRect"),
+        enc::RRE => Some("RRE"),
+        enc::HEXTILE => Some("Hextile"),
+        enc::ZLIB => Some("Zlib"),
+        enc::TIGHT => Some("Tight"),
+        enc::ZRLE => Some("ZRLE"),
+        _ => None,
+    }
 }
 
 async fn read_rfb_string<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<String, RfbError> {
@@ -461,18 +551,18 @@ async fn read_rfb_string<R: AsyncReadExt + Unpin>(reader: &mut R) -> Result<Stri
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
-async fn send_set_pixel_format_bgrx<W: AsyncWriteExt + Unpin>(writer: &mut W) -> Result<(), RfbError> {
-    // Message 0: SetPixelFormat -> 32bpp, depth 24, little-endian, true-color, BGRX (r=16, g=8, b=0)
+async fn send_set_pixel_format_bgrx<W: AsyncWriteExt + Unpin>(
+    writer: &mut W,
+) -> Result<(), RfbError> {
     let mut buf = [0u8; 20];
     buf[0] = 0;
-    // PixelFormat (16 bytes starting at offset 4)
     buf[4] = 32; // bits-per-pixel
     buf[5] = 24; // depth
-    buf[6] = 0; // big-endian-flag = false (little-endian)
-    buf[7] = 1; // true-colour-flag = true
-    buf[8..10].copy_from_slice(&255u16.to_be_bytes()); // red-max
-    buf[10..12].copy_from_slice(&255u16.to_be_bytes()); // green-max
-    buf[12..14].copy_from_slice(&255u16.to_be_bytes()); // blue-max
+    buf[6] = 0; // little-endian
+    buf[7] = 1; // true-colour
+    buf[8..10].copy_from_slice(&255u16.to_be_bytes());
+    buf[10..12].copy_from_slice(&255u16.to_be_bytes());
+    buf[12..14].copy_from_slice(&255u16.to_be_bytes());
     buf[14] = 16; // red-shift
     buf[15] = 8; // green-shift
     buf[16] = 0; // blue-shift
@@ -483,17 +573,19 @@ async fn send_set_pixel_format_bgrx<W: AsyncWriteExt + Unpin>(writer: &mut W) ->
 async fn send_set_encodings<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     quality: QualityProfile,
+    server_is_apple: bool,
 ) -> Result<(), RfbError> {
+    // On macOS `screensharingd`, ZRLE uses slow single-threaded software zlib that frequently
+    // bottlenecks to ~1-2 FPS on 1080p/Retina displays. Preferring `CopyRect` + `Hextile` +
+    // fast `Zlib` (level 1) / `Raw` on LAN yields dramatically higher responsiveness.
     let encodings: Vec<i32> = match quality {
         QualityProfile::LanCrisp => vec![
             enc::COPY_RECT,
-            enc::ZRLE,
-            enc::ZLIB,
-            enc::TIGHT,
-            enc::HEXTILE,
             enc::RAW,
-            enc::JPEG_QUALITY_BASE + 9,
-            enc::COMPRESSION_LEVEL_BASE + 2,
+            enc::HEXTILE,
+            enc::ZLIB,
+            enc::ZRLE,
+            enc::COMPRESSION_LEVEL_BASE + 1,
             enc::RICH_CURSOR,
             enc::CURSOR_WITH_ALPHA,
             enc::DESKTOP_SIZE,
@@ -502,32 +594,52 @@ async fn send_set_encodings<W: AsyncWriteExt + Unpin>(
             enc::LAST_RECT,
             enc::EXTENDED_CLIPBOARD,
         ],
-        QualityProfile::Auto => vec![
-            enc::COPY_RECT,
-            enc::ZRLE,
-            enc::TIGHT,
-            enc::ZLIB,
-            enc::HEXTILE,
-            enc::RAW,
-            enc::JPEG_QUALITY_BASE + 7,
-            enc::COMPRESSION_LEVEL_BASE + 4,
-            enc::RICH_CURSOR,
-            enc::CURSOR_WITH_ALPHA,
-            enc::DESKTOP_SIZE,
-            enc::EXTENDED_DESKTOP_SIZE,
-            enc::CONTINUOUS_UPDATES,
-            enc::LAST_RECT,
-            enc::EXTENDED_CLIPBOARD,
-        ],
+        QualityProfile::Auto => {
+            if server_is_apple {
+                vec![
+                    enc::COPY_RECT,
+                    enc::HEXTILE,
+                    enc::ZLIB,
+                    enc::RAW,
+                    enc::ZRLE,
+                    enc::COMPRESSION_LEVEL_BASE + 1,
+                    enc::RICH_CURSOR,
+                    enc::CURSOR_WITH_ALPHA,
+                    enc::DESKTOP_SIZE,
+                    enc::EXTENDED_DESKTOP_SIZE,
+                    enc::CONTINUOUS_UPDATES,
+                    enc::LAST_RECT,
+                    enc::EXTENDED_CLIPBOARD,
+                ]
+            } else {
+                vec![
+                    enc::COPY_RECT,
+                    enc::TIGHT,
+                    enc::ZRLE,
+                    enc::ZLIB,
+                    enc::HEXTILE,
+                    enc::RAW,
+                    enc::JPEG_QUALITY_BASE + 7,
+                    enc::COMPRESSION_LEVEL_BASE + 2,
+                    enc::RICH_CURSOR,
+                    enc::CURSOR_WITH_ALPHA,
+                    enc::DESKTOP_SIZE,
+                    enc::EXTENDED_DESKTOP_SIZE,
+                    enc::CONTINUOUS_UPDATES,
+                    enc::LAST_RECT,
+                    enc::EXTENDED_CLIPBOARD,
+                ]
+            }
+        }
         QualityProfile::VpnBalanced => vec![
             enc::COPY_RECT,
             enc::TIGHT,
-            enc::ZRLE,
             enc::ZLIB,
             enc::HEXTILE,
+            enc::ZRLE,
             enc::RAW,
             enc::JPEG_QUALITY_BASE + 5,
-            enc::COMPRESSION_LEVEL_BASE + 6,
+            enc::COMPRESSION_LEVEL_BASE + 2,
             enc::RICH_CURSOR,
             enc::CURSOR_WITH_ALPHA,
             enc::DESKTOP_SIZE,
@@ -541,9 +653,10 @@ async fn send_set_encodings<W: AsyncWriteExt + Unpin>(
             enc::TIGHT,
             enc::ZRLE,
             enc::ZLIB,
+            enc::HEXTILE,
             enc::RAW,
             enc::JPEG_QUALITY_BASE + 2,
-            enc::COMPRESSION_LEVEL_BASE + 9,
+            enc::COMPRESSION_LEVEL_BASE + 6,
             enc::RICH_CURSOR,
             enc::DESKTOP_SIZE,
             enc::EXTENDED_DESKTOP_SIZE,
@@ -569,7 +682,7 @@ async fn send_fb_update_request<W: AsyncWriteExt + Unpin>(
     height: u16,
 ) -> Result<(), RfbError> {
     let mut buf = [0u8; 10];
-    buf[0] = 3; // FramebufferUpdateRequest
+    buf[0] = 3;
     buf[1] = u8::from(incremental);
     buf[2..4].copy_from_slice(&0u16.to_be_bytes());
     buf[4..6].copy_from_slice(&0u16.to_be_bytes());
@@ -586,7 +699,7 @@ async fn send_enable_continuous_updates<W: AsyncWriteExt + Unpin>(
     height: u16,
 ) -> Result<(), RfbError> {
     let mut buf = [0u8; 10];
-    buf[0] = 150; // EnableContinuousUpdates
+    buf[0] = 150;
     buf[1] = u8::from(enable);
     buf[2..4].copy_from_slice(&0u16.to_be_bytes());
     buf[4..6].copy_from_slice(&0u16.to_be_bytes());
@@ -600,8 +713,6 @@ async fn send_client_cut_text<W: AsyncWriteExt + Unpin>(
     writer: &mut W,
     text: &str,
 ) -> Result<(), RfbError> {
-    // Classic RFB ClientCutText uses ISO-8859-1; macOS screensharingd accepts Latin-1 directly
-    // (preserving Swedish `åäöÅÄÖ` cleanly!).
     let mut encoded = Vec::with_capacity(text.len());
     for ch in text.chars() {
         let cp = ch as u32;
@@ -612,7 +723,7 @@ async fn send_client_cut_text<W: AsyncWriteExt + Unpin>(
         }
     }
     let mut header = [0u8; 8];
-    header[0] = 6; // ClientCutText
+    header[0] = 6;
     header[4..8].copy_from_slice(&(encoded.len() as u32).to_be_bytes());
     writer.write_all(&header).await?;
     writer.write_all(&encoded).await?;
@@ -623,7 +734,6 @@ fn decode_cut_text(bytes: &[u8]) -> String {
     if let Ok(utf8) = std::str::from_utf8(bytes) {
         utf8.to_string()
     } else {
-        // Fallback: ISO-8859-1 (Latin-1) byte-to-char mapping.
         bytes.iter().map(|&b| b as char).collect()
     }
 }

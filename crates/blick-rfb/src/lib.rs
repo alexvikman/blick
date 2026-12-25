@@ -10,6 +10,7 @@ pub mod framebuffer;
 pub mod keysym;
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -134,11 +135,23 @@ pub enum RfbCommand {
 }
 
 /// Periodic performance counters emitted by an active RFB session.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy)]
 pub struct SessionStats {
     pub fps: u32,
     pub rects_per_sec: u32,
-    pub rtt_ms: u32,
+    pub frame_ms: u32,
+    pub encoding: &'static str,
+}
+
+impl Default for SessionStats {
+    fn default() -> Self {
+        Self {
+            fps: 0,
+            rects_per_sec: 0,
+            frame_ms: 0,
+            encoding: "Init",
+        }
+    }
 }
 
 /// Events pushed from the background RFB I/O task to the UI.
@@ -167,13 +180,19 @@ pub enum RfbEvent {
 /// Handle to a running background RFB session.
 pub struct RfbSession {
     fb: Arc<Mutex<Framebuffer>>,
+    fb_gen: Arc<AtomicU64>,
     cmd_tx: mpsc::UnboundedSender<RfbCommand>,
 }
 
 impl RfbSession {
     /// Spawn a new RFB / ARD session on the shared background Tokio runtime.
     pub fn connect(config: ConnectionConfig) -> (Self, mpsc::UnboundedReceiver<RfbEvent>) {
-        let fb = Arc::new(Mutex::new(Framebuffer::new(1, 1)));
+        let fb_gen = Arc::new(AtomicU64::new(0));
+        let fb = Arc::new(Mutex::new(Framebuffer::with_shared_gen(
+            1,
+            1,
+            Arc::clone(&fb_gen),
+        )));
         let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
         let (event_tx, event_rx) = mpsc::unbounded_channel();
 
@@ -182,7 +201,12 @@ impl RfbSession {
             client::run_session(config, fb_bg, cmd_rx, event_tx).await;
         });
 
-        (Self { fb, cmd_tx }, event_rx)
+        (Self { fb, fb_gen, cmd_tx }, event_rx)
+    }
+
+    /// Lock-free generation counter bumped whenever the framebuffer or cursor changes.
+    pub fn generation(&self) -> u64 {
+        self.fb_gen.load(Ordering::Acquire)
     }
 
     /// Pull all dirty tiles and cursor updates since the previous call.

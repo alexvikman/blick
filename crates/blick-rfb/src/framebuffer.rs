@@ -1,9 +1,10 @@
 //! BGRA8888 framebuffer with 256x256 dirty-tile tracking for incremental GPU uploads.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Tile edge length in pixels for incremental GPU texture uploads.
-pub const TILE_SIZE: u32 = 256;
+pub const TILE_SIZE: u32 = 128;
 
 /// Maximum framebuffer dimension accepted from a remote server (16K guard).
 pub const MAX_FB_DIMENSION: u32 = 16_384;
@@ -68,6 +69,7 @@ pub struct Framebuffer {
     tiles_y: u32,
     dirty_tiles: Vec<bool>,
     generation: u64,
+    shared_gen: Arc<AtomicU64>,
     last_pulled_width: u32,
     last_pulled_height: u32,
     cursor: Option<RemoteCursor>,
@@ -77,6 +79,10 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     pub fn new(width: u32, height: u32) -> Self {
+        Self::with_shared_gen(width, height, Arc::new(AtomicU64::new(0)))
+    }
+
+    pub fn with_shared_gen(width: u32, height: u32, shared_gen: Arc<AtomicU64>) -> Self {
         let mut fb = Self {
             width: 0,
             height: 0,
@@ -85,6 +91,7 @@ impl Framebuffer {
             tiles_y: 0,
             dirty_tiles: Vec::new(),
             generation: 0,
+            shared_gen,
             last_pulled_width: 0,
             last_pulled_height: 0,
             cursor: None,
@@ -93,6 +100,11 @@ impl Framebuffer {
         };
         fb.resize(width, height);
         fb
+    }
+
+    fn bump_gen(&mut self) {
+        self.generation = self.generation.wrapping_add(1);
+        self.shared_gen.store(self.generation, Ordering::Release);
     }
 
     pub fn width(&self) -> u32 {
@@ -137,7 +149,7 @@ impl Framebuffer {
         self.tiles_x = w.div_ceil(TILE_SIZE);
         self.tiles_y = h.div_ceil(TILE_SIZE);
         self.dirty_tiles = vec![true; (self.tiles_x * self.tiles_y) as usize];
-        self.generation = self.generation.wrapping_add(1);
+        self.bump_gen();
     }
 
     /// Mark all tiles overlapping the given pixel rectangle as dirty.
@@ -161,17 +173,17 @@ impl Framebuffer {
                 self.dirty_tiles[row_off + tx as usize] = true;
             }
         }
-        self.generation = self.generation.wrapping_add(1);
+        self.bump_gen();
     }
 
     /// Force every tile to be re-uploaded on the next pull (e.g. after switching windows/tabs).
     pub fn mark_all_dirty(&mut self) {
         self.dirty_tiles.fill(true);
-        self.generation = self.generation.wrapping_add(1);
+        self.bump_gen();
     }
 
-    /// Fill a rectangle with a single opaque BGRA pixel `[b, g, r, 0xff]`.
-    pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, bgra: [u8; 4]) {
+    /// Fill a rectangle with a single opaque BGRA pixel without marking dirty (caller marks dirty once).
+    pub fn fill_rect_nodirty(&mut self, x: u32, y: u32, w: u32, h: u32, bgra: [u8; 4]) {
         if w == 0 || h == 0 || x >= self.width || y >= self.height {
             return;
         }
@@ -186,7 +198,42 @@ impl Framebuffer {
                 *px = pixel;
             }
         }
+    }
+
+    /// Fill a rectangle with a single opaque BGRA pixel `[b, g, r, 0xff]`.
+    pub fn fill_rect(&mut self, x: u32, y: u32, w: u32, h: u32, bgra: [u8; 4]) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cw = w.min(self.width - x);
+        let ch = h.min(self.height - y);
+        self.fill_rect_nodirty(x, y, cw, ch, bgra);
         self.mark_dirty(x, y, cw, ch);
+    }
+
+    /// Blit tightly-packed BGRX/BGRA rows without marking dirty (caller marks dirty once).
+    pub fn blit_bgrx_nodirty(&mut self, x: u32, y: u32, w: u32, h: u32, src: &[u8]) {
+        if w == 0 || h == 0 || x >= self.width || y >= self.height {
+            return;
+        }
+        let cw = w.min(self.width - x) as usize;
+        let ch = h.min(self.height - y) as usize;
+        let src_stride = (w as usize) * 4;
+        let dst_stride = (self.width as usize) * 4;
+
+        for row in 0..ch {
+            let s_off = row * src_stride;
+            let d_off = (y as usize + row) * dst_stride + (x as usize) * 4;
+            if s_off + cw * 4 > src.len() {
+                break;
+            }
+            let s_row = &src[s_off..s_off + cw * 4];
+            let d_row = &mut self.pixels[d_off..d_off + cw * 4];
+            d_row.copy_from_slice(s_row);
+            for px in d_row.as_chunks_mut::<4>().0 {
+                px[3] = 0xff;
+            }
+        }
     }
 
     /// Write a single opaque BGRA pixel without immediately marking dirty (caller calls `mark_dirty`).
@@ -301,7 +348,7 @@ impl Framebuffer {
                 generation: self.cursor_generation,
             });
         }
-        self.generation = self.generation.wrapping_add(1);
+        self.bump_gen();
     }
 
     pub fn cursor(&self) -> Option<RemoteCursor> {
@@ -410,8 +457,8 @@ mod tests {
 
     #[test]
     fn dirty_tile_tracking_only_emits_touched_tiles() {
-        let mut fb = Framebuffer::new(600, 400);
-        // Initial pull drains all 3x2 = 6 tiles.
+        let mut fb = Framebuffer::new(300, 200);
+        // Initial pull drains all 3x2 = 6 tiles (128px tiles).
         let initial = fb.pull_delta();
         assert!(initial.resized);
         assert_eq!(initial.tiles_x, 3);
@@ -423,13 +470,13 @@ mod tests {
         assert!(!clean.resized);
         assert!(clean.dirty_tiles.is_empty());
 
-        // Touch only tile (1, 0) at x=300, y=20.
-        fb.fill_rect(300, 20, 10, 10, [10, 20, 30, 255]);
+        // Touch only tile (1, 0) at x=150, y=20.
+        fb.fill_rect(150, 20, 10, 10, [10, 20, 30, 255]);
         let delta = fb.pull_delta();
         assert_eq!(delta.dirty_tiles.len(), 1);
         assert_eq!(delta.dirty_tiles[0].tile_x, 1);
         assert_eq!(delta.dirty_tiles[0].tile_y, 0);
-        assert_eq!(fb.pixel_at(300, 20), [10, 20, 30, 255]);
+        assert_eq!(fb.pixel_at(150, 20), [10, 20, 30, 255]);
     }
 
     #[test]

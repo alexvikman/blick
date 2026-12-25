@@ -210,10 +210,33 @@ impl DecoderState {
         rw: u32,
         rh: u32,
     ) -> Result<(), RfbError> {
+        enum TileOp {
+            Raw {
+                tx: u32,
+                ty: u32,
+                tw: u32,
+                th: u32,
+                offset: usize,
+                len: usize,
+            },
+            Solid {
+                tx: u32,
+                ty: u32,
+                tw: u32,
+                th: u32,
+                bg: [u8; 4],
+                sub_start: usize,
+                sub_len: usize,
+            },
+        }
+
         let mut bg = [0u8; 4];
         let mut fg = [0u8; 4];
-        let mut subrects = Vec::new();
+        let mut raw_buf: Vec<u8> = Vec::new();
+        let mut all_subrects: Vec<([u8; 4], u32, u32, u32, u32)> = Vec::new();
+        let mut ops: Vec<TileOp> = Vec::new();
 
+        // 1. Read the entire Hextile rectangle from the network with ZERO locks held.
         let mut ty = 0u32;
         while ty < rh {
             let th = 16u32.min(rh - ty);
@@ -224,9 +247,17 @@ impl DecoderState {
 
                 if (sub & 0x01) != 0 {
                     let len = (tw as usize) * (th as usize) * 4;
-                    self.scratch_in.resize(len, 0);
-                    reader.read_exact(&mut self.scratch_in).await?;
-                    fb.lock().blit_bgrx(rx + tx, ry + ty, tw, th, &self.scratch_in);
+                    let offset = raw_buf.len();
+                    raw_buf.resize(offset + len, 0);
+                    reader.read_exact(&mut raw_buf[offset..offset + len]).await?;
+                    ops.push(TileOp::Raw {
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        offset,
+                        len,
+                    });
                 } else {
                     if (sub & 0x02) != 0 {
                         reader.read_exact(&mut bg).await?;
@@ -234,7 +265,7 @@ impl DecoderState {
                     if (sub & 0x04) != 0 {
                         reader.read_exact(&mut fg).await?;
                     }
-                    subrects.clear();
+                    let sub_start = all_subrects.len();
                     if (sub & 0x08) != 0 {
                         let count = reader.read_u8().await?;
                         let coloured = (sub & 0x10) != 0;
@@ -252,19 +283,62 @@ impl DecoderState {
                             let sy = (xy & 0x0f) as u32;
                             let sw = ((wh >> 4) as u32) + 1;
                             let sh = ((wh & 0x0f) as u32) + 1;
-                            subrects.push((color, sx, sy, sw, sh));
+                            all_subrects.push((color, sx, sy, sw, sh));
                         }
                     }
-                    let mut guard = fb.lock();
-                    guard.fill_rect(rx + tx, ry + ty, tw, th, bg);
-                    for &(color, sx, sy, sw, sh) in &subrects {
-                        guard.fill_rect(rx + tx + sx, ry + ty + sy, sw, sh, color);
-                    }
+                    let sub_len = all_subrects.len() - sub_start;
+                    ops.push(TileOp::Solid {
+                        tx,
+                        ty,
+                        tw,
+                        th,
+                        bg,
+                        sub_start,
+                        sub_len,
+                    });
                 }
                 tx += 16;
             }
             ty += 16;
         }
+
+        // 2. Acquire the framebuffer lock ONCE for the entire Hextile rectangle.
+        let mut guard = fb.lock();
+        for op in ops {
+            match op {
+                TileOp::Raw {
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    offset,
+                    len,
+                } => {
+                    guard.blit_bgrx_nodirty(
+                        rx + tx,
+                        ry + ty,
+                        tw,
+                        th,
+                        &raw_buf[offset..offset + len],
+                    );
+                }
+                TileOp::Solid {
+                    tx,
+                    ty,
+                    tw,
+                    th,
+                    bg,
+                    sub_start,
+                    sub_len,
+                } => {
+                    guard.fill_rect_nodirty(rx + tx, ry + ty, tw, th, bg);
+                    for &(color, sx, sy, sw, sh) in &all_subrects[sub_start..sub_start + sub_len] {
+                        guard.fill_rect_nodirty(rx + tx + sx, ry + ty + sy, sw, sh, color);
+                    }
+                }
+            }
+        }
+        guard.mark_dirty(rx, ry, rw, rh);
         Ok(())
     }
 

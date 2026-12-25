@@ -14,7 +14,7 @@ use blick_vault::{
 };
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Subscription, Task,
-    Window, div, prelude::*, px,
+    Window, WindowControlArea, div, prelude::*, px,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -999,8 +999,12 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
+            .on_mouse_down(MouseButton::Left, |event, window, _| {
+                if event.click_count >= 2 {
+                    window.titlebar_double_click();
+                } else {
+                    window.start_window_move();
+                }
             })
             .when(!self.is_standalone_window, |el| {
                 el.child(
@@ -1120,9 +1124,20 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_to_tab(ActiveTab::Session(id), window, cx);
                     }))
-                    .child(div().w(px(6.0)).h(px(6.0)).rounded_full().bg(dot_color))
                     .child(
                         div()
+                            .w(px(6.0))
+                            .h(px(6.0))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(dot_color),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(190.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
                             .text_size(px(12.0))
                             .text_color(if active {
                                 theme.text_primary
@@ -1178,7 +1193,21 @@ impl Workspace {
                         .child("Settings"),
                 )
             })
-            .child(div().flex_1())
+            .child(
+                div()
+                    .id("titlebar-drag-spacer")
+                    .flex_1()
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .on_mouse_down(MouseButton::Left, |event, window, cx| {
+                        if event.click_count >= 2 {
+                            window.titlebar_double_click();
+                        } else {
+                            window.start_window_move();
+                        }
+                        cx.stop_propagation();
+                    }),
+            )
             .child(
                 div()
                     .flex()
@@ -1243,8 +1272,10 @@ impl Workspace {
         let exists = self.vault.exists();
 
         div()
-            .w(px(248.0))
+            .w(px(252.0))
+            .flex_shrink_0()
             .h_full()
+            .overflow_hidden()
             .bg(theme.chrome_bg)
             .border_r_1()
             .border_color(theme.border_subtle)
@@ -1333,7 +1364,10 @@ impl Workspace {
 
                         div()
                             .id(("sb-host", id_u64))
-                            .px(px(8.0))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px(px(9.0))
                             .py(px(7.0))
                             .rounded(px(7.0))
                             .bg(theme.card_bg)
@@ -1345,13 +1379,20 @@ impl Workspace {
                             .hover(|s| s.bg(theme.card_hover_bg).border_color(theme.border))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
                                             .id(("sb-conn", id_u64))
                                             .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .cursor_pointer()
                                             .text_size(px(12.0))
                                             .text_color(theme.text_primary)
@@ -1365,6 +1406,7 @@ impl Workspace {
                                     .child(
                                         div()
                                             .id(("sb-edit", id_u64))
+                                            .flex_shrink_0()
                                             .px(px(5.0))
                                             .rounded(px(4.0))
                                             .text_size(px(10.0))
@@ -1383,11 +1425,19 @@ impl Workspace {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(6.0))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .text_size(px(10.0))
                                             .text_color(theme.text_muted)
                                             .child(SharedString::from(host.hostname.clone())),
@@ -1396,6 +1446,7 @@ impl Workspace {
                                         el.child(
                                             div()
                                                 .id(("sb-vpn", id_u64))
+                                                .flex_shrink_0()
                                                 .px(px(5.0))
                                                 .py(px(1.0))
                                                 .rounded(px(4.0))
@@ -1453,15 +1504,18 @@ impl Workspace {
                         let port = mac.port;
                         div()
                             .id(("sb-bonjour", idx))
-                            .px(px(8.0))
-                            .py(px(6.0))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .px(px(9.0))
+                            .py(px(7.0))
                             .rounded(px(7.0))
                             .bg(theme.card_bg)
                             .border_1()
                             .border_color(theme.border_subtle)
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(3.0))
                             .cursor_pointer()
                             .hover(|s| s.bg(theme.card_hover_bg).border_color(theme.border))
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -1469,18 +1523,26 @@ impl Workspace {
                             }))
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
+                                    .gap(px(7.0))
                                     .child(
                                         div()
                                             .w(px(6.0))
                                             .h(px(6.0))
+                                            .flex_shrink_0()
                                             .rounded_full()
                                             .bg(theme.status_connected),
                                     )
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
                                             .text_size(px(12.0))
                                             .text_color(theme.text_primary)
                                             .child(SharedString::from(mac.name)),
@@ -1488,6 +1550,11 @@ impl Workspace {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .truncate()
                                     .text_size(px(10.0))
                                     .text_color(theme.text_muted)
                                     .child(SharedString::from(format!(
