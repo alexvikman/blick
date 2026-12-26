@@ -144,8 +144,18 @@ pub struct ScreenView {
     mouse_buttons: u8,
     hover_pos: Option<Point<Pixels>>,
     last_pointer_sent: Instant,
+    last_local_modifiers: ModifierState,
     remote_modifiers: ModifierState,
     last_remote_clipboard: Option<String>,
+    win_hook_owner_id: u64,
+    win_hook_tx: tokio::sync::mpsc::UnboundedSender<bool>,
+    _win_hook_task: Option<Task<()>>,
+}
+
+impl Drop for ScreenView {
+    fn drop(&mut self) {
+        crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
+    }
 }
 
 impl EventEmitter<ScreenViewEvent> for ScreenView {}
@@ -195,11 +205,40 @@ impl ScreenView {
         let quality = config.quality;
         let observe_only = config.observe_only;
 
-        // Release any held remote modifiers if this view loses focus.
+        // Release any held remote modifiers and disable Windows Win-key capture on blur.
         let _blur_sub = cx.on_blur(&focus_handle, window, |this, _window, _cx| {
+            crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
             this.release_all_modifiers();
         });
         _blur_sub.detach();
+
+        let _focus_sub = cx.on_focus(&focus_handle, window, |this, window, _cx| {
+            this.sync_windows_key_hook(window);
+        });
+        _focus_sub.detach();
+
+        let win_hook_owner_id = crate::windows_keyboard_hook::next_owner_id();
+        let (win_hook_tx, mut win_hook_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+        let win_hook_task = if cfg!(target_os = "windows") {
+            Some(cx.spawn(async move |weak, cx| {
+                while let Some(win_down) = win_hook_rx.recv().await {
+                    let keep = cx.update(|cx| {
+                        let Some(entity) = weak.upgrade() else {
+                            return false;
+                        };
+                        entity.update(cx, |this, _cx| {
+                            this.apply_windows_hook_super(win_down);
+                        });
+                        true
+                    });
+                    if !keep {
+                        break;
+                    }
+                }
+            }))
+        } else {
+            None
+        };
 
         let mut view = Self {
             config,
@@ -249,8 +288,12 @@ impl ScreenView {
             mouse_buttons: 0,
             hover_pos: None,
             last_pointer_sent: Instant::now() - Duration::from_secs(1),
+            last_local_modifiers: ModifierState::default(),
             remote_modifiers: ModifierState::default(),
             last_remote_clipboard: None,
+            win_hook_owner_id,
+            win_hook_tx,
+            _win_hook_task: win_hook_task,
         };
         view.start_connection(cx);
         view
@@ -486,6 +529,7 @@ impl ScreenView {
 
     /// Disconnect the active RFB session and any encrypted SSH tunnel cleanly.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
         self.release_all_modifiers();
         if let Some(session) = self.session.take() {
             session.disconnect();
@@ -734,13 +778,31 @@ impl ScreenView {
         Some((rx, ry))
     }
 
-    fn sync_modifiers(&mut self, raw: gpui::Modifiers) {
-        let local = ModifierState {
-            shift: raw.shift,
-            control: raw.control,
-            alt: raw.alt,
-            super_key: raw.platform,
-        };
+    fn sync_windows_key_hook(&self, window: &Window) {
+        let should_capture = cfg!(target_os = "windows")
+            && !self.observe_only
+            && self.session.is_some()
+            && self.state == ConnectionState::Connected
+            && (self.keyboard_capture || window.is_fullscreen())
+            && self.focus_handle.is_focused(window);
+        if should_capture {
+            crate::windows_keyboard_hook::activate(self.win_hook_owner_id, self.win_hook_tx.clone());
+        } else {
+            crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
+        }
+    }
+
+    fn apply_windows_hook_super(&mut self, win_down: bool) {
+        if self.observe_only || self.session.is_none() {
+            return;
+        }
+        let mut local = self.last_local_modifiers;
+        local.super_key = win_down;
+        self.sync_local_modifiers(local);
+    }
+
+    fn sync_local_modifiers(&mut self, local: ModifierState) {
+        self.last_local_modifiers = local;
         let mapped = local.map_for_remote_mac(
             cfg!(target_os = "windows"),
             self.windows_modifier_map == WindowsModifierMap::CtrlToCommand,
@@ -753,6 +815,16 @@ impl ScreenView {
         self.remote_modifiers = mapped;
     }
 
+    fn sync_modifiers(&mut self, raw: gpui::Modifiers) {
+        let local = ModifierState {
+            shift: raw.shift,
+            control: raw.control,
+            alt: raw.alt,
+            super_key: raw.platform || crate::windows_keyboard_hook::is_win_held(),
+        };
+        self.sync_local_modifiers(local);
+    }
+
     fn release_all_modifiers(&mut self) {
         if let Some(ref session) = self.session {
             for (ks, down) in
@@ -761,6 +833,7 @@ impl ScreenView {
                 session.send_key(ks, down);
             }
         }
+        self.last_local_modifiers = ModifierState::default();
         self.remote_modifiers = ModifierState::default();
     }
 
@@ -903,12 +976,13 @@ impl ScreenView {
         }
 
         // Sync local clipboard right before forwarding a Paste chord (`Cmd+V` / Windows `Ctrl+V`).
+        let effective_platform = mods.platform || crate::windows_keyboard_hook::is_win_held();
         let is_paste = if cfg!(target_os = "windows")
             && self.windows_modifier_map == WindowsModifierMap::CtrlToCommand
         {
             mods.control && key == "v"
         } else {
-            mods.platform && key == "v"
+            effective_platform && key == "v"
         };
         if self.sync_clipboard && is_paste {
             self.sync_local_clipboard_to_remote(cx);
@@ -921,12 +995,12 @@ impl ScreenView {
                 session.send_key(ks, true);
             }
             // Log shortcut chords (with Cmd/Ctrl/Alt) so we can verify exact routing without logging typed text.
-            if mods.platform || mods.control || mods.alt {
+            if effective_platform || mods.control || mods.alt {
                 session.profiler().input(
                     "key_down",
                     format!(
                         "cmd={} ctrl={} alt={} shift={} key={} ks={:?}",
-                        mods.platform, mods.control, mods.alt, mods.shift, key, mapped
+                        effective_platform, mods.control, mods.alt, mods.shift, key, mapped
                     ),
                     effective_capture,
                     mapped.is_some(),
@@ -954,13 +1028,16 @@ impl ScreenView {
     fn on_modifiers_changed(
         &mut self,
         event: &ModifiersChangedEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
         if self.observe_only || self.session.is_none() {
             return;
         }
         self.sync_modifiers(event.modifiers);
+        if self.keyboard_capture || window.is_fullscreen() {
+            cx.stop_propagation();
+        }
     }
 
     fn render_fullscreen_hud(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1220,6 +1297,7 @@ impl ScreenView {
 
 impl Render for ScreenView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_windows_key_hook(window);
         let entity = cx.entity().clone();
         let overlay = self.render_status_overlay(cx);
         let is_fullscreen = window.is_fullscreen();
@@ -1657,9 +1735,12 @@ impl Element for ScreenCanvasElement {
 
             #[cfg(not(target_os = "macos"))]
             {
-                if let Some(ref session) = view.session {
+                if view.received_first_frame
+                    && let Some(ref session) = view.session
+                {
                     let cur_gen = session.generation();
                     if cur_gen != view.last_pulled_gen {
+                        let t_upload = Instant::now();
                         view.last_pulled_gen = cur_gen;
                         let delta = session.pull_delta();
                         if delta.resized {
@@ -1691,9 +1772,10 @@ impl Element for ScreenCanvasElement {
                             }
                         }
 
+                        let upload_us = t_upload.elapsed().as_micros() as u64;
                         session.profiler().frame_presented(
                             cur_gen,
-                            0,
+                            upload_us,
                             delta.fb_width,
                             delta.fb_height,
                             delta.fb_width,

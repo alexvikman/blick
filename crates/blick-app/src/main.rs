@@ -18,6 +18,7 @@ mod theme;
 mod updater;
 mod url_handler;
 mod vault_modal;
+mod windows_keyboard_hook;
 mod workspace;
 
 use blick_net::SshConnectConfig;

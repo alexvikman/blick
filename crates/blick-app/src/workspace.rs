@@ -1244,24 +1244,36 @@ impl Workspace {
             _ => None,
         };
 
+        let right_inset = if cfg!(target_os = "windows") {
+            px(0.0)
+        } else {
+            px(12.0)
+        };
+
         div()
             .id("titlebar")
             .w_full()
             .h(px(theme.titlebar_height))
             .pl(mac_inset)
-            .pr(px(12.0))
+            .pr(right_inset)
             .bg(theme.chrome_bg)
             .border_b_1()
             .border_color(theme.border_subtle)
             .flex()
             .items_center()
             .gap(px(6.0))
-            .on_mouse_down(MouseButton::Left, |event, window, _| {
-                if event.click_count >= 2 {
-                    window.titlebar_double_click();
-                } else {
-                    window.start_window_move();
-                }
+            .window_control_area(WindowControlArea::Drag)
+            // On macOS, drive native window drag & double-click zoom explicitly.
+            // On Windows, omit `on_mouse_down` so `WM_NCHITTEST` (`HTCAPTION`) falls through
+            // to `DefWindowProcW` for native drag, Aero Snap, and double-click maximize/restore.
+            .when(cfg!(target_os = "macos"), |el| {
+                el.on_mouse_down(MouseButton::Left, |event, window, _| {
+                    if event.click_count >= 2 {
+                        window.titlebar_double_click();
+                    } else {
+                        window.start_window_move();
+                    }
+                })
             })
             .when(!self.is_standalone_window, |el| {
                 el.child(
@@ -1456,13 +1468,15 @@ impl Workspace {
                     .flex_1()
                     .h_full()
                     .window_control_area(WindowControlArea::Drag)
-                    .on_mouse_down(MouseButton::Left, |event, window, cx| {
-                        if event.click_count >= 2 {
-                            window.titlebar_double_click();
-                        } else {
-                            window.start_window_move();
-                        }
-                        cx.stop_propagation();
+                    .when(cfg!(target_os = "macos"), |el| {
+                        el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+                            if event.click_count >= 2 {
+                                window.titlebar_double_click();
+                            } else {
+                                window.start_window_move();
+                            }
+                            cx.stop_propagation();
+                        })
                     }),
             )
             .child(
@@ -1471,6 +1485,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
+                    .when(cfg!(target_os = "windows"), |el| el.mr(px(4.0)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when_some(active_session.zip(active_snap), |el, (sv, snap)| {
                         let sv_vd = sv.clone();
@@ -1654,6 +1669,11 @@ impl Workspace {
                             .child(if in_session { "+" } else { "+ Connect" }),
                     ),
             )
+            // Native Windows caption controls (Min / Max+Snap / Close) routed via WM_NCHITTEST
+            // so GPUI's Windows backend handles minimize, maximize/restore, Snap Layouts, and close.
+            .when(cfg!(target_os = "windows"), |el| {
+                el.child(render_windows_caption_controls(theme))
+            })
     }
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2684,6 +2704,58 @@ where
         .hover(|s| s.bg(theme.card_hover_bg).text_color(theme.text_primary))
         .on_click(on_click)
         .child(label.into())
+}
+
+fn render_windows_caption_controls(theme: &Theme) -> impl IntoElement {
+    let close_hover_bg = gpui::rgb(0xe81123);
+    let close_hover_fg = gpui::rgb(0xffffff);
+    div()
+        .flex_shrink_0()
+        .h_full()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .id("win-btn-min")
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                .window_control_area(WindowControlArea::Min)
+                .child("─"),
+        )
+        .child(
+            div()
+                .id("win-btn-max")
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(theme.text_secondary)
+                .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                .window_control_area(WindowControlArea::Max)
+                .child("□"),
+        )
+        .child(
+            div()
+                .id("win-btn-close")
+                .w(px(44.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(14.0))
+                .text_color(theme.text_secondary)
+                .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
+                .window_control_area(WindowControlArea::Close)
+                .child("×"),
+        )
 }
 
 fn map_quality_preset(preset: QualityPreset) -> QualityProfile {
