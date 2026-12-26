@@ -2,8 +2,8 @@
 
 use blick_vault::{DisplayMode, HostIcon, MacHost};
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
-    prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, MouseDownEvent,
+    SharedString, Window, div, prelude::*, px,
 };
 use uuid::Uuid;
 
@@ -153,7 +153,8 @@ impl HostEditorModal {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let hostname = self.hostname.text().trim();
+        let hostname_raw = self.hostname.text();
+        let hostname = hostname_raw.trim();
         if hostname.is_empty() {
             self.error = Some("Enter a primary LAN hostname or IP address.".to_string());
             self.active = Field::Hostname;
@@ -169,11 +170,13 @@ impl HostEditorModal {
                 return;
             }
         };
+        let name_raw = self.name.text();
         let name = {
-            let n = self.name.text().trim();
+            let n = name_raw.trim();
             if n.is_empty() { hostname } else { n }
         };
-        let mac_trimmed = self.mac_address.text().trim();
+        let mac_raw = self.mac_address.text();
+        let mac_trimmed = mac_raw.trim();
         if !mac_trimmed.is_empty() && blick_net::parse_mac_address(mac_trimmed).is_err() {
             self.error =
                 Some("MAC address must be 6 hex pairs (e.g. aa:bb:cc:dd:ee:ff).".to_string());
@@ -192,21 +195,22 @@ impl HostEditorModal {
             }
         };
 
-        let mut host = MacHost::new(name, hostname, port, opt(self.username.text()));
+        let mut host = MacHost::new(name, hostname, port, opt(&self.username.text()));
         if let Some(id) = self.existing_id {
             host.id = id;
         }
         host.icon = Some(self.icon);
-        host.vpn_hostname = opt(self.vpn_hostname.text());
-        host.password = if self.password.text().is_empty() {
+        host.vpn_hostname = opt(&self.vpn_hostname.text());
+        let password_val = self.password.text();
+        host.password = if password_val.is_empty() {
             None
         } else {
-            Some(self.password.text().to_string())
+            Some(password_val)
         };
         host.mac_address = opt(mac_trimmed);
         host.use_ssh_tunnel = self.use_ssh_tunnel;
-        host.ssh_host = opt(self.ssh_host.text());
-        host.ssh_username = opt(self.ssh_user.text());
+        host.ssh_host = opt(&self.ssh_host.text());
+        host.ssh_username = opt(&self.ssh_user.text());
         host.pinned_observe = self.pinned_observe;
         host.ask_for_permission = self.ask_for_permission;
         host.rsa_host_fingerprint = self.rsa_host_fingerprint.clone();
@@ -260,7 +264,8 @@ impl Render for HostEditorModal {
         let theme = &self.theme;
         let is_edit = self.existing_id.is_some();
         let title = if is_edit {
-            let n = self.name.text().trim();
+            let name_raw = self.name.text();
+            let n = name_raw.trim();
             if n.is_empty() {
                 "Edit Mac".to_string()
             } else {
@@ -280,7 +285,10 @@ impl Render for HostEditorModal {
             .justify_center()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(HostEditorEvent::Cancel)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(HostEditorEvent::Cancel)),
+            )
             .child(
                 div()
                     .id("host-editor-card")
@@ -295,7 +303,7 @@ impl Render for HostEditorModal {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
                         div()
@@ -875,11 +883,11 @@ fn labeled_field<E, F>(
     label: &'static str,
     input: E,
     theme: &Theme,
-    on_click: F,
+    on_mouse_down: F,
 ) -> impl IntoElement
 where
     E: IntoElement,
-    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+    F: Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 {
     div()
         .id(id)
@@ -887,7 +895,7 @@ where
         .flex()
         .flex_col()
         .gap(px(4.0))
-        .on_click(on_click)
+        .on_mouse_down(MouseButton::Left, on_mouse_down)
         .child(
             div()
                 .text_size(px(11.0))

@@ -568,8 +568,8 @@ impl Workspace {
                 div()
                     .id(("rail-session", id.as_u128() as u64))
                     .relative()
-                    .w(px(64.0))
-                    .px(px(4.0))
+                    .w(px(66.0))
+                    .px(px(3.0))
                     .py(px(6.0))
                     .rounded(px(10.0))
                     .bg(if active {
@@ -596,7 +596,7 @@ impl Workspace {
                         el.child(
                             div()
                                 .absolute()
-                                .left(px(-6.0))
+                                .left(px(-5.0))
                                 .top(px(10.0))
                                 .bottom(px(10.0))
                                 .w(px(3.0))
@@ -607,7 +607,7 @@ impl Workspace {
                     .child(render_icon(icon_path, 18.0, icon_color))
                     .child(
                         div()
-                            .max_w(px(56.0))
+                            .max_w(px(60.0))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .truncate()

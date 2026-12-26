@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use blick_vault::VaultStore;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
-    SharedString, Task, Window, div, prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton,
+    PathPromptOptions, SharedString, Task, Window, div, prelude::*, px,
 };
 use zeroize::Zeroizing;
 
@@ -179,7 +179,8 @@ impl VaultModal {
                     cx.notify();
                     return;
                 }
-                let raw_dir = self.vault_dir.text().trim();
+                let dir_text = self.vault_dir.text();
+                let raw_dir = dir_text.trim();
                 if raw_dir.is_empty() {
                     self.error = Some("Choose a folder path for the encrypted vault.".to_string());
                     self.active_field = ActiveField::VaultDir;
@@ -188,12 +189,13 @@ impl VaultModal {
                 }
                 cx.emit(VaultModalEvent::Initialize {
                     vault_dir: PathBuf::from(raw_dir),
-                    passphrase: Zeroizing::new(pass.to_string()),
+                    passphrase: Zeroizing::new(pass),
                     save_to_keychain: self.save_to_keychain,
                 });
             }
             VaultModalMode::Unlock => {
-                let raw_dir = self.vault_dir.text().trim();
+                let dir_text = self.vault_dir.text();
+                let raw_dir = dir_text.trim();
                 if raw_dir.is_empty() {
                     self.error = Some("Choose a folder path for the encrypted vault.".to_string());
                     self.active_field = ActiveField::VaultDir;
@@ -202,7 +204,7 @@ impl VaultModal {
                 }
                 cx.emit(VaultModalEvent::Unlock {
                     vault_dir: PathBuf::from(raw_dir),
-                    passphrase: Zeroizing::new(pass.to_string()),
+                    passphrase: Zeroizing::new(pass),
                     save_to_keychain: self.save_to_keychain,
                 });
             }
@@ -255,7 +257,10 @@ impl Render for VaultModal {
             .justify_center()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(VaultModalEvent::Cancel)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(VaultModalEvent::Cancel)),
+            )
             .child(
                 div()
                     .id("vault-modal-card")
@@ -268,7 +273,7 @@ impl Render for VaultModal {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -317,10 +322,13 @@ impl Render for VaultModal {
                                             .id("vault-dir-input-wrap")
                                             .flex_1()
                                             .min_w_0()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.active_field = ActiveField::VaultDir;
-                                                cx.notify();
-                                            }))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.active_field = ActiveField::VaultDir;
+                                                    cx.notify();
+                                                }),
+                                            )
                                             .child(self.vault_dir.render(
                                                 "Choose folder (iCloud, OneDrive, Dropbox, Git…)",
                                                 self.active_field == ActiveField::VaultDir,
@@ -355,10 +363,13 @@ impl Render for VaultModal {
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_field = ActiveField::Passphrase;
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_field = ActiveField::Passphrase;
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -378,10 +389,13 @@ impl Render for VaultModal {
                                 .flex()
                                 .flex_col()
                                 .gap(px(5.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_field = ActiveField::Confirm;
-                                    cx.notify();
-                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_field = ActiveField::Confirm;
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(11.0))

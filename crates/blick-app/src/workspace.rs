@@ -857,6 +857,7 @@ impl Workspace {
                         this.toast = Some(format!("Failed to save host: {err}"));
                     } else {
                         this.vault_snapshot = this.vault.snapshot();
+                        this.sync_tab_labels_from_vault(cx);
                         this.toast = Some(format!("Saved {name} to encrypted vault."));
                     }
                     this.modal = None;
@@ -990,7 +991,14 @@ impl Workspace {
         self.config
             .record_recent(&conn.host, conn.port, conn.username.as_deref());
         let _ = self.config.save();
-        self.open_session_tab(conn, ssh, Some(host.id), host.resolved_icon(), window, cx);
+        self.open_session_tab(
+            conn,
+            ssh,
+            Some((host.id, host.name.clone())),
+            host.resolved_icon(),
+            window,
+            cx,
+        );
     }
 
     fn send_wol_for_host(&mut self, host: &MacHost, cx: &mut Context<Self>) {
@@ -1056,7 +1064,19 @@ impl Workspace {
                         crate::open_session_window(cx, config.clone(), None);
                     } else {
                         let inferred = HostIcon::infer_from_name(&config.host, &config.host);
-                        this.open_session_tab(config.clone(), None, None, inferred, window, cx);
+                        let (saved_host, icon) = match this.find_saved_host_for_address(&config.host)
+                        {
+                            Some(h) => (Some((h.id, h.name.clone())), h.resolved_icon()),
+                            None => (None, inferred),
+                        };
+                        this.open_session_tab(
+                            config.clone(),
+                            None,
+                            saved_host,
+                            icon,
+                            window,
+                            cx,
+                        );
                     }
                     cx.notify();
                 }
@@ -1074,17 +1094,74 @@ impl Workspace {
         cx.notify();
     }
 
+    fn find_saved_host_for_address(&self, addr: &str) -> Option<&MacHost> {
+        let norm = addr.trim().trim_end_matches('.').to_ascii_lowercase();
+        if norm.is_empty() {
+            return None;
+        }
+        self.vault_snapshot.hosts.iter().find(|h| {
+            let h_lan = h.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+            let h_vpn = h
+                .vpn_hostname
+                .as_deref()
+                .map(|v| v.trim().trim_end_matches('.').to_ascii_lowercase());
+            let h_short = h_lan.strip_suffix(".local").unwrap_or(&h_lan);
+            h_lan == norm
+                || h_short == norm
+                || h_vpn.as_deref() == Some(norm.as_str())
+                || self.discovered_macs.iter().any(|mac| {
+                    let mac_host = mac.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
+                    (mac_host == h_lan || mac.name.eq_ignore_ascii_case(&h.name))
+                        && (mac.addresses.iter().any(|ip| ip.to_string() == norm)
+                            || mac.name.eq_ignore_ascii_case(&norm))
+                })
+        })
+    }
+
+    fn sync_tab_labels_from_vault(&mut self, cx: &App) {
+        let mut updates: Vec<(usize, Uuid, String, HostIcon)> = Vec::new();
+        for (idx, tab) in self.tabs.iter().enumerate() {
+            if let Some(hid) = tab.saved_host_id {
+                if let Some(host) = self.vault_snapshot.hosts.iter().find(|h| h.id == hid)
+                    && !host.name.trim().is_empty()
+                {
+                    updates.push((idx, host.id, host.name.clone(), host.resolved_icon()));
+                }
+            } else {
+                let (cfg, _) = tab.view.read(cx).connection_config();
+                if let Some(host) = self
+                    .find_saved_host_for_address(&cfg.host)
+                    .or_else(|| self.find_saved_host_for_address(&tab.title))
+                    && !host.name.trim().is_empty()
+                {
+                    updates.push((idx, host.id, host.name.clone(), host.resolved_icon()));
+                }
+            }
+        }
+        for (idx, host_id, name, icon) in updates {
+            if let Some(tab) = self.tabs.get_mut(idx) {
+                tab.saved_host_id = Some(host_id);
+                tab.title = name;
+                tab.icon = icon;
+            }
+        }
+    }
+
     fn open_session_tab(
         &mut self,
         conn: ConnectionConfig,
         ssh_tunnel: Option<SshConnectConfig>,
-        saved_host_id: Option<Uuid>,
+        saved_host: Option<(Uuid, String)>,
         icon: HostIcon,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let id = Uuid::new_v4();
-        let initial_title = conn.host.clone();
+        let (saved_host_id, initial_title) = match saved_host {
+            Some((hid, name)) if !name.trim().is_empty() => (Some(hid), name),
+            Some((hid, _)) => (Some(hid), conn.host.clone()),
+            None => (None, conn.host.clone()),
+        };
         let scaling = self.config.default_scaling;
         let sync_clipboard = self.config.sync_clipboard;
         let win_map = self.config.windows_modifier_map;
@@ -1111,7 +1188,11 @@ impl Workspace {
             move |this, view, event: &ScreenViewEvent, window, cx| match event {
                 ScreenViewEvent::TitleChanged(new_title) => {
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
-                        tab.title = new_title.clone();
+                        // Keep the user-chosen name from the vault for saved Macs instead of
+                        // overwriting it with the remote macOS Bonjour/system desktop name.
+                        if tab.saved_host_id.is_none() {
+                            tab.title = new_title.clone();
+                        }
                     }
                     cx.notify();
                 }

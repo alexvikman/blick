@@ -3,8 +3,8 @@
 use blick_rfb::{ConnectionConfig, QualityProfile};
 use blick_vault::DisplayMode;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
-    prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, MouseButton, SharedString,
+    Window, div, prelude::*, px,
 };
 
 use crate::text_input::TextField;
@@ -124,7 +124,8 @@ impl QuickConnectModal {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
-        let raw_host = self.host.text().trim();
+        let host_text = self.host.text();
+        let raw_host = host_text.trim();
         if raw_host.is_empty() {
             self.error = Some("Enter a Mac hostname, .local name, or VPN IP address.".to_string());
             self.active_field = ActiveField::Host;
@@ -156,7 +157,8 @@ impl QuickConnectModal {
         };
 
         let username = {
-            let u = self.username.text().trim();
+            let user_text = self.username.text();
+            let u = user_text.trim();
             if u.is_empty() {
                 None
             } else {
@@ -165,11 +167,7 @@ impl QuickConnectModal {
         };
         let password = {
             let p = self.password.text();
-            if p.is_empty() {
-                None
-            } else {
-                Some(p.to_string())
-            }
+            if p.is_empty() { None } else { Some(p) }
         };
 
         let mut config = ConnectionConfig::new(host, port, username.clone(), password);
@@ -237,7 +235,10 @@ impl Render for QuickConnectModal {
             .justify_center()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(QuickConnectEvent::Cancel)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(QuickConnectEvent::Cancel)),
+            )
             .child(
                 div()
                     .id("quick-connect-card")
@@ -250,7 +251,7 @@ impl Render for QuickConnectModal {
                     .flex()
                     .flex_col()
                     .gap(px(14.0))
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(
                         div()
                             .flex()
@@ -302,10 +303,13 @@ impl Render for QuickConnectModal {
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_field = ActiveField::Host;
-                                        cx.notify();
-                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_field = ActiveField::Host;
+                                            cx.notify();
+                                        }),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -325,10 +329,13 @@ impl Render for QuickConnectModal {
                                     .flex()
                                     .flex_col()
                                     .gap(px(5.0))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.active_field = ActiveField::Port;
-                                        cx.notify();
-                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active_field = ActiveField::Port;
+                                            cx.notify();
+                                        }),
+                                    )
                                     .child(
                                         div()
                                             .text_size(px(11.0))
@@ -349,10 +356,13 @@ impl Render for QuickConnectModal {
                             .flex()
                             .flex_col()
                             .gap(px(5.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_field = ActiveField::Username;
-                                cx.notify();
-                            }))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.active_field = ActiveField::Username;
+                                    cx.notify();
+                                }),
+                            )
                             .child(
                                 div()
                                     .text_size(px(11.0))
@@ -380,10 +390,13 @@ impl Render for QuickConnectModal {
                                 .flex()
                                 .flex_col()
                                 .gap(px(5.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_field = ActiveField::Password;
-                                    cx.notify();
-                                }))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.active_field = ActiveField::Password;
+                                        cx.notify();
+                                    }),
+                                )
                                 .child(
                                     div()
                                         .text_size(px(11.0))

@@ -234,7 +234,10 @@ impl Render for CommandPalette {
             .pt(px(90.0))
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(CommandPaletteEvent::Cancel)))
+            .on_mouse_down(
+                gpui::MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(CommandPaletteEvent::Cancel)),
+            )
             .child(
                 div()
                     .id("palette-card")
@@ -248,7 +251,7 @@ impl Render for CommandPalette {
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .child(self.query.render(
                         "Search Macs (LAN / VPN), Bonjour hosts, or commands…",
                         true,

@@ -134,7 +134,8 @@ impl SettingsView {
     }
 
     fn apply_vault_dir(&mut self, cx: &mut Context<Self>) {
-        let trimmed = self.vault_dir_field.text().trim();
+        let dir_text = self.vault_dir_field.text();
+        let trimmed = dir_text.trim();
         if trimmed.is_empty() {
             return;
         }
@@ -849,11 +850,14 @@ impl Render for SettingsView {
                                                     .id("settings-vault-dir")
                                                     .flex_1()
                                                     .min_w_0()
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.focus_handle.focus(window, cx);
-                                                        this.editing_vault_dir = true;
-                                                        cx.notify();
-                                                    }))
+                                                    .on_mouse_down(
+                                                        gpui::MouseButton::Left,
+                                                        cx.listener(|this, _, window, cx| {
+                                                            this.focus_handle.focus(window, cx);
+                                                            this.editing_vault_dir = true;
+                                                            cx.notify();
+                                                        }),
+                                                    )
                                                     .child(self.vault_dir_field.render(
                                                         "Path to synced vault directory",
                                                         self.editing_vault_dir,

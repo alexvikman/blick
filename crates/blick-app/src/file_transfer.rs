@@ -9,8 +9,8 @@ use blick_net::{SftpClient, SftpEntry, SshConnectConfig, net_runtime};
 use blick_rfb::FileTransferDirection;
 use gpui::{
     App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
-    FontWeight, KeyDownEvent, PathPromptOptions, SharedString, Subscription, Task, Window, div,
-    prelude::*, px, relative,
+    FontWeight, KeyDownEvent, MouseButton, PathPromptOptions, SharedString, Subscription, Task,
+    Window, div, prelude::*, px, relative,
 };
 
 use crate::screen_view::{FileTransferRecord, ScreenView};
@@ -619,11 +619,14 @@ impl FileTransferModal {
                                 div()
                                     .id("rfb-dl-input-wrap")
                                     .flex_1()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.download_input_focused = true;
-                                        cx.stop_propagation();
-                                        cx.notify();
-                                    }))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.download_input_focused = true;
+                                            cx.stop_propagation();
+                                            cx.notify();
+                                        }),
+                                    )
                                     .child(self.download_path_input.render(
                                         "/Users/name/Desktop/file.pdf",
                                         self.download_input_focused,
@@ -1257,7 +1260,10 @@ impl Render for FileTransferModal {
             .justify_center()
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::on_key_down))
-            .on_click(cx.listener(|_, _, _, cx| cx.emit(FileTransferEvent::Close)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|_, _, _, cx| cx.emit(FileTransferEvent::Close)),
+            )
             .child(
                 div()
                     .id("sftp-card")
@@ -1271,11 +1277,14 @@ impl Render for FileTransferModal {
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.download_input_focused = false;
-                        cx.stop_propagation();
-                        cx.notify();
-                    }))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.download_input_focused = false;
+                            cx.stop_propagation();
+                            cx.notify();
+                        }),
+                    )
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
                         style.border_2().border_color(drop_accent)
                     })
