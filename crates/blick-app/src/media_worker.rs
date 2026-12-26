@@ -339,6 +339,7 @@ impl MediaDecodeWorker {
                                 height: h,
                                 mft_us,
                                 nv12_us,
+                                is_keyframe,
                             } = outcome
                             {
                                 profiler.media_frame_decoded(
@@ -351,7 +352,7 @@ impl MediaDecodeWorker {
                                     tile_write_us,
                                     dirty_count,
                                     wire_bytes,
-                                    frame.is_keyframe,
+                                    is_keyframe,
                                 );
                                 if is_primary || want_secondary {
                                     let _ = notify_tx.send(MediaWorkerEvent::FrameReady {

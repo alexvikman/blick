@@ -47,6 +47,8 @@ struct ProbeOptions {
     clipboard_test: bool,
     file_transfer_test: bool,
     input_test: bool,
+    viewport: (u16, u16, f32),
+    self_check: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -157,21 +159,56 @@ pub fn run_cli(args: &[String]) -> i32 {
     };
 
     let mut phases = Vec::new();
-    let run_std = matches!(opts.mode, ProbeMode::Both | ProbeMode::Standard);
-    let run_hp = matches!(opts.mode, ProbeMode::Both | ProbeMode::HighPerformance);
+    let mut self_check_failures: Vec<String> = Vec::new();
 
-    if run_std {
-        let rep = rt.block_on(run_phase(&opts, "standard_adaptive_dct", false, opts.resize_test));
-        print_phase_report(&rep);
-        phases.push(rep);
-        if run_hp {
-            std::thread::sleep(Duration::from_millis(1500));
+    if opts.self_check {
+        println!("\n--- Synthetic Pipeline Stress Benchmark (3840x1350 Ultrawide, 90 tiles) ---");
+        run_synthetic_pipeline_stress(&mut self_check_failures);
+
+        // Phase 1: Retina 2880x1800 @2.0x HP + resize (2560x1600) + FileCopy + Clipboard + Input2
+        let mut retina_opts = opts.clone();
+        retina_opts.viewport = (1440, 900, 2.0);
+        retina_opts.resize_test = true;
+        retina_opts.file_transfer_test = true;
+        retina_opts.clipboard_test = true;
+        retina_opts.input_test = true;
+        let rep_retina = rt.block_on(run_phase(&retina_opts, "self_check_retina_hp", true, true));
+        print_phase_report(&rep_retina);
+        validate_phase_self_check(&rep_retina, true, true, &mut self_check_failures);
+        phases.push(rep_retina);
+
+        std::thread::sleep(Duration::from_millis(1500));
+
+        // Phase 2: Ultrawide 3840x1350 @1.0x HP (non-16-aligned height = 1350 -> coded_h=1360)
+        // + mid-session profile start/stop validation
+        let mut uw_opts = opts.clone();
+        uw_opts.viewport = (3840, 1350, 1.0);
+        uw_opts.resize_test = false;
+        uw_opts.file_transfer_test = false;
+        uw_opts.clipboard_test = false;
+        uw_opts.input_test = false;
+        uw_opts.duration_secs = opts.duration_secs.clamp(5, 6);
+        let rep_uw = rt.block_on(run_phase(&uw_opts, "self_check_ultrawide_3840x1350_hp", true, false));
+        print_phase_report(&rep_uw);
+        validate_phase_self_check(&rep_uw, false, false, &mut self_check_failures);
+        phases.push(rep_uw);
+    } else {
+        let run_std = matches!(opts.mode, ProbeMode::Both | ProbeMode::Standard);
+        let run_hp = matches!(opts.mode, ProbeMode::Both | ProbeMode::HighPerformance);
+
+        if run_std {
+            let rep = rt.block_on(run_phase(&opts, "standard_adaptive_dct", false, opts.resize_test));
+            print_phase_report(&rep);
+            phases.push(rep);
+            if run_hp {
+                std::thread::sleep(Duration::from_millis(1500));
+            }
         }
-    }
-    if run_hp {
-        let rep = rt.block_on(run_phase(&opts, "high_performance_srtp", true, opts.resize_test));
-        print_phase_report(&rep);
-        phases.push(rep);
+        if run_hp {
+            let rep = rt.block_on(run_phase(&opts, "high_performance_srtp", true, opts.resize_test));
+            print_phase_report(&rep);
+            phases.push(rep);
+        }
     }
 
     let report = ProbeReport {
@@ -196,7 +233,19 @@ pub fn run_cli(args: &[String]) -> i32 {
         println!("\nSaved probe JSON report: {}", out_path.display());
     }
 
-    let any_error = report.phases.iter().any(|p| p.error.is_some());
+    if opts.self_check {
+        println!("\n=== Self-Check Verdict ===");
+        if self_check_failures.is_empty() {
+            println!("  PASS: all automated live & synthetic invariants succeeded");
+        } else {
+            for f in &self_check_failures {
+                println!("  FAIL: {f}");
+            }
+        }
+    }
+
+    let any_error =
+        report.phases.iter().any(|p| p.error.is_some()) || !self_check_failures.is_empty();
     if any_error { 1 } else { 0 }
 }
 
@@ -216,7 +265,7 @@ async fn run_phase(
     );
     cfg.quality = QualityProfile::Auto;
     cfg.virtual_display = opts.virtual_display;
-    cfg.initial_viewport = Some((1440, 900, 2.0));
+    cfg.initial_viewport = Some(opts.viewport);
     cfg.high_performance = high_performance;
     cfg.preferred_media_codec = opts.codec;
     cfg.hdr = opts.hdr;
@@ -576,6 +625,7 @@ async fn run_phase(
                                     height: h,
                                     mft_us,
                                     nv12_us,
+                                    is_keyframe,
                                 } => {
                                     let nv12_diff_us = nv12_us.saturating_sub(apply_us);
                                     hp_mft_us.push(mft_us);
@@ -593,7 +643,7 @@ async fn run_phase(
                                         apply_us,
                                         dirty_tiles_count,
                                         wire_bytes,
-                                        frame.is_keyframe,
+                                        is_keyframe,
                                     );
                                     let t_pull = Instant::now();
                                     let delta = session.pull_delta();
@@ -953,6 +1003,8 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
     let mut clipboard_test = false;
     let mut file_transfer_test = false;
     let mut input_test = false;
+    let mut viewport: (u16, u16, f32) = (1440, 900, 2.0);
+    let mut self_check = false;
 
     for arg in args {
         if let Some(v) = arg.strip_prefix("--host=") {
@@ -981,6 +1033,8 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
                 "h264" | "avc" => MediaCodec::H264,
                 other => return Err(format!("Invalid --codec={other} (use hevc|h264)")),
             };
+        } else if let Some(v) = arg.strip_prefix("--viewport=") {
+            viewport = parse_viewport_spec(v)?;
         } else if arg == "--no-virtual-display" {
             virtual_display = false;
         } else if arg == "--hdr" {
@@ -993,6 +1047,8 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
             file_transfer_test = true;
         } else if arg == "--input-test" {
             input_test = true;
+        } else if arg == "--self-check" {
+            self_check = true;
         }
     }
 
@@ -1023,7 +1079,232 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
         clipboard_test,
         file_transfer_test,
         input_test,
+        viewport,
+        self_check,
     })
+}
+
+fn parse_viewport_spec(spec: &str) -> Result<(u16, u16, f32), String> {
+    let (dims, scale_str) = spec.split_once('@').unwrap_or((spec, "1.0"));
+    let (w_str, h_str) = dims
+        .split_once('x')
+        .or_else(|| dims.split_once('X'))
+        .ok_or_else(|| format!("Invalid --viewport={spec} (use WxH@scale, e.g. 3840x1350@1.0)"))?;
+    let w = w_str
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid viewport width in --viewport={spec}"))?;
+    let h = h_str
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("Invalid viewport height in --viewport={spec}"))?;
+    let s = scale_str
+        .trim()
+        .parse::<f32>()
+        .map_err(|_| format!("Invalid viewport scale in --viewport={spec}"))?;
+    Ok((w.clamp(800, 3840), h.clamp(600, 2160), s.clamp(1.0, 3.0)))
+}
+
+/// Synthetic 3840x1350 ultrawide (90-tile) stress benchmark verifying both full-screen motion
+/// (90 dirty tiles) and sparse 3-tile updates stay well within the 16.67 ms 60 fps budget.
+fn run_synthetic_pipeline_stress(failures: &mut Vec<String>) {
+    #[cfg(target_os = "windows")]
+    {
+        use crate::media_worker::{Nv12ColorSpace, Nv12TileDiffCache};
+
+        let w = 3840usize;
+        let h = 1350usize;
+        let cs = Nv12ColorSpace::default();
+        let mut y_a = vec![40u8; w * h];
+        let uv_a = vec![128u8; w * (h / 2)];
+        let mut y_b = vec![200u8; w * h];
+        let uv_b = vec![140u8; w * (h / 2)];
+        for (i, b) in y_a.iter_mut().enumerate() {
+            *b = ((i * 13) & 0xff) as u8;
+        }
+        for (i, b) in y_b.iter_mut().enumerate() {
+            *b = ((i * 29 + 77) & 0xff) as u8;
+        }
+
+        let mut cache = Nv12TileDiffCache::new();
+        let mut fb = blick_rfb::Framebuffer::new(w as u32, h as u32);
+
+        // Warm up cache + framebuffer.
+        cache.diff_nv12(&y_a, w, &uv_a, w, w, h, cs);
+        cache.apply_diff_to_fb(&mut fb, cache.last_diff());
+        let _ = fb.pull_delta();
+
+        // 1. Worst-case full-screen motion (all 90 tiles changed every frame, 20 iterations).
+        let mut full_us = Vec::with_capacity(20);
+        for iter in 0..20 {
+            let (y, uv) = if iter % 2 == 0 {
+                (&y_b, &uv_b)
+            } else {
+                (&y_a, &uv_a)
+            };
+            let t0 = Instant::now();
+            cache.diff_nv12(y, w, uv, w, w, h, cs);
+            cache.apply_diff_to_fb(&mut fb, cache.last_diff());
+            let delta = fb.pull_delta();
+            let us = t0.elapsed().as_micros() as u64;
+            full_us.push(us);
+            if delta.dirty_tiles.len() != 90 {
+                failures.push(format!(
+                    "synthetic 3840x1350 full-frame expected 90 dirty tiles, got {}",
+                    delta.dirty_tiles.len()
+                ));
+                break;
+            }
+        }
+        let (full_p50, full_p95, full_max) = percentiles(&mut full_us);
+
+        // 2. Typical sparse update (3 dirty tiles in 3840x1350, 20 iterations).
+        let mut sparse_y = y_a.clone();
+        cache.diff_nv12(&sparse_y, w, &uv_a, w, w, h, cs);
+        cache.apply_diff_to_fb(&mut fb, cache.last_diff());
+        let _ = fb.pull_delta();
+        let mut sparse_us = Vec::with_capacity(20);
+        for iter in 0..20u8 {
+            for tile_x in [1usize, 7, 14] {
+                let px = tile_x * 256 + 100;
+                let py = 600;
+                sparse_y[py * w + px] = iter.wrapping_mul(17).wrapping_add(1);
+            }
+            let t0 = Instant::now();
+            cache.diff_nv12(&sparse_y, w, &uv_a, w, w, h, cs);
+            cache.apply_diff_to_fb(&mut fb, cache.last_diff());
+            let delta = fb.pull_delta();
+            sparse_us.push(t0.elapsed().as_micros() as u64);
+            if delta.dirty_tiles.len() != 3 {
+                failures.push(format!(
+                    "synthetic 3840x1350 sparse expected 3 dirty tiles, got {}",
+                    delta.dirty_tiles.len()
+                ));
+                break;
+            }
+        }
+        let (sp_p50, sp_p95, sp_max) = percentiles(&mut sparse_us);
+
+        println!(
+            "  Full 90-tile (3840x1350):   p50={}us p95={}us max={}us",
+            full_p50, full_p95, full_max
+        );
+        println!(
+            "  Sparse 3-tile (3840x1350):  p50={}us p95={}us max={}us",
+            sp_p50, sp_p95, sp_max
+        );
+        if full_p95 > 10_000 {
+            failures.push(format!(
+                "synthetic 3840x1350 full 90-tile p95={full_p95}us exceeds 10ms budget"
+            ));
+        }
+        if sp_p95 > 2_500 {
+            failures.push(format!(
+                "synthetic 3840x1350 sparse 3-tile p95={sp_p95}us exceeds 2.5ms budget"
+            ));
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = failures;
+        println!("  (Windows-specific NV12/tile synthetic stress skipped on this OS)");
+    }
+}
+
+/// Automatically validate live phase invariants AND the generated `latest-summary.txt`.
+fn validate_phase_self_check(
+    rep: &PhaseReport,
+    expect_resize: bool,
+    expect_file_copy: bool,
+    failures: &mut Vec<String>,
+) {
+    let p = &rep.phase;
+    if let Some(ref err) = rep.error {
+        failures.push(format!("{p}: session error: {err}"));
+        return;
+    }
+    if !rep.apple_889 || !rep.encrypted {
+        failures.push(format!(
+            "{p}: expected encrypted RFB 003.889 (got apple_889={} encrypted={})",
+            rep.apple_889, rep.encrypted
+        ));
+    }
+    if rep.high_performance {
+        if rep.hp_hw_decoded == 0 {
+            failures.push(format!("{p}: 0 HP video frames decoded"));
+        }
+        if rep.hp_hw_failed > 0 {
+            failures.push(format!("{p}: hp_hw_failed={} (expected 0)", rep.hp_hw_failed));
+        }
+        if rep.hp_hw_decode_p95_us > 16_667 {
+            failures.push(format!(
+                "{p}: HP decode+diff+pull p95={}us exceeds 16.67ms 60fps frame budget",
+                rep.hp_hw_decode_p95_us
+            ));
+        }
+    }
+    if expect_resize && rep.resize_turnaround_ms.is_none() {
+        failures.push(format!("{p}: resize test did not complete"));
+    }
+    if expect_file_copy {
+        let dl_ok = rep
+            .file_download_result
+            .as_deref()
+            .is_some_and(|s| s.contains("byte_match=true"));
+        if !dl_ok {
+            failures.push(format!(
+                "{p}: FileCopy roundtrip failed (upload={:?}, download={:?})",
+                rep.file_upload_result, rep.file_download_result
+            ));
+        }
+    }
+
+    // Validate the generated `latest-summary.txt` directly so profiler regressions never slip through!
+    match fs::read_to_string(&rep.profiler_summary_path) {
+        Ok(summary) => {
+            if !summary.contains("--- Startup & Lifecycle Milestones ---")
+                || !summary.contains("auth_ok")
+            {
+                failures.push(format!("{p}: latest-summary.txt missing startup milestones"));
+            }
+            if rep.high_performance
+                && !summary.contains("--- High Performance SRTP Video & Audio ---")
+            {
+                failures.push(format!("{p}: latest-summary.txt missing HP SRTP section"));
+            }
+            #[cfg(target_os = "windows")]
+            if !summary.contains("D3D11 tile upload(us)") {
+                failures.push(format!(
+                    "{p}: latest-summary.txt missing Windows 'D3D11 tile upload(us)' label"
+                ));
+            }
+            if !expect_resize {
+                let vd_sent = summary.matches("VD_CONFIG_SENT").count();
+                if vd_sent > 1 {
+                    failures.push(format!(
+                        "{p}: unexpected duplicate startup VD_CONFIG_SENT ({vd_sent} > 1)"
+                    ));
+                }
+            }
+            if let Some(lag_line) = summary
+                .lines()
+                .find(|l| l.contains("Decode->Paint lag(ms):"))
+                && let Some(p95_val) = lag_line
+                    .split("p95=")
+                    .nth(1)
+                    .and_then(|s| s.split_whitespace().next())
+                    .and_then(|n| n.parse::<u64>().ok())
+                && p95_val > 50
+            {
+                failures.push(format!(
+                    "{p}: latest-summary.txt Decode->Paint lag p95={p95_val}ms exceeds 50ms"
+                ));
+            }
+        }
+        Err(err) => {
+            failures.push(format!("{p}: could not read latest-summary.txt: {err}"));
+        }
+    }
 }
 
 fn load_probe_env_files() -> HashMap<String, String> {

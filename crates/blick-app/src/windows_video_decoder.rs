@@ -48,6 +48,7 @@ pub enum WindowsDecodeOutcome {
         height: u32,
         mft_us: u64,
         nv12_us: u64,
+        is_keyframe: bool,
     },
     /// The MFT accepted the input and needs more input before producing an output frame
     /// (normal DPB/pipeline warmup or parameter-set-only unit; not an error).
@@ -214,6 +215,8 @@ pub struct WindowsVideoDecoder {
     _guard: MfComGuard,
     /// Last requested stream dimensions from `EncodedVideoFrame` (used to flush MFT on resize).
     stream_dims: (u32, u32),
+    /// Latched keyframe flag across `NeedMoreInput` warmup frames so emitted frames preserve keyframe status.
+    pending_keyframe: bool,
     /// Coded (macroblock-padded) NV12 buffer width & height from `MF_MT_FRAME_SIZE` (determines UV plane offset).
     coded_width: u32,
     coded_height: u32,
@@ -280,6 +283,7 @@ impl WindowsVideoDecoder {
                 reusable_out_cap: 0,
                 _guard: guard,
                 stream_dims: (w, h),
+                pending_keyframe: false,
                 coded_width: w,
                 coded_height: h,
                 display_aperture: None,
@@ -478,6 +482,7 @@ impl WindowsVideoDecoder {
         if self.annex_b.is_empty() {
             return WindowsDecodeOutcome::Error;
         }
+        self.pending_keyframe |= frame.is_keyframe;
         unsafe {
             let t_mft = Instant::now();
             if frame.width > 0
@@ -541,11 +546,13 @@ impl WindowsVideoDecoder {
                 }
             }
             if got_sample {
+                let is_keyframe = std::mem::take(&mut self.pending_keyframe);
                 WindowsDecodeOutcome::Frame {
                     width: self.coded_width,
                     height: self.coded_height,
                     mft_us: t_mft.elapsed().as_micros() as u64,
                     nv12_us: 0,
+                    is_keyframe,
                 }
             } else if saw_error {
                 WindowsDecodeOutcome::Error
@@ -575,6 +582,7 @@ impl WindowsVideoDecoder {
         if self.annex_b.is_empty() {
             return WindowsDecodeOutcome::Error;
         }
+        self.pending_keyframe |= frame.is_keyframe;
 
         unsafe {
             let t_mft = Instant::now();
@@ -738,11 +746,13 @@ impl WindowsVideoDecoder {
                 let diff_ref = nv12_cache.last_diff();
                 let _ = on_diff(nv12_cache, diff_ref);
                 let nv12_us = t_nv12.elapsed().as_micros() as u64;
+                let is_keyframe = std::mem::take(&mut self.pending_keyframe);
                 WindowsDecodeOutcome::Frame {
                     width,
                     height,
                     mft_us,
                     nv12_us,
+                    is_keyframe,
                 }
             } else {
                 WindowsDecodeOutcome::Error

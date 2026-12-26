@@ -160,6 +160,85 @@ struct ActiveLocalDrag {
     last_move_sent: Instant,
 }
 
+/// Result of submitting a local pointer move to [`PointerCoalescer`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PointerAction {
+    /// Send `(rx, ry, buttons)` over RFB immediately.
+    SendNow(u16, u16, u8),
+    /// Inside the throttle window: schedule a trailing flush after `Duration`.
+    ScheduleFlush(Duration),
+    /// Duplicate coordinate or suppressed; nothing to send.
+    Noop,
+}
+
+/// Pure, testable leading + trailing-edge pointer coalescer (125 Hz / 8 ms).
+///
+/// Guarantees that fast sweeps stopping inside the throttle window always flush their final
+/// resting coordinate (eliminating Dock/menu hover lag), while deduplicating identical packets
+/// and dropping pending moves when the cursor leaves the remote viewport.
+struct PointerCoalescer {
+    min_interval: Duration,
+    last_sent_at: Instant,
+    last_sent: Option<(u16, u16, u8)>,
+    pending: Option<(u16, u16)>,
+}
+
+impl PointerCoalescer {
+    fn new(min_interval: Duration, now: Instant) -> Self {
+        Self {
+            min_interval,
+            last_sent_at: now.checked_sub(Duration::from_secs(1)).unwrap_or(now),
+            last_sent: None,
+            pending: None,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.pending = None;
+        self.last_sent = None;
+    }
+
+    fn cancel_pending(&mut self) {
+        self.pending = None;
+    }
+
+    fn on_move(&mut self, now: Instant, rx: u16, ry: u16, buttons: u8) -> PointerAction {
+        let elapsed = now.saturating_duration_since(self.last_sent_at);
+        if elapsed >= self.min_interval {
+            self.pending = None;
+            if self.last_sent == Some((rx, ry, buttons)) {
+                return PointerAction::Noop;
+            }
+            self.last_sent_at = now;
+            self.last_sent = Some((rx, ry, buttons));
+            PointerAction::SendNow(rx, ry, buttons)
+        } else {
+            self.pending = Some((rx, ry));
+            PointerAction::ScheduleFlush(self.min_interval - elapsed)
+        }
+    }
+
+    fn on_flush(&mut self, now: Instant, buttons: u8) -> Option<(u16, u16, u8)> {
+        let (rx, ry) = self.pending.take()?;
+        if self.last_sent == Some((rx, ry, buttons)) {
+            return None;
+        }
+        self.last_sent_at = now;
+        self.last_sent = Some((rx, ry, buttons));
+        Some((rx, ry, buttons))
+    }
+
+    fn on_button(&mut self, now: Instant, rx: u16, ry: u16, buttons: u8) -> Option<(u16, u16, u8)> {
+        self.pending = None;
+        if self.last_sent == Some((rx, ry, buttons)) {
+            return None;
+        }
+        self.last_sent_at = now;
+        self.last_sent = Some((rx, ry, buttons));
+        Some((rx, ry, buttons))
+    }
+}
+
 /// Active remote Mac screen session view.
 pub struct ScreenView {
     config: ConnectionConfig,
@@ -249,9 +328,7 @@ pub struct ScreenView {
     // Pointer & modifier tracking
     mouse_buttons: u8,
     hover_pos: Option<Point<Pixels>>,
-    last_pointer_sent: Instant,
-    last_sent_pointer: Option<(u16, u16, u8)>,
-    pending_pointer: Option<(u16, u16)>,
+    pointer_coalescer: PointerCoalescer,
     _pointer_flush_task: Option<Task<()>>,
     last_local_modifiers: ModifierState,
     remote_modifiers: ModifierState,
@@ -466,9 +543,7 @@ impl ScreenView {
             viewport_scale: 1.0,
             mouse_buttons: 0,
             hover_pos: None,
-            last_pointer_sent: Instant::now() - Duration::from_secs(1),
-            last_sent_pointer: None,
-            pending_pointer: None,
+            pointer_coalescer: PointerCoalescer::new(Duration::from_millis(8), Instant::now()),
             _pointer_flush_task: None,
             last_local_modifiers: ModifierState::default(),
             remote_modifiers: ModifierState::default(),
@@ -1475,9 +1550,8 @@ impl ScreenView {
         self._ssh_tunnel = None;
         self._event_task = None;
         self._reconnect_delay_task = None;
-        self.pending_pointer = None;
+        self.pointer_coalescer.reset();
         self._pointer_flush_task = None;
-        self.last_sent_pointer = None;
         self.state = ConnectionState::Disconnected;
         cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
@@ -2036,17 +2110,6 @@ impl ScreenView {
         )
     }
 
-    fn send_pointer_dedup(&mut self, rx: u16, ry: u16, buttons: u8) {
-        if self.last_sent_pointer == Some((rx, ry, buttons)) {
-            return;
-        }
-        if let Some(ref session) = self.session {
-            self.last_pointer_sent = Instant::now();
-            self.last_sent_pointer = Some((rx, ry, buttons));
-            session.send_pointer(rx, ry, buttons);
-        }
-    }
-
     fn schedule_pointer_flush(&mut self, remaining: Duration, cx: &mut Context<Self>) {
         if self._pointer_flush_task.is_some() {
             return;
@@ -2057,19 +2120,20 @@ impl ScreenView {
                 if let Some(entity) = weak.upgrade() {
                     entity.update(cx, |this, _cx| {
                         this._pointer_flush_task = None;
-                        if let Some((rx, ry)) = this.pending_pointer.take() {
+                        if let Some((rx, ry, buttons)) =
+                            this.pointer_coalescer.on_flush(Instant::now(), this.mouse_buttons)
+                            && let Some(ref session) = this.session
+                        {
                             if this.observe_only {
                                 if this.assist_cursor_active
                                     && this.apple_889
                                     && this.supports_assist_cursor
                                     && this.assist_cursor_enabled
-                                    && let Some(ref session) = this.session
                                 {
-                                    this.last_pointer_sent = Instant::now();
                                     session.send_assist_cursor(true, rx, ry, 0);
                                 }
                             } else {
-                                this.send_pointer_dedup(rx, ry, this.mouse_buttons);
+                                session.send_pointer(rx, ry, buttons);
                             }
                         }
                     });
@@ -2115,7 +2179,7 @@ impl ScreenView {
 
     /// Release all held remote keyboard modifiers, pressed keys, and mouse buttons.
     pub fn release_all_input(&mut self) {
-        self.pending_pointer = None;
+        self.pointer_coalescer.cancel_pending();
         self._pointer_flush_task = None;
         self.release_all_modifiers();
         if self.assist_cursor_active {
@@ -2234,10 +2298,7 @@ impl ScreenView {
         // Only clamp outside `viewport_bounds` while actively dragging (`mouse_buttons != 0`) so
         // moving into black pillarboxes or up to the Windows Close button never triggers macOS
         // Hot Corners.
-        const POINTER_INTERVAL: Duration = Duration::from_millis(8);
         let now = Instant::now();
-        let elapsed = now.duration_since(self.last_pointer_sent);
-        let should_send = elapsed >= POINTER_INTERVAL;
 
         if self.observe_only {
             if self.assist_cursor_active
@@ -2246,16 +2307,15 @@ impl ScreenView {
                 && self.assist_cursor_enabled
                 && let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, true)
             {
-                if should_send {
-                    self.pending_pointer = None;
-                    self._pointer_flush_task = None;
-                    if let Some(ref session) = self.session {
-                        self.last_pointer_sent = now;
-                        session.send_assist_cursor(true, rx, ry, 0);
+                match self.pointer_coalescer.on_move(now, rx, ry, 0) {
+                    PointerAction::SendNow(sx, sy, _) => {
+                        self._pointer_flush_task = None;
+                        if let Some(ref session) = self.session {
+                            session.send_assist_cursor(true, sx, sy, 0);
+                        }
                     }
-                } else {
-                    self.pending_pointer = Some((rx, ry));
-                    self.schedule_pointer_flush(POINTER_INTERVAL - elapsed, cx);
+                    PointerAction::ScheduleFlush(rem) => self.schedule_pointer_flush(rem, cx),
+                    PointerAction::Noop => {}
                 }
             }
             return;
@@ -2267,18 +2327,20 @@ impl ScreenView {
             // Pointer moved outside the remote Mac canvas (e.g. into black letterbox/pillarbox
             // or toward the window titlebar/Close button): drop any pending move so macOS does
             // not slam into a screen corner.
-            self.pending_pointer = None;
+            self.pointer_coalescer.cancel_pending();
             self._pointer_flush_task = None;
             return;
         };
 
-        if should_send {
-            self.pending_pointer = None;
-            self._pointer_flush_task = None;
-            self.send_pointer_dedup(rx, ry, self.mouse_buttons);
-        } else {
-            self.pending_pointer = Some((rx, ry));
-            self.schedule_pointer_flush(POINTER_INTERVAL - elapsed, cx);
+        match self.pointer_coalescer.on_move(now, rx, ry, self.mouse_buttons) {
+            PointerAction::SendNow(sx, sy, buttons) => {
+                self._pointer_flush_task = None;
+                if let Some(ref session) = self.session {
+                    session.send_pointer(sx, sy, buttons);
+                }
+            }
+            PointerAction::ScheduleFlush(rem) => self.schedule_pointer_flush(rem, cx),
+            PointerAction::Noop => {}
         }
 
         // If the user is dragging inside the remote Mac near the edge of the canvas and
@@ -2318,8 +2380,8 @@ impl ScreenView {
         let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, false) else {
             return;
         };
-        self.pending_pointer = None;
         self._pointer_flush_task = None;
+        let now = Instant::now();
         if self.observe_only {
             if event.button == MouseButton::Left
                 && self.apple_889
@@ -2328,7 +2390,7 @@ impl ScreenView {
                 && let Some(ref session) = self.session
             {
                 self.assist_cursor_active = true;
-                self.last_pointer_sent = Instant::now();
+                let _ = self.pointer_coalescer.on_button(now, rx, ry, 0);
                 session.send_assist_cursor(true, rx, ry, 0);
             }
             return;
@@ -2338,7 +2400,12 @@ impl ScreenView {
             self.queried_remote_drag_this_press = false;
         }
         self.mouse_buttons |= bit;
-        self.send_pointer_dedup(rx, ry, self.mouse_buttons);
+        if let Some((sx, sy, buttons)) =
+            self.pointer_coalescer.on_button(now, rx, ry, self.mouse_buttons)
+            && let Some(ref session) = self.session
+        {
+            session.send_pointer(sx, sy, buttons);
+        }
     }
 
     fn on_mouse_up(
@@ -2347,11 +2414,12 @@ impl ScreenView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
-        self.pending_pointer = None;
         self._pointer_flush_task = None;
+        let now = Instant::now();
         if self.observe_only {
             if event.button == MouseButton::Left && self.assist_cursor_active {
                 self.assist_cursor_active = false;
+                self.pointer_coalescer.cancel_pending();
                 if let Some(ref session) = self.session {
                     let (rx, ry) = self
                         .map_window_point_to_remote(event.position)
@@ -2370,8 +2438,12 @@ impl ScreenView {
         if bit == 1 {
             self.queried_remote_drag_this_press = false;
         }
-        if let Some((rx, ry)) = self.map_window_point_to_remote(event.position) {
-            self.send_pointer_dedup(rx, ry, self.mouse_buttons);
+        if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
+            && let Some((sx, sy, buttons)) =
+                self.pointer_coalescer.on_button(now, rx, ry, self.mouse_buttons)
+            && let Some(ref session) = self.session
+        {
+            session.send_pointer(sx, sy, buttons);
         }
     }
 
@@ -3938,5 +4010,72 @@ mod tests {
             map_viewport_point_to_remote(point(px(5100.0), px(10.0)), vp, src, 3840, 1350, true),
             Some((3839, 0))
         );
+    }
+
+    #[test]
+    fn pointer_coalescer_flushes_final_resting_dock_hover_position() {
+        let t0 = Instant::now();
+        let mut pc = PointerCoalescer::new(Duration::from_millis(8), t0);
+
+        // t=0ms: cursor sweeps over Fork (x=1500) -> sent immediately.
+        assert_eq!(
+            pc.on_move(t0, 1500, 1320, 0),
+            PointerAction::SendNow(1500, 1320, 0)
+        );
+        // t=2ms, t=4ms: cursor moves onto Sublime Text (x=1660) and STOPS within 8ms window.
+        assert_eq!(
+            pc.on_move(t0 + Duration::from_millis(2), 1580, 1320, 0),
+            PointerAction::ScheduleFlush(Duration::from_millis(6))
+        );
+        assert_eq!(
+            pc.on_move(t0 + Duration::from_millis(4), 1660, 1320, 0),
+            PointerAction::ScheduleFlush(Duration::from_millis(4))
+        );
+
+        // Trailing flush at t=8ms MUST deliver the exact final resting position (Sublime Text).
+        assert_eq!(
+            pc.on_flush(t0 + Duration::from_millis(8), 0),
+            Some((1660, 1320, 0))
+        );
+        // Second flush without movement is a no-op.
+        assert_eq!(pc.on_flush(t0 + Duration::from_millis(16), 0), None);
+        // Duplicate coordinate after interval is deduplicated.
+        assert_eq!(
+            pc.on_move(t0 + Duration::from_millis(20), 1660, 1320, 0),
+            PointerAction::Noop
+        );
+    }
+
+    #[test]
+    fn pointer_coalescer_cancels_pending_move_on_viewport_exit_and_click() {
+        let t0 = Instant::now();
+        let mut pc = PointerCoalescer::new(Duration::from_millis(8), t0);
+
+        assert_eq!(
+            pc.on_move(t0, 3800, 100, 0),
+            PointerAction::SendNow(3800, 100, 0)
+        );
+        // Pending move near edge, then cursor exits viewport into black pillarbox -> cancelled!
+        assert!(matches!(
+            pc.on_move(t0 + Duration::from_millis(2), 3835, 10, 0),
+            PointerAction::ScheduleFlush(_)
+        ));
+        pc.cancel_pending();
+        assert_eq!(pc.on_flush(t0 + Duration::from_millis(8), 0), None);
+
+        // Click cancels any pending hover and sends immediately at exact click coordinates.
+        assert!(matches!(
+            pc.on_move(t0 + Duration::from_millis(10), 1000, 500, 0),
+            PointerAction::SendNow(1000, 500, 0)
+        ));
+        assert!(matches!(
+            pc.on_move(t0 + Duration::from_millis(12), 1010, 500, 0),
+            PointerAction::ScheduleFlush(_)
+        ));
+        assert_eq!(
+            pc.on_button(t0 + Duration::from_millis(13), 1012, 502, 1),
+            Some((1012, 502, 1))
+        );
+        assert_eq!(pc.on_flush(t0 + Duration::from_millis(20), 1), None);
     }
 }
