@@ -2540,6 +2540,19 @@ impl Render for Workspace {
         let show_overlay_drawer =
             !self.is_standalone_window && in_session && self.session_drawer_open;
 
+        // Keep native macOS 10-bit EDR sublayers hidden whenever another tab is active or any
+        // workspace modal, overlay drawer, or toast notification covers the session canvas.
+        #[cfg(target_os = "macos")]
+        {
+            let covered = self.modal.is_some() || show_overlay_drawer || self.toast.is_some();
+            for tab in &self.tabs {
+                let is_active = self.active_tab == ActiveTab::Session(tab.id);
+                tab.view.update(cx, |v, _| {
+                    v.sync_workspace_visibility(is_active, covered);
+                });
+            }
+        }
+
         let active_observe = if self.active_tab == ActiveTab::ObserveGrid {
             self.observe_grid.as_ref().map(|(v, _)| v.clone())
         } else {

@@ -39,6 +39,7 @@ struct ProbeOptions {
     mode: ProbeMode,
     duration_secs: u64,
     codec: MediaCodec,
+    hdr: bool,
     virtual_display: bool,
     resize_test: bool,
     clipboard_test: bool,
@@ -201,6 +202,7 @@ async fn run_phase(
     cfg.initial_viewport = Some((1440, 900, 2.0));
     cfg.high_performance = high_performance;
     cfg.preferred_media_codec = opts.codec;
+    cfg.hdr = opts.hdr;
 
     let t0 = Instant::now();
     let (session, mut event_rx) = RfbSession::connect(cfg);
@@ -209,7 +211,13 @@ async fn run_phase(
     #[cfg(target_os = "macos")]
     let mut metal_surface = MetalSurface::new();
     #[cfg(target_os = "macos")]
-    let mut vt_decoder = MacVideoDecoder::new();
+    let mut vt_decoder = {
+        let mut dec = MacVideoDecoder::new();
+        dec.set_prefer_native_edr(opts.hdr);
+        dec
+    };
+    #[cfg(target_os = "macos")]
+    let mut hp_p010_frames = 0u64;
     #[cfg(target_os = "windows")]
     let mut mf_decoder: Option<WindowsVideoDecoder> = None;
     #[cfg(target_os = "windows")]
@@ -478,7 +486,14 @@ async fn run_phase(
 
                     let td = Instant::now();
                     #[cfg(target_os = "macos")]
-                    let ok = vt_decoder.decode(&frame).is_some();
+                    let ok = if let Some(buf) = vt_decoder.decode(&frame) {
+                        if crate::macos_video_decoder::is_hdr_p010(&buf) {
+                            hp_p010_frames += 1;
+                        }
+                        true
+                    } else {
+                        false
+                    };
                     #[cfg(target_os = "windows")]
                     let ok = {
                         if mf_decoder
@@ -581,8 +596,16 @@ async fn run_phase(
                 "FAIL: received {hp_video_units} SRTP video units ({hp_keyframes} keyframes) but hardware decoder produced 0 frames"
             ));
         } else {
+            #[cfg(target_os = "macos")]
+            let p010_note = if hp_p010_frames > 0 {
+                format!(", p010_edr={hp_p010_frames}/{hp_hw_decoded}")
+            } else {
+                String::new()
+            };
+            #[cfg(not(target_os = "macos"))]
+            let p010_note = "";
             diagnostics.push(format!(
-                "OK: High Performance hardware decode active ({hp_hw_decoded}/{hp_video_units} frames, hdr={hp_hdr}, streams={hp_video_streams}, p50={hp_p50}us p95={hp_p95}us, audio={hp_audio_decoded}/{hp_audio_packets} AAC-ELD decoded)"
+                "OK: High Performance hardware decode active ({hp_hw_decoded}/{hp_video_units} frames, hdr={hp_hdr}{p010_note}, streams={hp_video_streams}, p50={hp_p50}us p95={hp_p95}us, audio={hp_audio_decoded}/{hp_audio_packets} AAC-ELD decoded)"
             ));
         }
     } else if rfb_frames > 0 {
@@ -769,6 +792,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
         MediaCodec::H264
     };
     let mut virtual_display = true;
+    let mut hdr = false;
     let mut resize_test = false;
     let mut clipboard_test = false;
     let mut file_transfer_test = false;
@@ -803,6 +827,8 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
             };
         } else if arg == "--no-virtual-display" {
             virtual_display = false;
+        } else if arg == "--hdr" {
+            hdr = true;
         } else if arg == "--resize-test" {
             resize_test = true;
         } else if arg == "--clipboard-test" {
@@ -835,6 +861,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
         mode,
         duration_secs,
         codec,
+        hdr,
         virtual_display,
         resize_test,
         clipboard_test,

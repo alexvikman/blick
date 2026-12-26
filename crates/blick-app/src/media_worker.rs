@@ -8,7 +8,7 @@
 #![allow(unsafe_code)]
 
 use std::sync::mpsc as std_mpsc;
-#[cfg(target_os = "windows")]
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::{Arc, Mutex};
@@ -58,9 +58,14 @@ enum MediaWork {
     Audio(EncodedAudioFrame),
     SetMuted(bool),
     SetActiveDisplay(#[cfg_attr(not(target_os = "windows"), allow(dead_code))] u8),
+    #[cfg(target_os = "macos")]
+    SetPreferEdr(bool),
     Reset,
     Shutdown,
 }
+
+#[cfg(target_os = "macos")]
+type MacSurfaceSlot = Option<(SendPixelBuffer, u64)>;
 
 #[cfg(target_os = "windows")]
 pub type SecondaryBgraFrame = (u32, u32, u64, Vec<u8>);
@@ -71,7 +76,9 @@ type SecondaryBgraSlot = Arc<Mutex<Option<SecondaryBgraFrame>>>;
 pub struct MediaDecodeWorker {
     tx: std_mpsc::Sender<MediaWork>,
     #[cfg(target_os = "macos")]
-    latest_surfaces: Arc<Mutex<[Option<SendPixelBuffer>; 2]>>,
+    latest_surfaces: Arc<Mutex<[MacSurfaceSlot; 2]>>,
+    #[cfg(target_os = "macos")]
+    prefer_edr: AtomicBool,
     #[cfg(target_os = "windows")]
     secondary_bgra: SecondaryBgraSlot,
     #[cfg(target_os = "windows")]
@@ -90,7 +97,7 @@ impl MediaDecodeWorker {
         notify_tx: tokio_mpsc::UnboundedSender<MediaWorkerEvent>,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
-        let latest_surfaces: Arc<Mutex<[Option<SendPixelBuffer>; 2]>> =
+        let latest_surfaces: Arc<Mutex<[MacSurfaceSlot; 2]>> =
             Arc::new(Mutex::new([None, None]));
         let slots_bg = Arc::clone(&latest_surfaces);
 
@@ -100,14 +107,16 @@ impl MediaDecodeWorker {
                 let mut decoders = [MacVideoDecoder::new(), MacVideoDecoder::new()];
                 let mut audio: Option<MacAudioPlayer> = None;
                 let mut muted = initial_muted;
+                let frame_gen = AtomicU64::new(1);
 
                 while let Ok(work) = rx.recv() {
                     match work {
                         MediaWork::Video(frame) => {
                             let idx = usize::from(frame.display_index.min(1));
                             if let Some(pixel_buf) = decoders[idx].decode(&frame) {
+                                let g = frame_gen.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut guard) = slots_bg.lock() {
-                                    guard[idx] = Some(SendPixelBuffer(pixel_buf));
+                                    guard[idx] = Some((SendPixelBuffer(pixel_buf), g));
                                 }
                                 let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
                                     display_index: idx as u8,
@@ -133,6 +142,11 @@ impl MediaDecodeWorker {
                             }
                         }
                         MediaWork::SetActiveDisplay(_) => {}
+                        MediaWork::SetPreferEdr(prefer) => {
+                            // Keep Display #2 (`decoders[1]`) in SDR `420f` so pop-out
+                            // VirtualDisplayWindow can always paint via GPUI `paint_surface`.
+                            decoders[0].set_prefer_native_edr(prefer);
+                        }
                         MediaWork::Reset => {
                             decoders[0].reset();
                             decoders[1].reset();
@@ -151,6 +165,7 @@ impl MediaDecodeWorker {
         Self {
             tx,
             latest_surfaces,
+            prefer_edr: AtomicBool::new(false),
             join,
         }
     }
@@ -320,15 +335,33 @@ impl MediaDecodeWorker {
         self.secondary_bgra.lock().ok().and_then(|mut g| g.take())
     }
 
+    /// Enable or disable native 10-bit `P010` (`x420`) output for macOS EDR presentation.
+    #[cfg(target_os = "macos")]
+    pub fn set_prefer_edr(&self, prefer: bool) {
+        if self.prefer_edr.swap(prefer, Ordering::Relaxed) != prefer {
+            let _ = self.tx.send(MediaWork::SetPreferEdr(prefer));
+        }
+    }
+
     /// Return the latest hardware-decoded `CVPixelBuffer` for `display_index` (`0` or `1`)
     /// for zero-copy Metal presentation.
     #[cfg(target_os = "macos")]
     pub fn latest_surface(&self, display_index: u8) -> Option<CFRetained<CVPixelBuffer>> {
+        self.latest_surface_with_gen(display_index).map(|(b, _)| b)
+    }
+
+    /// Return the latest hardware-decoded `CVPixelBuffer` and its monotonic frame generation
+    /// for `display_index` (`0` or `1`).
+    #[cfg(target_os = "macos")]
+    pub fn latest_surface_with_gen(
+        &self,
+        display_index: u8,
+    ) -> Option<(CFRetained<CVPixelBuffer>, u64)> {
         let idx = usize::from(display_index.min(1));
         self.latest_surfaces
             .lock()
             .ok()
-            .and_then(|g| g[idx].as_ref().map(|s| s.0.clone()))
+            .and_then(|g| g[idx].as_ref().map(|(s, frame_gen)| (s.0.clone(), *frame_gen)))
     }
 }
 

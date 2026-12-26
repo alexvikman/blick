@@ -582,6 +582,7 @@ dependencies = [
  "image",
  "objc2-core-foundation",
  "objc2-core-video",
+ "raw-window-handle",
  "rusty_aac",
  "serde",
  "serde_json",

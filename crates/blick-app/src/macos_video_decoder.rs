@@ -9,10 +9,15 @@ use std::ptr::{self, NonNull};
 use blick_rfb::{EncodedVideoFrame, MediaCodec};
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, kCFBooleanTrue};
 use objc2_core_video::{
-    CVPixelBuffer, kCVImageBufferColorPrimaries_ITU_R_709_2,
-    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
-    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
-    kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    CVAttachmentMode, CVPixelBuffer, CVPixelBufferGetPixelFormatType,
+    kCVImageBufferColorPrimaries_ITU_R_709_2, kCVImageBufferColorPrimaries_ITU_R_2020,
+    kCVImageBufferColorPrimariesKey, kCVImageBufferTransferFunction_ITU_R_709_2,
+    kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ, kCVImageBufferTransferFunctionKey,
+    kCVImageBufferYCbCrMatrix_ITU_R_601_4, kCVImageBufferYCbCrMatrix_ITU_R_2020,
+    kCVImageBufferYCbCrMatrixKey, kCVPixelBufferIOSurfacePropertiesKey,
+    kCVPixelBufferMetalCompatibilityKey, kCVPixelBufferPixelFormatTypeKey,
+    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+    kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
 };
 use tracing::{debug, warn};
 
@@ -162,11 +167,49 @@ unsafe extern "C" fn vt_output_callback(
     }
 }
 
-/// Hardware VideoToolbox decoder yielding Metal-compatible NV12 `CVPixelBuffer`s,
-/// with automatic 10-bit HEVC Main 10 / HDR hardware tone-mapping when negotiated.
+/// Returns `true` when `pixel_buf` is 8-bit full-range NV12 (`420f`), which GPUI's
+/// `window.paint_surface` accepts directly.
+pub fn is_sdr_nv12_full_range(pixel_buf: &CVPixelBuffer) -> bool {
+    CVPixelBufferGetPixelFormatType(pixel_buf) == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+}
+
+/// Returns `true` when `pixel_buf` is 10-bit video-range `P010` (`x420`) intended for
+/// native macOS EDR presentation via `AVSampleBufferDisplayLayer`.
+pub fn is_hdr_p010(pixel_buf: &CVPixelBuffer) -> bool {
+    CVPixelBufferGetPixelFormatType(pixel_buf) == kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+}
+
+/// Stamp BT.2020 + PQ (ST 2084) attachments onto a 10-bit `P010` buffer if VideoToolbox did not
+/// already attach a transfer function from the HEVC VUI, ensuring macOS activates EDR headroom.
+fn ensure_hdr_color_attachments(pixel_buf: &CVPixelBuffer) {
+    unsafe {
+        if !pixel_buf.has_attachment(kCVImageBufferTransferFunctionKey) {
+            pixel_buf.set_attachment(
+                kCVImageBufferColorPrimariesKey,
+                kCVImageBufferColorPrimaries_ITU_R_2020.as_ref(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+            pixel_buf.set_attachment(
+                kCVImageBufferTransferFunctionKey,
+                kCVImageBufferTransferFunction_SMPTE_ST_2084_PQ.as_ref(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+            pixel_buf.set_attachment(
+                kCVImageBufferYCbCrMatrixKey,
+                kCVImageBufferYCbCrMatrix_ITU_R_2020.as_ref(),
+                CVAttachmentMode::ShouldPropagate,
+            );
+        }
+    }
+}
+
+/// Hardware VideoToolbox decoder yielding Metal-compatible NV12 (`420f`) or native 10-bit EDR
+/// `P010` (`x420`) `CVPixelBuffer`s, with automatic hardware tone-mapping when SDR output is active.
 pub struct MacVideoDecoder {
     codec: Option<MediaCodec>,
     is_hdr: bool,
+    prefer_native_edr: bool,
+    output_is_p010: bool,
     format_desc: CMFormatDescriptionRef,
     session: VTDecompressionSessionRef,
     vps: Option<Vec<u8>>,
@@ -208,12 +251,23 @@ impl MacVideoDecoder {
         Self {
             codec: None,
             is_hdr: false,
+            prefer_native_edr: false,
+            output_is_p010: false,
             format_desc: ptr::null(),
             session: ptr::null(),
             vps: None,
             sps: None,
             pps: None,
             sample_scratch: Vec::with_capacity(256 * 1024),
+        }
+    }
+
+    /// Control whether 10-bit HDR streams should decode into native `P010` (`x420`) for
+    /// `AVSampleBufferDisplayLayer` EDR presentation (`true`) or hardware tone-mapped 8-bit
+    /// `420f` for GPUI's `window.paint_surface` (`false`).
+    pub fn set_prefer_native_edr(&mut self, enable: bool) {
+        if self.prefer_native_edr != enable {
+            self.prefer_native_edr = enable;
         }
     }
 
@@ -231,6 +285,7 @@ impl MacVideoDecoder {
         }
         self.codec = None;
         self.is_hdr = false;
+        self.output_is_p010 = false;
         self.vps = None;
         self.sps = None;
         self.pps = None;
@@ -308,8 +363,10 @@ impl MacVideoDecoder {
         let sps_hdr = frame.codec == MediaCodec::Hevc
             && self.sps.as_deref().is_some_and(hevc_sps_is_10bit);
         let want_hdr = frame.is_hdr || sps_hdr;
-        if want_hdr != self.is_hdr {
+        let want_p010 = want_hdr && self.prefer_native_edr;
+        if want_hdr != self.is_hdr || want_p010 != self.output_is_p010 {
             self.is_hdr = want_hdr;
+            self.output_is_p010 = want_p010;
             params_changed = true;
         }
 
@@ -320,7 +377,11 @@ impl MacVideoDecoder {
             return None;
         }
 
-        self.decode_length_prefixed_sample()
+        let buf = self.decode_length_prefixed_sample()?;
+        if is_hdr_p010(&buf) {
+            ensure_hdr_color_attachments(&buf);
+        }
+        Some(buf)
     }
 
     fn rebuild_session(&mut self, codec: MediaCodec) -> bool {
@@ -375,7 +436,12 @@ impl MacVideoDecoder {
                 CFRelease(new_fmt);
                 return false;
             };
-            let pix_fmt = CFNumber::new_i32(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange as i32);
+            let target_pix_fmt = if self.output_is_p010 {
+                kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange
+            } else {
+                kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+            };
+            let pix_fmt = CFNumber::new_i32(target_pix_fmt as i32);
             let keys: [&CFString; 3] = [
                 kCVPixelBufferPixelFormatTypeKey,
                 kCVPixelBufferIOSurfacePropertiesKey,
@@ -418,10 +484,10 @@ impl MacVideoDecoder {
                 metal_true as *const _ as *const c_void,
             );
 
-            // For 10-bit HDR HEVC streams, configure hardware pixel-transfer tone-mapping into
-            // Rec.709 / BT.601 full-range NV12 (`420f`) so GPUI's Metal surface shader renders
-            // accurate, vibrant colors without pixel-format rejection.
-            if self.is_hdr {
+            // For 10-bit HDR HEVC streams rendered via GPUI's 8-bit SDR Metal surface, configure
+            // hardware pixel-transfer tone-mapping into Rec.709 / BT.601 full-range NV12 (`420f`).
+            // When native 10-bit EDR (`x420` / `P010`) is active, preserve native BT.2020 PQ/HLG!
+            if self.is_hdr && !self.output_is_p010 {
                 let pt_keys: [&CFString; 3] = [
                     &*kVTPixelTransferPropertyKey_DestinationColorPrimaries,
                     &*kVTPixelTransferPropertyKey_DestinationTransferFunction,
@@ -452,6 +518,7 @@ impl MacVideoDecoder {
             debug!(
                 codec = codec.label(),
                 hdr = self.is_hdr,
+                p010_edr = self.output_is_p010,
                 "VideoToolbox hardware decoder session ready"
             );
             true
@@ -543,5 +610,17 @@ mod tests {
         assert!(!hevc_sps_is_10bit(&sps_main8));
         assert!(hevc_sps_is_10bit(&sps_main10));
         assert!(!hevc_sps_is_10bit(&non_sps));
+    }
+
+    #[test]
+    fn pixel_format_fourcc_constants_match_corevideo() {
+        assert_eq!(
+            kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange,
+            u32::from_be_bytes(*b"x420")
+        );
+        assert_eq!(
+            kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+            u32::from_be_bytes(*b"420f")
+        );
     }
 }

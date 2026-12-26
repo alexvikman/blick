@@ -31,7 +31,11 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
 
 #[cfg(target_os = "macos")]
+use crate::macos_edr_layer::{MacEdrLayer, window_supports_edr};
+#[cfg(target_os = "macos")]
 use crate::macos_surface::MetalSurface;
+#[cfg(target_os = "macos")]
+use crate::macos_video_decoder::{is_hdr_p010, is_sdr_nv12_full_range};
 use crate::media_worker::{MediaDecodeWorker, MediaWorkerEvent};
 use crate::text_input::TextField;
 use crate::theme::Theme;
@@ -201,11 +205,18 @@ pub struct ScreenView {
 
     // GPU presentation state:
     // - macOS: zero-copy double-buffered CVPixelBuffer (`window.paint_surface`) + off-thread VideoToolbox HP surface
+    //   + native `AVSampleBufferDisplayLayer` sublayer for 10-bit `P010` (`x420`) EDR frames
     // - Windows/other: dirty-tile `RenderImage` cache explicitly released via `window.drop_image`
     #[cfg(target_os = "macos")]
     metal_surface: MetalSurface,
     #[cfg(target_os = "macos")]
     surface_dirty: bool,
+    #[cfg(target_os = "macos")]
+    edr_layer: MacEdrLayer,
+    #[cfg(target_os = "macos")]
+    edr_active: bool,
+    #[cfg(target_os = "macos")]
+    workspace_overlay_active: bool,
     media_worker: Option<MediaDecodeWorker>,
     _media_worker_task: Option<Task<()>>,
     secondary_window: Option<gpui::WindowHandle<crate::virtual_display_window::VirtualDisplayWindow>>,
@@ -406,6 +417,12 @@ impl ScreenView {
             metal_surface: MetalSurface::new(),
             #[cfg(target_os = "macos")]
             surface_dirty: true,
+            #[cfg(target_os = "macos")]
+            edr_layer: MacEdrLayer::new(),
+            #[cfg(target_os = "macos")]
+            edr_active: false,
+            #[cfg(target_os = "macos")]
+            workspace_overlay_active: false,
             media_worker: None,
             _media_worker_task: None,
             secondary_window: None,
@@ -853,8 +870,37 @@ impl ScreenView {
         self._media_worker_task = None;
         #[cfg(target_os = "macos")]
         {
+            self.edr_layer.hide();
+            self.edr_active = false;
             self.surface_dirty = true;
         }
+    }
+
+    /// Notify this session view whether it is the active tab and whether any workspace-level
+    /// modal, drawer, or toast is covering it. Immediately hides the native macOS EDR sublayer
+    /// whenever covered or inactive so GPUI overlays are never obscured.
+    #[cfg(target_os = "macos")]
+    pub fn sync_workspace_visibility(&mut self, is_active_tab: bool, overlay_covered: bool) {
+        let blocked = !is_active_tab || overlay_covered;
+        self.workspace_overlay_active = blocked;
+        if blocked {
+            self.edr_layer.hide();
+            self.edr_active = false;
+            if let Some(ref worker) = self.media_worker {
+                worker.set_prefer_edr(false);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn has_local_overlay_chrome(&self, window: &Window) -> bool {
+        let has_visible_toasts = self.file_transfers.iter().any(|r| !r.dismissed_toast);
+        self.special_keys_open
+            || self.curtain_active
+            || self.server_curtain_active
+            || (window.is_fullscreen() && self.fullscreen_hud_visible)
+            || !self.remote_drag_paths.is_empty()
+            || has_visible_toasts
     }
 
     pub fn emit_open_files(&mut self, cx: &mut Context<Self>) {
@@ -1260,7 +1306,11 @@ impl ScreenView {
     pub fn release_gpu_textures(&mut self, window: &mut Window) {
         self.clear_hp_media_state();
         #[cfg(target_os = "macos")]
-        self.metal_surface.clear();
+        {
+            self.edr_layer.detach();
+            self.edr_active = false;
+            self.metal_surface.clear();
+        }
         #[cfg(not(target_os = "macos"))]
         for (_, tile) in self.gpu_tiles.drain() {
             let _ = window.drop_image(tile.image);
@@ -2718,8 +2768,18 @@ impl ScreenView {
                 .hp_codec
                 .map(|c| c.label())
                 .unwrap_or("Video");
+            #[cfg(target_os = "macos")]
+            let hdr_suffix = if self.edr_active {
+                " · 10-bit EDR"
+            } else if self.hp_hdr_active {
+                " · HDR"
+            } else {
+                ""
+            };
+            #[cfg(not(target_os = "macos"))]
+            let hdr_suffix = if self.hp_hdr_active { " · HDR" } else { "" };
             format!(
-                "{enc_badge} · {}×{} ({:.0}×) · {} fps · {codec}",
+                "{enc_badge} · {}×{} ({:.0}×) · {} fps · {codec}{hdr_suffix}",
                 self.fb_width, self.fb_height, self.display_density, self.stats.fps
             )
         } else {
@@ -2839,17 +2899,29 @@ impl ScreenView {
                                     theme,
                                 ))
                                 .when(cfg!(target_os = "macos"), |el| {
+                                    #[cfg(target_os = "macos")]
+                                    let hdr_label = if self.edr_active {
+                                        "10-bit EDR"
+                                    } else if self.hp_hdr_active {
+                                        "HDR Active"
+                                    } else if self.config.hdr {
+                                        "Requested"
+                                    } else {
+                                        "Off"
+                                    };
+                                    #[cfg(not(target_os = "macos"))]
+                                    let hdr_label = if self.hp_hdr_active {
+                                        "Active"
+                                    } else if self.config.hdr {
+                                        "Requested"
+                                    } else {
+                                        "Off"
+                                    };
                                     el.child(popover_row(
-                                        "HDR (10-bit)",
+                                        "HDR (10-bit EDR)",
                                         toolbar_pill(
                                             "pop-hdr-toggle",
-                                            if self.hp_hdr_active {
-                                                "Active"
-                                            } else if self.config.hdr {
-                                                "Requested"
-                                            } else {
-                                                "Off"
-                                            },
+                                            hdr_label,
                                             self.hp_hdr_active || self.config.hdr,
                                             theme,
                                             cx.listener(|this, _, _, cx| {
@@ -3933,10 +4005,24 @@ impl Element for ScreenCanvasElement {
             // Pull updated framebuffer data ONLY after the first decoded frame arrives and
             // ONLY when the RFB generation counter actually advanced.
             #[cfg(target_os = "macos")]
+            let can_use_edr = view.hp_active
+                && view.hp_hdr_active
+                && view.active_virtual_display == 0
+                && view.state == ConnectionState::Connected
+                && !view.workspace_overlay_active
+                && !view.has_local_overlay_chrome(window)
+                && window_supports_edr(window);
+
+            #[cfg(target_os = "macos")]
+            if let Some(ref worker) = view.media_worker {
+                worker.set_prefer_edr(can_use_edr);
+            }
+
+            #[cfg(target_os = "macos")]
             let hp_surface_opt = if view.hp_active {
                 view.media_worker
                     .as_ref()
-                    .and_then(|w| w.latest_surface(view.active_virtual_display))
+                    .and_then(|w| w.latest_surface_with_gen(view.active_virtual_display))
             } else {
                 None
             };
@@ -4088,12 +4174,44 @@ impl Element for ScreenCanvasElement {
 
             let hitbox = window.insert_hitbox(viewport, HitboxBehavior::Normal);
 
+            // Present 10-bit `P010` (`x420`) HDR frames via the native `AVSampleBufferDisplayLayer`
+            // when the local display supports EDR and no GPUI overlay covers the canvas. Never pass
+            // a non-`420f` surface to GPUI's `window.paint_surface`.
+            #[cfg(target_os = "macos")]
+            let surface = match hp_surface_opt {
+                Some((buf, frame_gen)) if can_use_edr && is_hdr_p010(&buf) => {
+                    let presented =
+                        view.edr_layer
+                            .sync_and_present(window, viewport, true, Some((&buf, frame_gen)));
+                    view.edr_active = presented;
+                    if presented {
+                        None
+                    } else {
+                        view.metal_surface.current()
+                    }
+                }
+                Some((buf, _)) => {
+                    view.edr_layer.hide();
+                    view.edr_active = false;
+                    if is_sdr_nv12_full_range(&buf) {
+                        Some(buf)
+                    } else {
+                        view.metal_surface.current()
+                    }
+                }
+                None => {
+                    view.edr_layer.hide();
+                    view.edr_active = false;
+                    view.metal_surface.current()
+                }
+            };
+
             ScreenCanvasPrepaint {
                 viewport,
                 hitbox,
                 cursor_style: view.remote_cursor_style,
                 #[cfg(target_os = "macos")]
-                surface: hp_surface_opt.or_else(|| view.metal_surface.current()),
+                surface,
                 #[cfg(not(target_os = "macos"))]
                 tiles,
                 bg_color: view.theme.canvas_bg,

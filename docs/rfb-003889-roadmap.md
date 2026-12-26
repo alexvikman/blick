@@ -22,7 +22,7 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 | 12 | Raw HID Reports (`0x26` `HIDReport`) & Media / Special Keys | **Done** | `blick-rfb`, `blick-app` |
 | 13 | Session Control Extensions (`ModifySession` / `SecondaryUpdates`) & EDR Investigation | **Done** | `blick-rfb`, `docs` |
 | 14 | RSA Host-Key TOFU Pinning & Key-Change Warning (`Security Type 33`) | **Done** | `blick-rfb`, `blick-vault`, `blick-app` |
-| 15 | Native 10-Bit EDR Presentation (`AVSampleBufferDisplayLayer` + `P010`) on macOS | **Planned** | `blick-app`, `docs` |
+| 15 | Native 10-Bit EDR Presentation (`AVSampleBufferDisplayLayer` + `P010`) on macOS | **Done** | `blick-app`, `docs` |
 
 ---
 

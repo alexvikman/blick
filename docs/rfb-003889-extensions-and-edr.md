@@ -21,20 +21,20 @@ In current macOS `screensharingd`, both versions validate framing, log the field
 
 ---
 
-## 3. macOS 10-Bit EDR (`P010` / `RGBA16Float`) Presentation Path
+## 3. macOS 10-Bit EDR (`P010` / `AVSampleBufferDisplayLayer`) Presentation Pipeline
 
-### Current Pipeline (Hardware Tone-Mapped SDR)
-When HDR is enabled (`DISPLAY_MODE_FLAG_HDR` in `0x1d`), macOS encodes High Performance video using 10-bit HEVC Main 10 (`P010` / `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange`). In `crates/blick-app/src/macos_video_decoder.rs`, VideoToolbox decodes the 10-bit HEVC stream and uses hardware pixel transfer (`kVTPixelTransferPropertyKey_Destination*`) to tone-map and convert directly to 8-bit full-range NV12 (`420f`) for zero-copy Metal presentation via GPUI's `window.paint_surface`.
-
-### Why GPUI `0.3.0` Currently Restricts `paint_surface` to 8-Bit SDR
+### Why GPUI `0.3.0` Restricts `paint_surface` to 8-Bit SDR
 In `gpui_platform_apple 0.3.0` (`src/metal_renderer.rs`):
 1. The window `CAMetalLayer` is configured with `MTLPixelFormat::BGRA8Unorm` (line 186) without `wantsExtendedDynamicRangeContent = YES` or an extended-range color space (`kCGColorSpaceExtendedLinearDisplayP3`).
 2. `draw_surfaces()` asserts `pixel_format == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange` (`420f`, line 1216), binds plane 0 as `MTLPixelFormat::R8Unorm` and plane 1 as `MTLPixelFormat::RG8Unorm` (lines 1247–1248), and runs a fixed 8-bit YCbCr-to-RGB shader.
 
-### Recommended Paths for Native 10-Bit EDR Output
-1. **Native `AVSampleBufferDisplayLayer` Sublayer (Lowest Latency, Zero Shader Maintenance):**
-   - Attach an `AVSampleBufferDisplayLayer` (or Metal EDR sublayer) clipped to the session canvas bounds when an HDR 10-bit stream is active, feeding `CMSampleBuffer` / `CVPixelBuffer` (`x420` / `P010`) directly to macOS WindowServer.
-   - macOS automatically activates display EDR headroom on ProMotion/XDR displays and applies system PQ/HLG tone-mapping while GPUI renders titlebar and overlay popovers above or around the canvas.
-2. **Extended GPUI Metal Renderer (`RGBA16Float` + `x420`):**
-   - Configure the `CAMetalLayer` with `MTLPixelFormat::RGBA16Float`, `wantsExtendedDynamicRangeContent = true`, and `CGColorSpace(kCGColorSpaceExtendedLinearDisplayP3)`.
-   - Extend `draw_surfaces()` to accept `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` (`R16Unorm` + `RG16Unorm`) with a BT.2020 + PQ (ST 2084) / HLG EOTF Metal fragment shader.
+### Implemented Native 10-Bit EDR Architecture (`macos_edr_layer.rs` + `macos_video_decoder.rs`)
+1. **Dynamic EDR Capability Detection:** `macos_edr_layer::window_supports_edr(window)` queries `NSScreen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.01` on the exact screen hosting the GPUI window (via `raw_window_handle::HasWindowHandle` -> `NSView` -> `NSWindow.screen`), falling back to `NSScreen.mainScreen`.
+2. **Dual-Mode VideoToolbox Decode (`MacVideoDecoder`):**
+   - When an HDR 10-bit HEVC Main 10 stream is active **and** EDR presentation is enabled, VideoToolbox outputs native `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` (`x420` / `P010`) without SDR pixel-transfer tone-mapping, preserving BT.2020 + PQ (ST 2084) / HLG CoreVideo color attachments (`ensure_hdr_color_attachments`).
+   - Whenever the display is SDR-only or any UI overlay covers the canvas, `MediaDecodeWorker::set_prefer_edr(false)` switches VideoToolbox back to hardware tone-mapped 8-bit `420f` so GPUI's `window.paint_surface` continues rendering live frames behind translucent popovers and modals.
+3. **Zero-Copy `AVSampleBufferDisplayLayer` Sublayer (`MacEdrLayer`):**
+   - Lazily attaches an `AVSampleBufferDisplayLayer` (`videoGravity = AVLayerVideoGravityResizeAspect`, `zPosition = 1.0`, `wantsExtendedDynamicRangeContent = YES` when supported) to the GPUI `NSView`'s backing `CALayer`.
+   - Tracks viewport layout tear-free inside `CATransaction` (`setDisableActions:YES`), respects `root_layer.isGeometryFlipped`, wraps each new `P010` `CVPixelBuffer` in an immediate-display `CMSampleBuffer` (`kCMSampleAttachmentKey_DisplayImmediately = kCFBooleanTrue`), and flushes automatically if `status == AVQueuedSampleBufferRenderingStatusFailed`.
+   - Automatically hides on any popover, modal, drawer, curtain, toast, fullscreen HUD, or tab switch, and detaches cleanly on disconnect/drop.
+   - `window.paint_surface` is strictly guarded by `is_sdr_nv12_full_range(&buf)` in both `ScreenView` and `VirtualDisplayWindow` so a `P010` buffer can never trigger GPUI's `420f` assertion.

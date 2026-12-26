@@ -596,7 +596,9 @@ impl Element for VirtualDisplayCanvasElement {
         window.paint_quad(fill(bounds, prepaint.bg_color));
 
         #[cfg(target_os = "macos")]
-        if let Some(ref surface) = prepaint.surface {
+        if let Some(ref surface) = prepaint.surface
+            && crate::macos_video_decoder::is_sdr_nv12_full_range(surface)
+        {
             window.paint_surface(prepaint.viewport, surface.clone());
         }
 

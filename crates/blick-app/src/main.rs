@@ -10,6 +10,8 @@ mod file_transfer;
 mod host_editor;
 #[cfg(target_os = "macos")]
 mod macos_audio;
+#[cfg(target_os = "macos")]
+mod macos_edr_layer;
 mod macos_hotkeys;
 #[cfg(target_os = "macos")]
 mod macos_surface;
