@@ -12,10 +12,9 @@
 mod imp {
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::Once;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::{Mutex, Once};
 
-    use parking_lot::Mutex;
     use tokio::sync::mpsc::UnboundedSender;
 
     type Lresult = isize;
@@ -109,7 +108,9 @@ mod imp {
 
     pub fn activate(owner_id: u64, tx: UnboundedSender<bool>) {
         ensure_hook_installed();
-        *ACTIVE_TX.lock() = Some(tx);
+        if let Ok(mut guard) = ACTIVE_TX.lock() {
+            *guard = Some(tx);
+        }
         ACTIVE_OWNER_ID.store(owner_id, Ordering::Release);
         CAPTURE_ACTIVE.store(true, Ordering::Release);
     }
@@ -119,7 +120,9 @@ mod imp {
             CAPTURE_ACTIVE.store(false, Ordering::Release);
             WIN_HELD.store(false, Ordering::Release);
             ACTIVE_OWNER_ID.store(0, Ordering::Release);
-            *ACTIVE_TX.lock() = None;
+            if let Ok(mut guard) = ACTIVE_TX.lock() {
+                *guard = None;
+            }
         }
     }
 
@@ -151,7 +154,7 @@ mod imp {
     }
 
     #[inline]
-    unsafe fn is_our_window_foreground() -> bool {
+    fn is_our_window_foreground() -> bool {
         let fg = unsafe { GetForegroundWindow() };
         if fg.is_null() {
             return false;
@@ -163,7 +166,7 @@ mod imp {
 
     #[inline]
     fn notify_win_state(down: bool) {
-        if let Some(guard) = ACTIVE_TX.try_lock()
+        if let Ok(guard) = ACTIVE_TX.try_lock()
             && let Some(ref tx) = *guard
         {
             let _ = tx.send(down);
@@ -191,7 +194,7 @@ mod imp {
 
                 if is_down
                     && CAPTURE_ACTIVE.load(Ordering::Acquire)
-                    && unsafe { is_our_window_foreground() }
+                    && is_our_window_foreground()
                 {
                     if !WIN_HELD.swap(true, Ordering::AcqRel) {
                         notify_win_state(true);
