@@ -1553,106 +1553,10 @@ impl Workspace {
                     .when(cfg!(target_os = "windows"), |el| el.mr(px(4.0)))
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when_some(active_session.zip(active_snap), |el, (sv, snap)| {
-                        let sv_vd = sv.clone();
-                        let sv_hp = sv.clone();
                         let sv_audio = sv.clone();
-                        let sv_disp = sv.clone();
-                        let sv_qual = sv.clone();
-                        let sv_cap = sv.clone();
-                        let sv_act = sv.clone();
                         let sv_files = sv.clone();
-                        let sv_pop = sv.clone();
-                        let hp_label: &'static str = if snap.high_performance_active {
-                            match snap.high_performance_codec {
-                                Some(blick_rfb::MediaCodec::Hevc) => "HP · HEVC",
-                                Some(blick_rfb::MediaCodec::H264) => "HP · H.264",
-                                None => "HP · 60fps",
-                            }
-                        } else if snap.high_performance_requested {
-                            "HP…"
-                        } else {
-                            "HP"
-                        };
-                        let badge = if snap.apple_889 {
-                            if snap.on_virtual_display && snap.density >= 1.5 {
-                                "ARD · 2×"
-                            } else if snap.encrypted {
-                                "ARD · Enc"
-                            } else {
-                                "ARD"
-                            }
-                        } else if snap.ssh_tunnel {
-                            "SSH"
-                        } else {
-                            ""
-                        };
-                        let res_label = if snap.state == ConnectionState::Connected {
-                            format!("{}×{}", snap.fb_width, snap.fb_height)
-                        } else {
-                            String::new()
-                        };
-                        let disp_label: &'static str = match snap.selected_display {
-                            None => "All Displays",
-                            Some(0) => "Display 1",
-                            Some(1) => "Display 2",
-                            Some(2) => "Display 3",
-                            Some(_) => "Display N",
-                        };
-                        el.when(!badge.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(theme.accent_soft)
-                                    .text_size(px(10.0))
-                                    .text_color(theme.accent)
-                                    .child(badge),
-                            )
-                        })
-                        .when(!res_label.is_empty(), |row| {
-                            row.child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(10.0))
-                                    .text_color(theme.text_muted)
-                                    .child(SharedString::from(res_label)),
-                            )
-                        })
-                        .when(snap.apple_889 && snap.supports_virtual_display, |row| {
-                            row.child(titlebar_session_pill(
-                                "tb-vd-mode",
-                                if snap.virtual_display {
-                                    "Match Win"
-                                } else {
-                                    "Physical"
-                                },
-                                snap.on_virtual_display,
-                                theme,
-                                move |_, _, cx| {
-                                    sv_vd.update(cx, |v, cx| v.toggle_virtual_display(cx));
-                                },
-                            ))
-                        })
-                        .when(
-                            snap.apple_889
-                                && snap.supports_virtual_display
-                                && snap.on_virtual_display,
-                            |row| {
-                                row.child(titlebar_session_pill(
-                                    "tb-hp-mode",
-                                    hp_label,
-                                    snap.high_performance_active
-                                        || snap.high_performance_requested,
-                                    theme,
-                                    move |_, _, cx| {
-                                        sv_hp.update(cx, |v, cx| v.toggle_high_performance(cx));
-                                    },
-                                ))
-                            },
-                        )
-                        .when(
+                        let sv_menu = sv.clone();
+                        el.when(
                             cfg!(target_os = "macos") && snap.high_performance_active,
                             |row| {
                                 row.child(titlebar_session_pill(
@@ -1666,48 +1570,6 @@ impl Workspace {
                                 ))
                             },
                         )
-                        .when(!snap.on_virtual_display && snap.screens_len > 1, |row| {
-                            row.child(titlebar_session_pill(
-                                "tb-disp-cycle",
-                                disp_label,
-                                snap.selected_display.is_some(),
-                                theme,
-                                move |_, _, cx| {
-                                    sv_disp.update(cx, |v, cx| v.cycle_display(cx));
-                                },
-                            ))
-                        })
-                        .child(titlebar_session_pill(
-                            "tb-quality",
-                            snap.quality.label(),
-                            false,
-                            theme,
-                            move |_, _, cx| {
-                                sv_qual.update(cx, |v, cx| v.cycle_quality(cx));
-                            },
-                        ))
-                        .child(titlebar_session_pill(
-                            "tb-capture",
-                            if snap.keyboard_capture {
-                                "Captured"
-                            } else {
-                                "Capture"
-                            },
-                            snap.keyboard_capture,
-                            theme,
-                            move |_, _, cx| {
-                                sv_cap.update(cx, |v, cx| v.toggle_keyboard_capture(cx));
-                            },
-                        ))
-                        .child(titlebar_session_pill(
-                            "tb-actions",
-                            "Actions",
-                            snap.special_keys_open,
-                            theme,
-                            move |_, _, cx| {
-                                sv_act.update(cx, |v, cx| v.toggle_special_keys(cx));
-                            },
-                        ))
                         .child(titlebar_session_pill(
                             "tb-files",
                             "Files",
@@ -1717,17 +1579,15 @@ impl Workspace {
                                 sv_files.update(cx, |v, cx| v.emit_open_files(cx));
                             },
                         ))
-                        .when(!self.is_standalone_window, |row| {
-                            row.child(titlebar_session_pill(
-                                "tb-popout",
-                                "Pop Out",
-                                false,
-                                theme,
-                                move |_, _, cx| {
-                                    sv_pop.update(cx, |v, cx| v.emit_pop_out(cx));
-                                },
-                            ))
-                        })
+                        .child(titlebar_session_pill(
+                            "tb-session-menu",
+                            "Session ▾",
+                            snap.session_menu_open,
+                            theme,
+                            move |_, _, cx| {
+                                sv_menu.update(cx, |v, cx| v.toggle_special_keys(cx));
+                            },
+                        ))
                     })
                     .when_some(update_pill, |el, pill| el.child(pill))
                     .when(!in_session && !self.is_standalone_window, |el| {

@@ -41,7 +41,10 @@ pub struct DirtyTile {
     pub pixel_y: u32,
     pub width: u32,
     pub height: u32,
-    /// Tightly packed BGRA8888 pixels (`width * height * 4`).
+    /// Neighbor pixel border included on all 4 sides (`1` px) so GPU bilinear filtering
+    /// samples adjacent tile pixels instead of transparent sprite-atlas padding.
+    pub border: u32,
+    /// Tightly packed BGRA8888 pixels (`(width + 2*border) * (height + 2*border) * 4`).
     pub bgra: Vec<u8>,
 }
 
@@ -338,6 +341,20 @@ impl Framebuffer {
                 if resized || dst_seg != src_seg {
                     dst_seg.copy_from_slice(src_seg);
                     self.dirty_tiles[ty * tiles_x + tx] = true;
+                    // Also refresh neighboring tile 1-px gutters when edge rows/columns change.
+                    let in_tile_y = row % (TILE_SIZE as usize);
+                    if in_tile_y == 0 && ty > 0 {
+                        self.dirty_tiles[(ty - 1) * tiles_x + tx] = true;
+                    } else if in_tile_y + 1 == (TILE_SIZE as usize) && ty + 1 < self.tiles_y as usize
+                    {
+                        self.dirty_tiles[(ty + 1) * tiles_x + tx] = true;
+                    }
+                    if tx > 0 {
+                        self.dirty_tiles[ty * tiles_x + (tx - 1)] = true;
+                    }
+                    if tx + 1 < tiles_x {
+                        self.dirty_tiles[ty * tiles_x + (tx + 1)] = true;
+                    }
                     any_changed = true;
                 }
             }
@@ -362,10 +379,11 @@ impl Framebuffer {
         let x1_incl = x.saturating_add(w).min(self.width).saturating_sub(1);
         let y1_incl = y.saturating_add(h).min(self.height).saturating_sub(1);
 
-        let tx0 = x0 / TILE_SIZE;
-        let ty0 = y0 / TILE_SIZE;
-        let tx1 = x1_incl / TILE_SIZE;
-        let ty1 = y1_incl / TILE_SIZE;
+        // Expand tile dirty bounds by 1 px so neighboring tiles refresh their 1-px bilinear gutter.
+        let tx0 = x0.saturating_sub(1) / TILE_SIZE;
+        let ty0 = y0.saturating_sub(1) / TILE_SIZE;
+        let tx1 = (x1_incl + 1).min(self.width - 1) / TILE_SIZE;
+        let ty1 = (y1_incl + 1).min(self.height - 1) / TILE_SIZE;
 
         for ty in ty0..=ty1 {
             let row_off = (ty * self.tiles_x) as usize;
@@ -914,14 +932,35 @@ impl Framebuffer {
                 let py = ty * TILE_SIZE;
                 let tw = TILE_SIZE.min(self.width - px);
                 let th = TILE_SIZE.min(self.height - py);
-                let row_bytes = (tw as usize) * 4;
+                const BORDER: u32 = 1;
+                let padded_w = (tw + BORDER * 2) as usize;
+                let padded_h = (th + BORDER * 2) as usize;
+                let padded_row_bytes = padded_w * 4;
+                let max_x = (self.width - 1) as isize;
+                let max_y = (self.height - 1) as isize;
 
-                let mut buf = vec![0u8; row_bytes * (th as usize)];
-                for row in 0..th as usize {
-                    let s_off = (py as usize + row) * stride + (px as usize) * 4;
-                    let d_off = row * row_bytes;
-                    buf[d_off..d_off + row_bytes]
-                        .copy_from_slice(&self.pixels[s_off..s_off + row_bytes]);
+                let mut buf = vec![0u8; padded_row_bytes * padded_h];
+                for dst_row in 0..padded_h {
+                    let sy = ((py as isize) + (dst_row as isize) - (BORDER as isize)).clamp(0, max_y) as usize;
+                    let src_row_off = sy * stride;
+                    let dst_row_off = dst_row * padded_row_bytes;
+
+                    // Left 1-px neighbor (or clamped edge pixel)
+                    let left_x = ((px as isize) - 1).clamp(0, max_x) as usize;
+                    buf[dst_row_off..dst_row_off + 4]
+                        .copy_from_slice(&self.pixels[src_row_off + left_x * 4..src_row_off + left_x * 4 + 4]);
+
+                    // Interior `tw` pixels (bulk memcpy)
+                    let inner_bytes = (tw as usize) * 4;
+                    let s_inner = src_row_off + (px as usize) * 4;
+                    buf[dst_row_off + 4..dst_row_off + 4 + inner_bytes]
+                        .copy_from_slice(&self.pixels[s_inner..s_inner + inner_bytes]);
+
+                    // Right 1-px neighbor (or clamped edge pixel)
+                    let right_x = ((px + tw) as isize).clamp(0, max_x) as usize;
+                    let r_dst = dst_row_off + 4 + inner_bytes;
+                    buf[r_dst..r_dst + 4]
+                        .copy_from_slice(&self.pixels[src_row_off + right_x * 4..src_row_off + right_x * 4 + 4]);
                 }
 
                 out.push(DirtyTile {
@@ -931,6 +970,7 @@ impl Framebuffer {
                     pixel_y: py,
                     width: tw,
                     height: th,
+                    border: BORDER,
                     bgra: buf,
                 });
             }
