@@ -45,6 +45,12 @@ pub enum ScreenViewEvent {
         host_label: String,
         ssh: SshConnectConfig,
     },
+    /// Emitted when an RSA-SRP (`Type 33`) host public key is observed on first connect (TOFU)
+    /// or explicitly accepted by the user after a key-change warning.
+    HostKeyObserved {
+        fingerprint: String,
+        replace_existing: bool,
+    },
     PopOutRequested,
     CloseRequested,
 }
@@ -54,6 +60,10 @@ pub enum ScreenViewEvent {
 pub enum ConnectionState {
     Connecting(String),
     Connected,
+    HostKeyMismatch {
+        expected: String,
+        actual: String,
+    },
     Error(String),
     Disconnected,
 }
@@ -155,6 +165,7 @@ pub struct ScreenView {
     server_is_apple: bool,
     apple_889: bool,
     encrypted: bool,
+    host_rsa_fingerprint: Option<String>,
     supports_virtual_display: bool,
     supports_file_copy: bool,
     supports_keyboard_sync: bool,
@@ -357,6 +368,7 @@ impl ScreenView {
             server_is_apple: false,
             apple_889: false,
             encrypted: false,
+            host_rsa_fingerprint: None,
             supports_virtual_display: false,
             supports_file_copy: false,
             supports_keyboard_sync: false,
@@ -1406,6 +1418,7 @@ impl ScreenView {
                 supports_drag_drop,
                 supports_assist_cursor,
                 supports_hid_report: _,
+                host_rsa_fingerprint,
             } => {
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
@@ -1416,6 +1429,16 @@ impl ScreenView {
                 self.server_is_apple = server_is_apple;
                 self.apple_889 = apple_889;
                 self.encrypted = encrypted;
+                self.host_rsa_fingerprint = host_rsa_fingerprint.clone();
+                if let Some(fp) = host_rsa_fingerprint
+                    && self.config.expected_rsa_fingerprint.is_none()
+                {
+                    self.config.expected_rsa_fingerprint = Some(fp.clone());
+                    cx.emit(ScreenViewEvent::HostKeyObserved {
+                        fingerprint: fp,
+                        replace_existing: false,
+                    });
+                }
                 self.supports_virtual_display = supports_virtual_display;
                 self.supports_file_copy = supports_file_copy;
                 self.supports_keyboard_sync = supports_keyboard_sync;
@@ -1676,6 +1699,13 @@ impl ScreenView {
                 }
                 cx.notify();
             }
+            RfbEvent::HostKeyMismatch { expected, actual } => {
+                self.state = ConnectionState::HostKeyMismatch { expected, actual };
+                self.session = None;
+                self.close_secondary_window(cx);
+                cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                cx.notify();
+            }
             RfbEvent::Error(err) => {
                 self.state = ConnectionState::Error(err);
                 self.session = None;
@@ -1683,7 +1713,10 @@ impl ScreenView {
                 cx.notify();
             }
             RfbEvent::Disconnected => {
-                if !matches!(self.state, ConnectionState::Error(_)) {
+                if !matches!(
+                    self.state,
+                    ConnectionState::Error(_) | ConnectionState::HostKeyMismatch { .. }
+                ) {
                     self.state = ConnectionState::Disconnected;
                 }
                 self.session = None;
@@ -2382,6 +2415,139 @@ impl ScreenView {
                             ),
                     ),
             ),
+            ConnectionState::HostKeyMismatch { expected, actual } => {
+                let actual_for_trust = actual.clone();
+                Some(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(theme.overlay_backdrop)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .w(px(480.0))
+                                .p(px(24.0))
+                                .rounded(px(12.0))
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.status_error)
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .text_size(px(15.0))
+                                        .font_weight(gpui::FontWeight::SEMIBOLD)
+                                        .text_color(theme.status_error)
+                                        .child("Remote Mac Host Key Changed"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_secondary)
+                                        .child(SharedString::from(format!(
+                                            "The RSA host key presented by {} does not match the fingerprint pinned in your vault. Connection was aborted before sending credentials. This can happen after reinstalling macOS, or it could indicate an intercepted connection.",
+                                            self.host_label()
+                                        ))),
+                                )
+                                .child(
+                                    div()
+                                        .p(px(10.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.input_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child("Pinned SHA-256 Fingerprint:"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_primary)
+                                                        .child(SharedString::from(expected.clone())),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child("Presented SHA-256 Fingerprint:"),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.status_error)
+                                                        .child(SharedString::from(actual.clone())),
+                                                ),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .justify_end()
+                                        .gap(px(8.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            div()
+                                                .id("hostkey-trust-btn")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.input_bg)
+                                                .border_1()
+                                                .border_color(theme.status_error)
+                                                .text_color(theme.status_error)
+                                                .text_size(px(12.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.config.expected_rsa_fingerprint =
+                                                        Some(actual_for_trust.clone());
+                                                    cx.emit(ScreenViewEvent::HostKeyObserved {
+                                                        fingerprint: actual_for_trust.clone(),
+                                                        replace_existing: true,
+                                                    });
+                                                    this.reconnect(cx);
+                                                }))
+                                                .child("Trust New Key & Reconnect"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("hostkey-cancel-btn")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent)
+                                                .text_color(theme.accent_fg)
+                                                .text_size(px(12.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(|_, _, _, cx| {
+                                                    cx.emit(ScreenViewEvent::CloseRequested);
+                                                }))
+                                                .child("Cancel & Close"),
+                                        ),
+                                ),
+                        ),
+                )
+            }
             ConnectionState::Error(err) => Some(
                 div()
                     .absolute()
@@ -3185,9 +3351,27 @@ impl ScreenView {
                     .child(
                         div()
                             .pt(px(2.0))
-                            .text_size(px(10.5))
-                            .text_color(theme.text_muted)
-                            .child(SharedString::from(stats_line)),
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(theme.text_muted)
+                                    .child(SharedString::from(stats_line)),
+                            )
+                            .when_some(self.host_rsa_fingerprint.clone(), |el, fp| {
+                                let label = format!(
+                                    "RSA Host Key Verified · {}",
+                                    blick_rfb::short_rsa_fingerprint(&fp)
+                                );
+                                el.child(
+                                    div()
+                                        .text_size(px(10.5))
+                                        .text_color(theme.status_connected)
+                                        .child(SharedString::from(label)),
+                                )
+                            }),
                     ),
             )
     }

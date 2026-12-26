@@ -189,6 +189,7 @@ impl ObserveGridView {
         cfg.quality = QualityProfile::LowBandwidth;
         cfg.observe_only = true;
         cfg.ask_for_permission = slot.host.ask_for_permission;
+        cfg.expected_rsa_fingerprint = slot.host.rsa_host_fingerprint.clone();
         if slot.host.ask_for_permission {
             cfg.requester_name = slot.host.username.clone();
         }
@@ -243,6 +244,13 @@ impl ObserveGridView {
             }
             RfbEvent::Stats(st) => {
                 slot.fps = st.fps;
+                cx.notify();
+            }
+            RfbEvent::HostKeyMismatch { .. } => {
+                slot.connected = false;
+                slot.session = None;
+                slot.status = "Key Changed".to_string();
+                slot.error = Some("RSA host key changed — open session to verify.".to_string());
                 cx.notify();
             }
             RfbEvent::Error(err) => {

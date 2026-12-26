@@ -139,6 +139,10 @@ pub struct MacHost {
     /// Use Ask-for-Permission guest access (`DHAskUser` Type 31/32) instead of password auth.
     #[serde(default)]
     pub ask_for_permission: bool,
+    /// Pinned SHA-256 fingerprint of this Mac's `RFB 003.889` Security Type `33` RSA host key
+    /// (TOFU-pinned on first RSA-SRP connection and verified on subsequent connects).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rsa_host_fingerprint: Option<String>,
     #[serde(default)]
     pub default_quality: QualityPreset,
     #[serde(default)]
@@ -186,6 +190,7 @@ impl MacHost {
             high_performance: false,
             display_mode: None,
             ask_for_permission: false,
+            rsa_host_fingerprint: None,
             default_quality: QualityPreset::Auto,
             default_scaling: ScalingMode::Fit,
             notes: String::new(),
@@ -251,6 +256,9 @@ impl Zeroize for MacHost {
         }
         if let Some(ref mut su) = self.ssh_username {
             su.zeroize();
+        }
+        if let Some(ref mut fp) = self.rsa_host_fingerprint {
+            fp.zeroize();
         }
         for t in &mut self.tags {
             t.zeroize();

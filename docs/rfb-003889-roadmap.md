@@ -21,6 +21,8 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 | 11 | Windows Optional Hardware HEVC (H.265) Decoder | **Done** | `blick-app`, `blick-vault`, `blick-rfb` |
 | 12 | Raw HID Reports (`0x26` `HIDReport`) & Media / Special Keys | **Done** | `blick-rfb`, `blick-app` |
 | 13 | Session Control Extensions (`ModifySession` / `SecondaryUpdates`) & EDR Investigation | **Done** | `blick-rfb`, `docs` |
+| 14 | RSA Host-Key TOFU Pinning & Key-Change Warning (`Security Type 33`) | **Done** | `blick-rfb`, `blick-vault`, `blick-app` |
+| 15 | Native 10-Bit EDR Presentation (`AVSampleBufferDisplayLayer` + `P010`) on macOS | **Planned** | `blick-app`, `docs` |
 
 ---
 
@@ -218,3 +220,35 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 
 ### Verification
 - Protocol framing unit tests for implemented extensions and updated technical notes in `docs/`.
+
+---
+
+## 14. RSA Host-Key TOFU Pinning & Key-Change Warning (`Security Type 33`)
+
+**Goal:** Protect saved Macs against active man-in-the-middle / host-impersonation attacks by pinning each Mac's `RFB 003.889` Security Type `33` RSA public key SHA-256 fingerprint in the encrypted vault on first connection (TOFU) and aborting before sending credentials if the key ever changes.
+
+### Scope
+- Verify `ConnectionConfig::expected_rsa_fingerprint` immediately after receiving the Type `33` Step 0 RSA public key and **before** encrypting or transmitting SRP Step 1 credentials.
+- Emit `RfbEvent::HostKeyMismatch { expected, actual }` on mismatch and include `host_rsa_fingerprint` in `RfbEvent::Connected`.
+- Persist `rsa_host_fingerprint` inside encrypted `MacHost` records (`blick-vault`), auto-pinning on first RSA-SRP connect for saved hosts.
+- Render a clear key-change security warning overlay in `ScreenView` showing pinned vs presented SHA-256 fingerprints with **Cancel & Close** and **Trust New Key & Reconnect**, plus a verified RSA badge in **Session ▾** and a **Reset Pin** button in `HostEditorModal`.
+
+### Verification
+- Unit tests for fingerprint normalization and compact formatting.
+- Encrypted loopback test verifying matching pin acceptance (case/delimiter-insensitive) and immediate pre-credential abort on mismatch.
+- Live `--probe` verification against macOS Screen Sharing displaying the verified RSA-2048 SHA-256 fingerprint.
+
+---
+
+## 15. Native 10-Bit EDR Presentation (`AVSampleBufferDisplayLayer` + `P010`) on macOS
+
+**Goal:** Present native 10-bit BT.2020 PQ/HLG High Performance HDR video frames directly on Apple XDR / EDR displays without 8-bit SDR tone-mapping loss.
+
+### Scope
+- Detect local macOS EDR capability (`NSScreen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0`).
+- Decode 10-bit HEVC HDR frames into native `kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange` (`x420` / `P010`) surfaces with BT.2020 + PQ/HLG CoreVideo color attachments when EDR presentation is active.
+- Host an `AVSampleBufferDisplayLayer` sublayer on GPUI's native macOS `NSView` (`HasWindowHandle`) with tear-free `CATransaction` frame tracking, automatically hiding and falling back to 8-bit SDR GPUI rendering whenever any popover, modal, drawer, or curtain overlay is visible.
+
+### Verification
+- Unit tests for GPUI -> `CALayer` coordinate conversion (flipped and non-flipped views) and `P010` pixel format guards.
+- Live `--probe` and clean cross-platform macOS + Windows CI builds.

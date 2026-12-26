@@ -59,6 +59,7 @@ pub struct HostEditorModal {
     ssh_user: TextField,
     pinned_observe: bool,
     ask_for_permission: bool,
+    rsa_host_fingerprint: Option<String>,
     display_mode: Option<DisplayMode>,
     active: Field,
     error: Option<String>,
@@ -104,6 +105,7 @@ impl HostEditorModal {
             ssh_user: TextField::with_text(host.ssh_username.clone().unwrap_or_default(), false),
             pinned_observe: host.pinned_observe,
             ask_for_permission: host.ask_for_permission,
+            rsa_host_fingerprint: host.rsa_host_fingerprint.clone(),
             display_mode: host.display_mode.or_else(|| {
                 host.high_performance
                     .then_some(DisplayMode::VirtualHighPerformance)
@@ -185,6 +187,7 @@ impl HostEditorModal {
         host.ssh_username = opt(self.ssh_user.text());
         host.pinned_observe = self.pinned_observe;
         host.ask_for_permission = self.ask_for_permission;
+        host.rsa_host_fingerprint = self.rsa_host_fingerprint.clone();
         host.display_mode = self.display_mode;
         host.high_performance = self
             .display_mode
@@ -486,6 +489,58 @@ impl Render for HostEditorModal {
                                         cx.notify();
                                     }),
                                 )),
+                        )
+                    })
+                    .when_some(self.rsa_host_fingerprint.clone(), |el, fp| {
+                        let short_fp = blick_rfb::short_rsa_fingerprint(&fp);
+                        el.child(
+                            div()
+                                .px(px(10.0))
+                                .py(px(7.0))
+                                .rounded(px(7.0))
+                                .bg(theme.input_bg)
+                                .border_1()
+                                .border_color(theme.border_subtle)
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.0))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child("Pinned RSA Host Key (TOFU)"),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.status_connected)
+                                                .child(SharedString::from(short_fp)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("he-reset-rsa-pin")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(theme.tab_hover_bg)
+                                        .border_1()
+                                        .border_color(theme.border_subtle)
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.rsa_host_fingerprint = None;
+                                            cx.notify();
+                                        }))
+                                        .child("Reset Pin"),
+                                ),
                         )
                     })
                     .when_some(self.error.clone(), |el, err| {

@@ -41,7 +41,8 @@ use crate::profiler::SessionProfiler;
 use crate::record::{SessionReader, SessionWriter, unwrap_rekey};
 use crate::rsa_auth::{
     MAX_RSA_MESSAGE_BYTES, SEC_APPLE_ASK_CONTROL, SEC_APPLE_ASK_OBSERVE, SEC_APPLE_RSA_SRP,
-    encode_rsa_key_request, encode_rsa_srp_packet, parse_rsa_key_reply, parse_rsa_srp_reply,
+    encode_rsa_key_request, encode_rsa_srp_packet, normalize_rsa_fingerprint, parse_rsa_key_reply,
+    parse_rsa_srp_reply,
 };
 use crate::srp::{
     self, MAX_SRP_MESSAGE_BYTES, SEC_APPLE_SRP, compute_srp_client_response,
@@ -105,15 +106,34 @@ pub async fn run_session(
     event_tx: mpsc::UnboundedSender<RfbEvent>,
     profiler: Arc<SessionProfiler>,
 ) {
-    if let Err(err) = run_session_inner(&config, &fb, &mut cmd_rx, &event_tx, &profiler).await {
-        warn!(host = %config.host, port = config.port, error = %err, "RFB session ended with error");
-        profiler.error(err.to_string());
-        profiler.flush_summary();
-        let _ = event_tx.send(RfbEvent::Error(err.to_string()));
-    } else {
-        profiler.milestone("disconnected", "clean shutdown");
-        profiler.flush_summary();
-        let _ = event_tx.send(RfbEvent::Disconnected);
+    match run_session_inner(&config, &fb, &mut cmd_rx, &event_tx, &profiler).await {
+        Err(RfbError::HostKeyMismatch {
+            expected, actual, ..
+        }) => {
+            warn!(
+                host = %config.host,
+                port = config.port,
+                expected = %expected,
+                actual = %actual,
+                "Aborted RFB session due to RSA host key mismatch"
+            );
+            profiler.error(format!(
+                "RSA host key mismatch (expected {expected}, got {actual})"
+            ));
+            profiler.flush_summary();
+            let _ = event_tx.send(RfbEvent::HostKeyMismatch { expected, actual });
+        }
+        Err(err) => {
+            warn!(host = %config.host, port = config.port, error = %err, "RFB session ended with error");
+            profiler.error(err.to_string());
+            profiler.flush_summary();
+            let _ = event_tx.send(RfbEvent::Error(err.to_string()));
+        }
+        Ok(()) => {
+            profiler.milestone("disconnected", "clean shutdown");
+            profiler.flush_summary();
+            let _ = event_tx.send(RfbEvent::Disconnected);
+        }
     }
 }
 
@@ -256,6 +276,7 @@ async fn run_session_inner(
     writer.flush().await?;
 
     let mut ard_wrap_key: Option<Zeroizing<[u8; 16]>> = None;
+    let mut host_rsa_fingerprint: Option<String> = None;
     let mut waiting_for_permission = false;
     match chosen {
         SEC_NONE => {}
@@ -285,11 +306,23 @@ async fn run_session_inner(
             let mut key_reply_buf = vec![0u8; key_reply_len];
             reader.read_exact(&mut key_reply_buf).await?;
             let host_rsa_key = parse_rsa_key_reply(&key_reply_buf)?;
+            let actual_fp = host_rsa_key.fingerprint_colon_hex();
             debug!(
                 rsa_bits = host_rsa_key.n.bits(),
-                fingerprint = %host_rsa_key.fingerprint_colon_hex(),
+                fingerprint = %actual_fp,
                 "Received RFB 003.889 RSA host public key (Type 33)"
             );
+            if let Some(ref expected_raw) = config.expected_rsa_fingerprint {
+                let expected = normalize_rsa_fingerprint(expected_raw);
+                if !expected.is_empty() && expected != actual_fp {
+                    return Err(RfbError::HostKeyMismatch {
+                        host: config.host.clone(),
+                        expected,
+                        actual: actual_fp,
+                    });
+                }
+            }
+            host_rsa_fingerprint = Some(actual_fp);
 
             // Step 1: RSAES-PKCS1-v1_5 encrypt the SASL-SRP Step 1 request body (hiding username).
             let step1_framed = encode_srp_step1_request(user)?;
@@ -700,6 +733,7 @@ async fn run_session_inner(
         supports_drag_drop,
         supports_assist_cursor,
         supports_hid_report,
+        host_rsa_fingerprint,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop

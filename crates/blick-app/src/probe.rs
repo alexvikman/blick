@@ -387,9 +387,13 @@ async fn run_phase(
                     supports_keyboard_sync,
                     supports_curtain: sup_curtain,
                     supports_drag_drop: sup_dd,
+                    host_rsa_fingerprint,
                     ..
                 } => {
                     connected_ms = Some(t0.elapsed().as_millis() as u64);
+                    if let Some(ref fp) = host_rsa_fingerprint {
+                        println!("  RSA host key SHA-256: {}", blick_rfb::short_rsa_fingerprint(fp));
+                    }
                     final_w = width;
                     final_h = height;
                     apple_889 = is_889;
@@ -525,6 +529,12 @@ async fn run_phase(
                 RfbEvent::Stats(st) => {
                     last_encoding = st.encoding.to_string();
                     peak_fps = peak_fps.max(st.fps);
+                }
+                RfbEvent::HostKeyMismatch { expected, actual } => {
+                    error = Some(format!(
+                        "RSA host key mismatch (expected {expected}, actual {actual})"
+                    ));
+                    break;
                 }
                 RfbEvent::Error(err) => {
                     error = Some(err);

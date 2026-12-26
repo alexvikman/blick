@@ -44,7 +44,7 @@ const RSA_OP_SRP_AUTH: u16 = 2;
 /// OID `1.2.840.113549.1.1.1` (`rsaEncryption`) value bytes.
 const OID_RSA_ENCRYPTION: &[u8] = &[0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01];
 
-/// Parsed RSA public key advertised by a remote Mac during Security Type `35` authentication.
+/// Parsed RSA public key advertised by a remote Mac during Security Type `33` authentication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RsaPublicKey {
     pub n: BigUint,
@@ -192,7 +192,45 @@ impl RsaPublicKey {
     }
 }
 
-/// Build the Type `35` Step 0 public key request (`opcode = 0`).
+/// Normalize a user-provided or stored RSA SHA-256 host key fingerprint into canonical
+/// lowercase colon-separated hex (`aa:bb:cc:...`, 32 byte pairs).
+///
+/// Accepts hex strings with or without colons, dashes, or whitespace in any case.
+pub fn normalize_rsa_fingerprint(raw: &str) -> String {
+    let hex: String = raw
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != ':' && *c != '-')
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        hex.as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| std::str::from_utf8(pair).unwrap_or_default())
+            .collect::<Vec<_>>()
+            .join(":")
+    } else {
+        raw.trim().to_ascii_lowercase()
+    }
+}
+
+/// Format a canonical colon-hex SHA-256 fingerprint into a compact UI badge string
+/// (e.g. `76:01:01:cd…65:c6:04`).
+pub fn short_rsa_fingerprint(fp: &str) -> String {
+    let canonical = normalize_rsa_fingerprint(fp);
+    let parts: Vec<&str> = canonical.split(':').collect();
+    if parts.len() == 32 {
+        format!(
+            "{}:{}:{}:{}…{}:{}:{}",
+            parts[0], parts[1], parts[2], parts[3], parts[29], parts[30], parts[31]
+        )
+    } else {
+        canonical
+    }
+}
+
+/// Build the Type `33` Step 0 public key request (`opcode = 0`).
 pub fn encode_rsa_key_request() -> [u8; 14] {
     let mut out = [0u8; 14];
     out[0..4].copy_from_slice(&10u32.to_be_bytes());
@@ -203,7 +241,7 @@ pub fn encode_rsa_key_request() -> [u8; 14] {
     out
 }
 
-/// Parse the Type `35` Step 0 public key reply payload (excluding outer 4-byte `total_len`).
+/// Parse the Type `33` Step 0 public key reply payload (excluding outer 4-byte `total_len`).
 pub fn parse_rsa_key_reply(payload: &[u8]) -> Result<RsaPublicKey, RfbError> {
     if payload.len() < 7 {
         return Err(RfbError::Protocol(format!(
@@ -221,7 +259,7 @@ pub fn parse_rsa_key_reply(payload: &[u8]) -> Result<RsaPublicKey, RfbError> {
     RsaPublicKey::from_der(&payload[6..6 + pubkey_len])
 }
 
-/// Build a Type `35` `RSA1` SRP packet (`opcode = 2`) carrying `data`
+/// Build a Type `33` `RSA1` SRP packet (`opcode = 2`) carrying `data`
 /// (RSAES-PKCS1-v1_5 ciphertext in Step 1, plaintext SASL-SRP body in Step 2).
 pub fn encode_rsa_srp_packet(data: &[u8]) -> Result<Vec<u8>, RfbError> {
     let data_len = u16::try_from(data.len())
@@ -237,7 +275,7 @@ pub fn encode_rsa_srp_packet(data: &[u8]) -> Result<Vec<u8>, RfbError> {
     Ok(out)
 }
 
-/// Parse a Type `35` server `SendLengthDataResponse` reply payload (excluding outer 4-byte length).
+/// Parse a Type `33` server `SendLengthDataResponse` reply payload (excluding outer 4-byte length).
 ///
 /// Returns the inner SASL-SRP slice (which may be empty if Step 2 auth failed right before
 /// `SecurityResult = 1`).
@@ -529,5 +567,18 @@ mod tests {
         let srv_reply = encode_rsa_srp_reply_for_test(b"challenge-bytes");
         let parsed_srp = parse_rsa_srp_reply(&srv_reply[4..]).unwrap();
         assert_eq!(parsed_srp, b"challenge-bytes");
+    }
+
+    #[test]
+    fn rsa_fingerprint_normalization_and_short_format() {
+        let canonical = "76:01:01:cd:41:33:77:86:60:6a:7f:de:d2:45:68:71:be:94:fd:41:a7:63:7e:ce:bf:b1:8e:68:f9:65:c6:04";
+        let upper_no_colons =
+            " 760101CD41337786606A7FDED2456871BE94FD41A7637ECEBFB18E68F965C604 \n";
+        let dashed = "76-01-01-cd-41-33-77-86-60-6a-7f-de-d2-45-68-71-be-94-fd-41-a7-63-7e-ce-bf-b1-8e-68-f9-65-c6-04";
+
+        assert_eq!(normalize_rsa_fingerprint(upper_no_colons), canonical);
+        assert_eq!(normalize_rsa_fingerprint(dashed), canonical);
+        assert_eq!(normalize_rsa_fingerprint(canonical), canonical);
+        assert_eq!(short_rsa_fingerprint(upper_no_colons), "76:01:01:cd…65:c6:04");
     }
 }

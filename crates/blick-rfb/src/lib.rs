@@ -42,6 +42,7 @@ pub use keysym::{
     gpui_key_to_mac_keycode, keysym_to_mac_keycode, mac_keycode, x11,
 };
 pub use profiler::SessionProfiler;
+pub use rsa_auth::{normalize_rsa_fingerprint, short_rsa_fingerprint};
 
 /// Quality / compression profile negotiated with the remote Mac.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -82,6 +83,12 @@ pub enum RfbError {
     Io(#[from] std::io::Error),
     #[error("authentication failed: {0}")]
     AuthFailed(String),
+    #[error("RSA host key mismatch for {host} (expected {expected}, got {actual})")]
+    HostKeyMismatch {
+        host: String,
+        expected: String,
+        actual: String,
+    },
     #[error("RFB protocol error: {0}")]
     Protocol(String),
     #[error("unsupported RFB encoding {0}")]
@@ -120,6 +127,9 @@ pub struct ConnectionConfig {
     pub ask_for_permission: bool,
     /// Optional requester display name sent in `DHAskUser` (`31`/`32`); falls back to `username`.
     pub requester_name: Option<String>,
+    /// Optional pinned SHA-256 fingerprint of the remote Mac's Security Type `33` RSA host key
+    /// (colon-hex). When set, connection aborts before sending credentials if the key mismatches.
+    pub expected_rsa_fingerprint: Option<String>,
 }
 
 impl ConnectionConfig {
@@ -150,6 +160,7 @@ impl ConnectionConfig {
             virtual_display_count: 1,
             ask_for_permission: false,
             requester_name: None,
+            expected_rsa_fingerprint: None,
         }
     }
 }
@@ -310,6 +321,16 @@ pub enum RfbEvent {
         supports_drag_drop: bool,
         supports_assist_cursor: bool,
         supports_hid_report: bool,
+        /// SHA-256 colon-hex fingerprint of the remote Mac's Security Type `33` RSA host key,
+        /// when authenticated via RSA-Protected SRP.
+        host_rsa_fingerprint: Option<String>,
+    },
+    /// Remote Mac presented a Security Type `33` RSA host key that does not match the pinned
+    /// fingerprint in `ConnectionConfig::expected_rsa_fingerprint`. Connection aborted before
+    /// sending any credentials.
+    HostKeyMismatch {
+        expected: String,
+        actual: String,
     },
     KeyboardInputSourceChanged {
         input_source_id: String,

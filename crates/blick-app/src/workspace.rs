@@ -43,6 +43,7 @@ use crate::vault_modal::{VaultModal, VaultModalEvent, VaultModalMode};
 
 struct SessionTab {
     id: Uuid,
+    saved_host_id: Option<Uuid>,
     title: String,
     view: Entity<ScreenView>,
     _sub: Subscription,
@@ -222,7 +223,7 @@ impl Workspace {
             _update_task: None,
             toast: None,
         };
-        ws.open_session_tab(initial_conn, ssh_tunnel, window, cx);
+        ws.open_session_tab(initial_conn, ssh_tunnel, None, window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() && this.modal.is_none() {
                 this.focus_active_view(window, cx);
@@ -965,7 +966,7 @@ impl Workspace {
         self.config
             .record_recent(&conn.host, conn.port, conn.username.as_deref());
         let _ = self.config.save();
-        self.open_session_tab(conn, ssh, window, cx);
+        self.open_session_tab(conn, ssh, Some(host.id), window, cx);
     }
 
     fn send_wol_for_host(&mut self, host: &MacHost, cx: &mut Context<Self>) {
@@ -1030,7 +1031,7 @@ impl Workspace {
                     if *open_in_new_window {
                         crate::open_session_window(cx, config.clone(), None);
                     } else {
-                        this.open_session_tab(config.clone(), None, window, cx);
+                        this.open_session_tab(config.clone(), None, None, window, cx);
                     }
                     cx.notify();
                 }
@@ -1052,6 +1053,7 @@ impl Workspace {
         &mut self,
         conn: ConnectionConfig,
         ssh_tunnel: Option<SshConnectConfig>,
+        saved_host_id: Option<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1099,6 +1101,41 @@ impl Workspace {
                         cx,
                     );
                 }
+                ScreenViewEvent::HostKeyObserved {
+                    fingerprint,
+                    replace_existing,
+                } => {
+                    let host_id = this
+                        .tabs
+                        .iter()
+                        .find(|t| t.id == id)
+                        .and_then(|t| t.saved_host_id);
+                    if let Some(host_id) = host_id
+                        && this.vault.is_unlocked()
+                        && let Some(mut host) = this
+                            .vault_snapshot
+                            .hosts
+                            .iter()
+                            .find(|h| h.id == host_id)
+                            .cloned()
+                        && (*replace_existing || host.rsa_host_fingerprint.is_none())
+                    {
+                        let host_name = host.name.clone();
+                        host.rsa_host_fingerprint = Some(fingerprint.clone());
+                        if let Err(err) = this.vault.save_host(&mut host) {
+                            warn!(%err, host = %host_name, "Failed to persist pinned RSA host key");
+                        } else {
+                            this.vault_snapshot = this.vault.snapshot();
+                            this.sync_observe_grid(cx);
+                            if *replace_existing {
+                                this.toast = Some(format!(
+                                    "Updated pinned RSA host key for {host_name}."
+                                ));
+                                cx.notify();
+                            }
+                        }
+                    }
+                }
                 ScreenViewEvent::PopOutRequested => {
                     this.pop_out_tab(id, window, cx);
                 }
@@ -1110,6 +1147,7 @@ impl Workspace {
 
         self.tabs.push(SessionTab {
             id,
+            saved_host_id,
             title: initial_title,
             view,
             _sub: sub,
@@ -1445,7 +1483,9 @@ impl Workspace {
                 let dot_color = match tab.view.read(cx).connection_state() {
                     ConnectionState::Connected => theme.status_connected,
                     ConnectionState::Connecting(_) => theme.status_connecting,
-                    ConnectionState::Error(_) => theme.status_error,
+                    ConnectionState::HostKeyMismatch { .. } | ConnectionState::Error(_) => {
+                        theme.status_error
+                    }
                     ConnectionState::Disconnected => theme.text_muted,
                 };
                 div()
@@ -2874,6 +2914,7 @@ fn build_host_connection(
     conn.quality = map_quality_preset(host.default_quality);
     conn.observe_only = observe_only;
     conn.ask_for_permission = host.ask_for_permission;
+    conn.expected_rsa_fingerprint = host.rsa_host_fingerprint.clone();
     if host.ask_for_permission {
         conn.requester_name = host.username.clone();
     }

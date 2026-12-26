@@ -1709,11 +1709,13 @@ async fn loopback_889_rsa_srp_type33_auth_and_encrypted_session() {
                     desktop_name,
                     apple_889,
                     encrypted,
+                    host_rsa_fingerprint,
                     ..
                 } => {
                     assert_eq!(desktop_name, "RSA-SRP Mac");
                     assert!(apple_889);
                     assert!(encrypted);
+                    assert!(host_rsa_fingerprint.as_deref().is_some_and(|fp| fp.len() == 95));
                     got_connected = true;
                 }
                 RfbEvent::FrameUpdated => {
@@ -1730,6 +1732,234 @@ async fn loopback_889_rsa_srp_type33_auth_and_encrypted_session() {
     let _ = done_tx.send(());
     server.await.unwrap();
     session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_rsa_host_key_pinning_matches_and_rejects_mismatch() {
+    use blick_rfb::rsa_auth::{
+        RsaPublicKey, SEC_APPLE_RSA_SRP, decrypt_pkcs1_v15_for_test, encode_pkcs1_public_key_der,
+        encode_rsa_key_reply_for_test, encode_rsa_srp_reply_for_test, test_rsa_1024_keypair,
+    };
+    use blick_rfb::srp::{
+        RFC5054_1024_N_HEX, SrpServerVerify, SrpTestServer, encode_srp_step1_challenge,
+        encode_srp_step2_verify, parse_srp_step1_request, parse_srp_step2_response,
+    };
+
+    let (rsa_n, rsa_e, rsa_d) = test_rsa_1024_keypair();
+    let pub_der = encode_pkcs1_public_key_der(&rsa_n, &rsa_e);
+    let actual_fp = RsaPublicKey::from_der(&pub_der)
+        .unwrap()
+        .fingerprint_colon_hex();
+
+    // --- Case 1: Mismatched pin MUST abort immediately before sending Step 1 credentials ---
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let pub_der_srv = pub_der.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, write_half) = stream.into_split();
+            let mut reader = SessionReader::new(read_half);
+            let mut writer = SessionWriter::new(write_half);
+
+            writer.write_all(b"RFB 003.889\n").await.unwrap();
+            writer.flush().await.unwrap();
+            let mut cli_banner = [0u8; 12];
+            reader.read_exact(&mut cli_banner).await.unwrap();
+
+            writer.write_all(&[1, SEC_APPLE_RSA_SRP]).await.unwrap();
+            writer.flush().await.unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), SEC_APPLE_RSA_SRP);
+
+            // Step 0 key request
+            let kreq_len = reader.read_u32().await.unwrap() as usize;
+            let mut kreq = vec![0u8; kreq_len];
+            reader.read_exact(&mut kreq).await.unwrap();
+            writer
+                .write_all(&encode_rsa_key_reply_for_test(&pub_der_srv))
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            // Client must disconnect immediately without transmitting Step 1 credentials.
+            let mut extra = [0u8; 1];
+            let next_read = reader.read_exact(&mut extra).await;
+            assert!(
+                next_read.is_err(),
+                "client sent credential bytes despite RSA host key mismatch!"
+            );
+        });
+
+        let mut cfg = ConnectionConfig::new(
+            "127.0.0.1",
+            port,
+            Some("alex".to_string()),
+            Some("secret-never-sent".to_string()),
+        );
+        let wrong_fp = "00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff:00:11:22:33:44:55:66:77:88:99:aa:bb:cc:dd:ee:ff";
+        cfg.expected_rsa_fingerprint = Some(wrong_fp.to_string());
+
+        let (_session, mut rx) = RfbSession::connect(cfg);
+        let mut saw_mismatch = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !saw_mismatch {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                match ev {
+                    RfbEvent::HostKeyMismatch { expected, actual } => {
+                        assert_eq!(expected, wrong_fp);
+                        assert_eq!(actual, actual_fp);
+                        saw_mismatch = true;
+                    }
+                    RfbEvent::Connected { .. } => {
+                        panic!("client must not connect when RSA host key mismatches");
+                    }
+                    RfbEvent::Error(e) => {
+                        panic!("expected HostKeyMismatch event, got generic Error: {e}");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_mismatch, "expected HostKeyMismatch event");
+        server.await.unwrap();
+    }
+
+    // --- Case 2: Matching pin (even uppercase without colons) completes handshake cleanly ---
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let pub_der_srv = pub_der.clone();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read_half, write_half) = stream.into_split();
+            let mut reader = SessionReader::new(read_half);
+            let mut writer = SessionWriter::new(write_half);
+
+            writer.write_all(b"RFB 003.889\n").await.unwrap();
+            writer.flush().await.unwrap();
+            let mut cli_banner = [0u8; 12];
+            reader.read_exact(&mut cli_banner).await.unwrap();
+
+            writer.write_all(&[1, SEC_APPLE_RSA_SRP]).await.unwrap();
+            writer.flush().await.unwrap();
+            assert_eq!(reader.read_u8().await.unwrap(), SEC_APPLE_RSA_SRP);
+
+            let kreq_len = reader.read_u32().await.unwrap() as usize;
+            let mut kreq = vec![0u8; kreq_len];
+            reader.read_exact(&mut kreq).await.unwrap();
+            writer
+                .write_all(&encode_rsa_key_reply_for_test(&pub_der_srv))
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            let s1_len = reader.read_u32().await.unwrap() as usize;
+            let mut s1_pkt = vec![0u8; s1_len];
+            reader.read_exact(&mut s1_pkt).await.unwrap();
+            let ct_len = u16::from_be_bytes([s1_pkt[8], s1_pkt[9]]) as usize;
+            let dec = decrypt_pkcs1_v15_for_test(&s1_pkt[10..10 + ct_len], &rsa_d, &rsa_n).unwrap();
+            let (_, authcid, _, _) = parse_srp_step1_request(&dec).unwrap();
+            assert_eq!(authcid, "alex");
+
+            let n_bytes: Vec<u8> = RFC5054_1024_N_HEX
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+                .collect();
+            let srp_srv = SrpTestServer::new(
+                BigUint::from_bytes_be(&n_bytes),
+                BigUint::from(2u8),
+                vec![0x51u8; 32],
+                32,
+                "pinned-pass",
+                &[0x33u8; 32],
+            );
+            let ch_framed = encode_srp_step1_challenge(&srp_srv.challenge()).unwrap();
+            writer
+                .write_all(&encode_rsa_srp_reply_for_test(&ch_framed[4..]))
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+
+            let s2_len = reader.read_u32().await.unwrap() as usize;
+            let mut s2_pkt = vec![0u8; s2_len];
+            reader.read_exact(&mut s2_pkt).await.unwrap();
+            let d2_len = u16::from_be_bytes([s2_pkt[8], s2_pkt[9]]) as usize;
+            let (a_pub, m1, _, _) = parse_srp_step2_response(&s2_pkt[10..10 + d2_len]).unwrap();
+            let (m2, wrap_key) = srp_srv.verify_client(&a_pub, &m1).unwrap();
+            let v_framed = encode_srp_step2_verify(&SrpServerVerify {
+                m2: m2.to_vec(),
+                server_iv: vec![0x88u8; 16],
+                session_id: String::new(),
+                ttl: 0,
+            })
+            .unwrap();
+            writer
+                .write_all(&encode_rsa_srp_reply_for_test(&v_framed[4..]))
+                .await
+                .unwrap();
+            writer.write_all(&0u32.to_be_bytes()).await.unwrap();
+            writer.flush().await.unwrap();
+
+            assert_eq!(reader.read_u8().await.unwrap(), 0x81);
+            let ext_name = build_extended_server_init("Pinned Mac");
+            let mut init = Vec::new();
+            init.extend_from_slice(&64u16.to_be_bytes());
+            init.extend_from_slice(&64u16.to_be_bytes());
+            init.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+            init.extend_from_slice(&(ext_name.len() as u32).to_be_bytes());
+            init.extend_from_slice(&ext_name);
+            writer.write_all(&init).await.unwrap();
+            writer.flush().await.unwrap();
+
+            let mut prelude = [0u8; 66 + 4 + 8 + 12 + 8];
+            reader.read_exact(&mut prelude).await.unwrap();
+            writer
+                .write_all(&build_rekey_fbu(&wrap_key, &TEST_SESSION_KEY, &TEST_SESSION_IV))
+                .await
+                .unwrap();
+            writer.flush().await.unwrap();
+            let _ = done_rx.await;
+        });
+
+        let mut cfg = ConnectionConfig::new(
+            "127.0.0.1",
+            port,
+            Some("alex".to_string()),
+            Some("pinned-pass".to_string()),
+        );
+        cfg.expected_rsa_fingerprint = Some(actual_fp.replace(':', "").to_ascii_uppercase());
+        let (session, mut rx) = RfbSession::connect(cfg);
+        let mut got_connected = false;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && !got_connected {
+            if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+                match ev {
+                    RfbEvent::Connected {
+                        host_rsa_fingerprint,
+                        ..
+                    } => {
+                        assert_eq!(host_rsa_fingerprint.as_deref(), Some(actual_fp.as_str()));
+                        got_connected = true;
+                    }
+                    RfbEvent::Error(e) => panic!("unexpected pinned connect error: {e}"),
+                    RfbEvent::HostKeyMismatch { .. } => {
+                        panic!("matching pin must not emit HostKeyMismatch");
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(got_connected);
+        let _ = done_tx.send(());
+        server.await.unwrap();
+        session.disconnect();
+    }
 }
 
 #[tokio::test]
