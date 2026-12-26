@@ -188,6 +188,11 @@ pub enum RfbCommand {
         mac_keycode: Option<u16>,
     },
     SetKeyboardInputSource(String),
+    /// Engage or release server-side Apple `0x0c` Curtain Mode (blanks physical Mac displays).
+    SetCurtainMode {
+        enabled: bool,
+        message: Option<String>,
+    },
     Clipboard(String),
     ClipboardImagePng(Vec<u8>),
     RequestFullRefresh,
@@ -253,6 +258,7 @@ pub enum RfbEvent {
         supports_virtual_display: bool,
         supports_file_copy: bool,
         supports_keyboard_sync: bool,
+        supports_curtain: bool,
     },
     KeyboardInputSourceChanged {
         input_source_id: String,
@@ -545,6 +551,15 @@ impl RfbSession {
         let _ = self
             .cmd_tx
             .send(RfbCommand::SetKeyboardInputSource(input_source_id.into()));
+    }
+
+    /// Engage or release server-side macOS Curtain Mode (`0x0c`), blanking the remote Mac's
+    /// physical display(s) with an optional lock-screen message while keeping the session live.
+    pub fn set_curtain_mode(&self, enabled: bool, message: Option<String>) {
+        let _ = self.cmd_tx.send(RfbCommand::SetCurtainMode {
+            enabled,
+            message,
+        });
     }
 
     /// Send a full chord (e.g. `Cmd+Option+Esc` or `Ctrl+Cmd+Q`) atomically.

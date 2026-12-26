@@ -56,6 +56,7 @@ fn build_extended_server_init(name: &str) -> Vec<u8> {
     set_cap_bit(&mut caps, cli_msg::SET_DISPLAY_CONFIGURATION);
     set_cap_bit(&mut caps, cli_msg::FILE_COPY);
     set_cap_bit(&mut caps, cli_msg::SET_KEYBOARD_INPUT_SOURCE);
+    set_cap_bit(&mut caps, cli_msg::CHANGE_SESSION_VISIBILITY);
 
     let mut out = Vec::with_capacity(22 + name.len());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -288,6 +289,15 @@ async fn read_one_client_msg(
             let mut b = vec![0u8; len];
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
+        }
+        cli_msg::CHANGE_SESSION_VISIBILITY => {
+            let mut hdr = vec![0u8; 5];
+            reader.read_exact(&mut hdr).await.unwrap();
+            let msg_len = u16::from_be_bytes([hdr[3], hdr[4]]) as usize;
+            let mut msg = vec![0u8; msg_len];
+            reader.read_exact(&mut msg).await.unwrap();
+            hdr.extend_from_slice(&msg);
+            (kind, hdr)
         }
         cli_msg::FILE_COPY => {
             let _pad = reader.read_u8().await.unwrap();
@@ -999,4 +1009,70 @@ async fn loopback_889_input2_hardware_keycode_gestures_and_keyboard_sync() {
     assert!(saw_kb_event, "expected KeyboardInputSourceChanged event");
     server.await.unwrap();
     session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_curtain_mode_engages_and_auto_releases_on_disconnect() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, _writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        for _ in 0..4 {
+            let _ = read_one_client_msg(&mut reader).await;
+        }
+
+        let mut saw_hide = false;
+        let mut saw_show = false;
+        for _ in 0..8 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::CHANGE_SESSION_VISIBILITY {
+                let vis = u16::from_be_bytes([body[1], body[2]]);
+                let len = u16::from_be_bytes([body[3], body[4]]) as usize;
+                let msg = std::str::from_utf8(&body[5..5 + len]).unwrap();
+                if vis == 0 {
+                    assert_eq!(msg, "Underhåll pågår");
+                    saw_hide = true;
+                } else if vis == 1 {
+                    assert_eq!(len, 0);
+                    saw_show = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_hide, "expected 0x0c Curtain hide message");
+        assert!(saw_show, "expected automatic 0x0c Curtain release on disconnect");
+    });
+
+    let cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    let (session, mut rx) = RfbSession::connect(cfg);
+
+    let mut connected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !connected {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    supports_curtain, ..
+                } => {
+                    assert!(supports_curtain);
+                    connected = true;
+                    session.set_curtain_mode(true, Some("Underhåll pågår".to_string()));
+                    // Disconnect without manually un-curtaining to verify automatic release!
+                    session.disconnect();
+                }
+                RfbEvent::Error(e) => panic!("unexpected error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(connected);
+    server.await.unwrap();
 }

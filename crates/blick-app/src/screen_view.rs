@@ -33,6 +33,7 @@ use objc2_core_video::CVPixelBuffer;
 #[cfg(target_os = "macos")]
 use crate::macos_surface::MetalSurface;
 use crate::media_worker::{MediaDecodeWorker, MediaWorkerEvent};
+use crate::text_input::TextField;
 use crate::theme::Theme;
 
 /// Events emitted by [`ScreenView`] up to its owning [`Workspace`].
@@ -150,6 +151,7 @@ pub struct ScreenView {
     supports_virtual_display: bool,
     supports_file_copy: bool,
     supports_keyboard_sync: bool,
+    supports_curtain: bool,
     remote_keyboard_source: Option<String>,
     on_virtual_display: bool,
     hp_active: bool,
@@ -164,6 +166,9 @@ pub struct ScreenView {
     observe_only: bool,
     keyboard_capture: bool,
     curtain_active: bool,
+    server_curtain_active: bool,
+    curtain_message_field: TextField,
+    curtain_message_focused: bool,
     special_keys_open: bool,
     sync_clipboard: bool,
     windows_modifier_map: WindowsModifierMap,
@@ -336,6 +341,7 @@ impl ScreenView {
             supports_virtual_display: false,
             supports_file_copy: false,
             supports_keyboard_sync: false,
+            supports_curtain: false,
             remote_keyboard_source: None,
             on_virtual_display: false,
             hp_active: false,
@@ -351,6 +357,9 @@ impl ScreenView {
             // Capture Mac shortcuts (Cmd+W, Cmd+T, Cmd+Q, Cmd+Space, etc.) by default when focused on the remote Mac.
             keyboard_capture: true,
             curtain_active: false,
+            server_curtain_active: false,
+            curtain_message_field: TextField::with_text("Remote session in progress", false),
+            curtain_message_focused: false,
             special_keys_open: false,
             sync_clipboard,
             windows_modifier_map,
@@ -417,6 +426,7 @@ impl ScreenView {
 
     pub fn toggle_special_keys(&mut self, cx: &mut Context<Self>) {
         self.special_keys_open = !self.special_keys_open;
+        self.curtain_message_focused = false;
         if self.special_keys_open {
             self.release_all_input();
         }
@@ -807,10 +817,30 @@ impl ScreenView {
         cx.notify();
     }
 
+    fn can_use_server_curtain(&self) -> bool {
+        self.apple_889 && self.supports_curtain && !self.on_virtual_display && !self.observe_only
+    }
+
     pub fn toggle_curtain(&mut self, cx: &mut Context<Self>) {
-        self.curtain_active = !self.curtain_active;
-        if self.curtain_active {
-            self.release_all_modifiers();
+        self.curtain_message_focused = false;
+        if self.server_curtain_active {
+            if let Some(ref session) = self.session {
+                session.set_curtain_mode(false, None);
+            }
+            self.server_curtain_active = false;
+            self.curtain_active = false;
+        } else if self.can_use_server_curtain() {
+            if let Some(ref session) = self.session {
+                let msg = self.curtain_message_field.text().trim().to_string();
+                session.set_curtain_mode(true, (!msg.is_empty()).then_some(msg));
+                self.server_curtain_active = true;
+                self.curtain_active = false;
+            }
+        } else {
+            self.curtain_active = !self.curtain_active;
+            if self.curtain_active {
+                self.release_all_modifiers();
+            }
         }
         cx.notify();
     }
@@ -858,6 +888,9 @@ impl ScreenView {
         crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
         self.release_all_modifiers();
         self.clear_hp_media_state();
+        self.server_curtain_active = false;
+        self.curtain_active = false;
+        self.curtain_message_focused = false;
         if let Some(session) = self.session.take() {
             session.disconnect();
         }
@@ -983,6 +1016,7 @@ impl ScreenView {
                 supports_virtual_display,
                 supports_file_copy,
                 supports_keyboard_sync,
+                supports_curtain,
             } => {
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
@@ -996,6 +1030,8 @@ impl ScreenView {
                 self.supports_virtual_display = supports_virtual_display;
                 self.supports_file_copy = supports_file_copy;
                 self.supports_keyboard_sync = supports_keyboard_sync;
+                self.supports_curtain = supports_curtain;
+                self.server_curtain_active = false;
                 self.remote_keyboard_source = None;
                 self.on_virtual_display =
                     apple_889 && self.config.virtual_display && supports_virtual_display;
@@ -1550,8 +1586,34 @@ impl ScreenView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.special_keys_open && self.curtain_message_focused {
+            match event.keystroke.key.as_str() {
+                "escape" => {
+                    self.curtain_message_focused = false;
+                    cx.notify();
+                }
+                "enter" | "return" => {
+                    self.curtain_message_focused = false;
+                    if !self.server_curtain_active && self.can_use_server_curtain() {
+                        self.special_keys_open = false;
+                        self.toggle_curtain(cx);
+                        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                    } else {
+                        cx.notify();
+                    }
+                }
+                _ => {
+                    if self.curtain_message_field.handle_key_down(event, cx) {
+                        cx.notify();
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         if self.special_keys_open && event.keystroke.key.as_str() == "escape" {
             self.special_keys_open = false;
+            self.curtain_message_focused = false;
             cx.emit(ScreenViewEvent::ToolbarStateChanged);
             cx.notify();
             cx.stop_propagation();
@@ -2200,11 +2262,21 @@ impl ScreenView {
                                 theme,
                             ))
                             .child(popover_row(
-                                "Hide Screen (Curtain)",
+                                if self.apple_889 && self.supports_curtain {
+                                    "Lock Mac Screen (Curtain)"
+                                } else {
+                                    "Hide Screen (Curtain)"
+                                },
                                 toolbar_pill(
                                     "pop-curtain",
-                                    if self.curtain_active { "Hidden" } else { "Off" },
-                                    self.curtain_active,
+                                    if self.server_curtain_active {
+                                        "Locked"
+                                    } else if self.curtain_active {
+                                        "Hidden"
+                                    } else {
+                                        "Off"
+                                    },
+                                    self.server_curtain_active || self.curtain_active,
                                     theme,
                                     cx.listener(|this, _, _, cx| {
                                         this.special_keys_open = false;
@@ -2214,6 +2286,48 @@ impl ScreenView {
                                 ),
                                 theme,
                             ))
+                            .when(self.can_use_server_curtain(), |el| {
+                                el.child(
+                                    div()
+                                        .id("pop-curtain-msg-box")
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(4.0))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.focus_handle.focus(window, cx);
+                                                this.curtain_message_focused = true;
+                                                cx.notify();
+                                                cx.stop_propagation();
+                                            }),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(theme.text_muted)
+                                                .child("Lock screen message (requires Remote Management):"),
+                                        )
+                                        .child(self.curtain_message_field.render(
+                                            "Remote session in progress",
+                                            self.curtain_message_focused,
+                                            theme,
+                                        )),
+                                )
+                            })
+                            .when(
+                                self.apple_889 && self.supports_curtain && self.on_virtual_display,
+                                |el| {
+                                    el.child(
+                                        div()
+                                            .text_size(px(10.5))
+                                            .text_color(theme.text_muted)
+                                            .child(
+                                                "Switch Display to Mac's Screen to lock the physical monitor.",
+                                            ),
+                                    )
+                                },
+                            )
                             .when_some(self.remote_keyboard_source.clone(), |el, remote_id| {
                                 let local_id = crate::macos_hotkeys::current_keyboard_input_source();
                                 let can_sync = self.supports_keyboard_sync
@@ -2599,6 +2713,59 @@ impl Render for ScreenView {
                     })
                     .when(self.special_keys_open, |el| {
                         el.child(self.render_session_popover(cx))
+                    })
+                    .when(self.server_curtain_active, |el| {
+                        let theme = &self.theme;
+                        el.child(
+                            div()
+                                .id("server-curtain-banner")
+                                .occlude()
+                                .absolute()
+                                .top(if is_fullscreen && self.fullscreen_hud_visible {
+                                    px(48.0)
+                                } else {
+                                    px(10.0)
+                                })
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .px(px(12.0))
+                                        .py(px(5.0))
+                                        .rounded(px(999.0))
+                                        .bg(theme.chrome_bg)
+                                        .border_1()
+                                        .border_color(theme.accent)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .child(
+                                            div()
+                                                .w(px(7.0))
+                                                .h(px(7.0))
+                                                .rounded_full()
+                                                .bg(theme.accent),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.5))
+                                                .text_color(theme.text_primary)
+                                                .child("Curtain Mode · Physical Mac screen locked"),
+                                        )
+                                        .child(toolbar_pill(
+                                            "curtain-banner-unlock",
+                                            "Unlock",
+                                            true,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| this.toggle_curtain(cx)),
+                                        )),
+                                ),
+                        )
                     })
                     .when(self.curtain_active, |el| {
                         let theme = &self.theme;

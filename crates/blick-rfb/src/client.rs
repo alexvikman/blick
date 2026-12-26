@@ -282,6 +282,7 @@ async fn run_session_inner(
     let mut supports_virtual_display = false;
     let mut supports_file_copy = false;
     let mut supports_keyboard_sync = false;
+    let mut supports_curtain = false;
     let mut encrypted = false;
     let mut v2_key_session_key: Option<[u8; 16]> = ard_wrap_key.as_ref().map(|k| **k);
 
@@ -292,6 +293,7 @@ async fn run_session_inner(
         supports_virtual_display = ext.supports_client_msg(cli_msg::SET_DISPLAY_CONFIGURATION);
         supports_file_copy = ext.supports_client_msg(cli_msg::FILE_COPY);
         supports_keyboard_sync = ext.supports_client_msg(cli_msg::SET_KEYBOARD_INPUT_SOURCE);
+        supports_curtain = ext.supports_client_msg(cli_msg::CHANGE_SESSION_VISIBILITY);
         let supports_enc = ext.supports_client_msg(cli_msg::SET_ENCRYPTION);
         debug!(
             name = %ext.desktop_name,
@@ -302,6 +304,7 @@ async fn run_session_inner(
             supports_virtual_display,
             supports_file_copy,
             supports_keyboard_sync,
+            supports_curtain,
             "Parsed Apple RFB 003.889 extended ServerInit"
         );
 
@@ -442,6 +445,7 @@ async fn run_session_inner(
         supports_virtual_display,
         supports_file_copy,
         supports_keyboard_sync,
+        supports_curtain,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop
@@ -458,6 +462,7 @@ async fn run_session_inner(
 
     let writer_handle = tokio::spawn(async move {
         let mut last_buttons: u8 = 0;
+        let mut curtain_engaged = false;
         while let Some(first) = wire_rx.recv().await {
             // Coalesce bursty pointer moves & consecutive smooth scroll deltas into one record flush.
             let mut batch = vec![first];
@@ -702,6 +707,28 @@ async fn run_session_inner(
                                 Ok(())
                             }
                         }
+                        RfbCommand::SetCurtainMode { enabled, message } => {
+                            if !obs_w.load(Ordering::Relaxed) && apple_889 && supports_curtain {
+                                match apple_proto::change_session_visibility(
+                                    enabled,
+                                    message.as_deref(),
+                                ) {
+                                    Ok(msg) => {
+                                        let r = writer.write_all(&msg).await;
+                                        if r.is_ok() {
+                                            curtain_engaged = enabled;
+                                        }
+                                        r
+                                    }
+                                    Err(err) => {
+                                        warn!(%err, "Skipping invalid SetCurtainMode");
+                                        Ok(())
+                                    }
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
                         RfbCommand::Clipboard(text) => {
                             if !obs_w.load(Ordering::Relaxed) {
                                 if apple_889 {
@@ -798,6 +825,15 @@ async fn run_session_inner(
                     },
                 };
                 if res.is_err() || disconnect {
+                    if disconnect
+                        && curtain_engaged
+                        && apple_889
+                        && supports_curtain
+                        && let Ok(unhide) = apple_proto::change_session_visibility(false, None)
+                    {
+                        let _ = writer.write_all(&unhide).await;
+                        let _ = writer.flush().await;
+                    }
                     let _ = writer.shutdown().await;
                     return;
                 }

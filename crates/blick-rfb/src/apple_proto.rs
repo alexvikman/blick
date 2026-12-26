@@ -29,6 +29,7 @@ pub mod cli_msg {
     pub const AUTO_FB_UPDATE: u8 = 0x09;
     pub const SET_MODE: u8 = 0x0a;
     pub const PASTEBOARD_FETCH: u8 = 0x0b;
+    pub const CHANGE_SESSION_VISIBILITY: u8 = 0x0c;
     pub const SET_DISPLAY: u8 = 0x0d;
     pub const SET_ENCRYPTION: u8 = 0x12;
     pub const AUTO_PASTEBOARD: u8 = 0x15;
@@ -607,6 +608,38 @@ pub fn auto_framebuffer_update(interval_us: u32, width: u16, height: u16) -> [u8
     msg[12..14].copy_from_slice(&width.to_be_bytes());
     msg[14..16].copy_from_slice(&height.to_be_bytes());
     msg
+}
+
+/// Maximum UTF-8 byte length accepted by macOS `screensharingd` for Curtain Mode lock text.
+pub const MAX_CURTAIN_MESSAGE_BYTES: usize = 512;
+
+/// Build a `ChangeSessionVisibility` (`0x0c`) message to engage (`hide = true`) or release
+/// (`hide = false`) true server-side macOS Curtain Mode.
+///
+/// When `hide` is `true`, the remote Mac blanks its physical display(s) and shows the ARD
+/// Curtain lock screen with optional UTF-8 `message` text (up to 512 bytes) while keeping the
+/// remote session interactive. When `hide` is `false`, `message` is ignored and the physical
+/// display is restored.
+pub fn change_session_visibility(hide: bool, message: Option<&str>) -> Result<Vec<u8>, RfbError> {
+    let msg_bytes = if hide {
+        message.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("").as_bytes()
+    } else {
+        &[]
+    };
+    if msg_bytes.len() > MAX_CURTAIN_MESSAGE_BYTES {
+        return Err(RfbError::Protocol(format!(
+            "curtain message length {} exceeds {MAX_CURTAIN_MESSAGE_BYTES}-byte limit",
+            msg_bytes.len()
+        )));
+    }
+    let visibility: u16 = if hide { 0 } else { 1 };
+    let mut out = Vec::with_capacity(6 + msg_bytes.len());
+    out.push(cli_msg::CHANGE_SESSION_VISIBILITY);
+    out.push(0);
+    out.extend_from_slice(&visibility.to_be_bytes());
+    out.extend_from_slice(&(msg_bytes.len() as u16).to_be_bytes());
+    out.extend_from_slice(msg_bytes);
+    Ok(out)
 }
 
 /// Build `SetDisplay` (`0x0d`): `None` selects all displays combined; `Some(id)` selects one.
@@ -1238,5 +1271,25 @@ mod tests {
         assert_eq!(u16::from_be_bytes([wire[6], wire[7]]) as usize, id.len());
         assert_eq!(&wire[8..], id.as_bytes());
         assert!(set_keyboard_input_source("").is_err());
+    }
+
+    #[test]
+    fn change_session_visibility_encodes_curtain_hide_show_and_limits() {
+        let hide_msg = change_session_visibility(true, Some("Underhåll pågår")).unwrap();
+        let utf8 = "Underhåll pågår".as_bytes();
+        assert_eq!(hide_msg[0], cli_msg::CHANGE_SESSION_VISIBILITY);
+        assert_eq!(hide_msg[1], 0);
+        assert_eq!(u16::from_be_bytes([hide_msg[2], hide_msg[3]]), 0);
+        assert_eq!(
+            u16::from_be_bytes([hide_msg[4], hide_msg[5]]) as usize,
+            utf8.len()
+        );
+        assert_eq!(&hide_msg[6..], utf8);
+
+        let show_msg = change_session_visibility(false, Some("ignored")).unwrap();
+        assert_eq!(show_msg, [cli_msg::CHANGE_SESSION_VISIBILITY, 0, 0, 1, 0, 0]);
+
+        let too_long = "x".repeat(MAX_CURTAIN_MESSAGE_BYTES + 1);
+        assert!(change_session_visibility(true, Some(&too_long)).is_err());
     }
 }
