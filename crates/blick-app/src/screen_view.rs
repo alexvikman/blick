@@ -1405,6 +1405,7 @@ impl ScreenView {
                 supports_curtain,
                 supports_drag_drop,
                 supports_assist_cursor,
+                supports_hid_report: _,
             } => {
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
@@ -3056,6 +3057,68 @@ impl ScreenView {
                                             cx.emit(ScreenViewEvent::ToolbarStateChanged);
                                             cx.notify();
                                         }),
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(5.0))
+                                    .child(chord_btn(
+                                        "sk-vol-mute",
+                                        "Mute",
+                                        &[x11::XF86_AUDIO_MUTE],
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(chord_btn(
+                                        "sk-vol-down",
+                                        "Vol −",
+                                        &[x11::XF86_AUDIO_LOWER_VOLUME],
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(chord_btn(
+                                        "sk-vol-up",
+                                        "Vol +",
+                                        &[x11::XF86_AUDIO_RAISE_VOLUME],
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(chord_btn(
+                                        "sk-media-prev",
+                                        "Prev",
+                                        &[x11::XF86_AUDIO_PREV],
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(chord_btn(
+                                        "sk-media-play",
+                                        "Play/Pause",
+                                        &[x11::XF86_AUDIO_PLAY],
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(chord_btn(
+                                        "sk-media-next",
+                                        "Next",
+                                        &[x11::XF86_AUDIO_NEXT],
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(chord_btn(
+                                        "sk-bright-down",
+                                        "Bright −",
+                                        &[x11::XF86_MON_BRIGHTNESS_DOWN],
+                                        theme,
+                                        cx,
+                                    ))
+                                    .child(chord_btn(
+                                        "sk-bright-up",
+                                        "Bright +",
+                                        &[x11::XF86_MON_BRIGHTNESS_UP],
+                                        theme,
+                                        cx,
                                     )),
                             ),
                     )

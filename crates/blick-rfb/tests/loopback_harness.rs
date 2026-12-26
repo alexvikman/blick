@@ -60,6 +60,7 @@ fn build_extended_server_init(name: &str) -> Vec<u8> {
     set_cap_bit(&mut caps, cli_msg::DRAG_EVENT);
     set_cap_bit(&mut caps, cli_msg::DROP_EVENT);
     set_cap_bit(&mut caps, cli_msg::ASSIST_CURSOR);
+    set_cap_bit(&mut caps, cli_msg::HID_REPORT);
 
     let mut out = Vec::with_capacity(22 + name.len());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -268,6 +269,15 @@ async fn read_one_client_msg(
             let mut b = vec![0u8; 15];
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
+        }
+        cli_msg::HID_REPORT => {
+            let mut hdr = vec![0u8; 19];
+            reader.read_exact(&mut hdr).await.unwrap();
+            let report_len = u16::from_le_bytes([hdr[17], hdr[18]]) as usize;
+            let mut payload = vec![0u8; report_len];
+            reader.read_exact(&mut payload).await.unwrap();
+            hdr.extend_from_slice(&payload);
+            (kind, hdr)
         }
         cli_msg::AUTO_PASTEBOARD | cli_msg::PASTEBOARD_FETCH | cli_msg::DRAG_EVENT => {
             let mut b = vec![0u8; 7];
@@ -1920,6 +1930,76 @@ async fn loopback_889_observe_assist_cursor_roundtrip() {
                     session.send_assist_cursor(false, 420, 280, 0);
                 }
                 RfbEvent::Error(e) => panic!("unexpected assist cursor error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_connected);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    let _ = done_tx.send(());
+    server.await.unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_hid_report_and_media_keys_roundtrip() {
+    use blick_rfb::{keysym_to_mac_keycode, mac_keycode, x11};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, _writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        let mut saw_hid = false;
+        for _ in 0..24 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::HID_REPORT {
+                assert_eq!(u16::from_le_bytes([body[1], body[2]]), 20);
+                assert_eq!(u16::from_le_bytes([body[3], body[4]]), 1);
+                assert_eq!(u32::from_le_bytes([body[13], body[14], body[15], body[16]]), 2);
+                assert_eq!(u16::from_le_bytes([body[17], body[18]]), 4);
+                assert_eq!(&body[19..], &[0xaa, 0xbb, 0xcc, 0xdd]);
+                saw_hid = true;
+                break;
+            }
+        }
+        assert!(saw_hid);
+        let _ = done_rx.await;
+    });
+
+    assert_eq!(
+        keysym_to_mac_keycode(x11::XF86_AUDIO_RAISE_VOLUME),
+        Some(mac_keycode::VOLUME_UP)
+    );
+    assert_eq!(
+        keysym_to_mac_keycode(x11::XF86_AUDIO_MUTE),
+        Some(mac_keycode::MUTE)
+    );
+
+    let cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    let (session, mut rx) = RfbSession::connect(cfg);
+    let mut got_connected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !got_connected {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    supports_hid_report,
+                    ..
+                } => {
+                    assert!(supports_hid_report);
+                    got_connected = true;
+                    session.send_hid_report(2, vec![0xaa, 0xbb, 0xcc, 0xdd]);
+                }
+                RfbEvent::Error(e) => panic!("unexpected HIDReport error: {e}"),
                 _ => {}
             }
         }

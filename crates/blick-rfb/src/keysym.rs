@@ -45,6 +45,16 @@ pub mod x11 {
     pub const ALT_R: u32 = 0xffea;
     pub const SUPER_L: u32 = 0xffeb;
     pub const SUPER_R: u32 = 0xffec;
+
+    // XF86 media & brightness keysyms
+    pub const XF86_MON_BRIGHTNESS_UP: u32 = 0x1008_ff02;
+    pub const XF86_MON_BRIGHTNESS_DOWN: u32 = 0x1008_ff03;
+    pub const XF86_AUDIO_LOWER_VOLUME: u32 = 0x1008_ff11;
+    pub const XF86_AUDIO_MUTE: u32 = 0x1008_ff12;
+    pub const XF86_AUDIO_RAISE_VOLUME: u32 = 0x1008_ff13;
+    pub const XF86_AUDIO_PLAY: u32 = 0x1008_ff14;
+    pub const XF86_AUDIO_PREV: u32 = 0x1008_ff16;
+    pub const XF86_AUDIO_NEXT: u32 = 0x1008_ff17;
 }
 
 /// macOS Carbon virtual key codes (`CGKeyCode` / `HIToolbox Events.h`) used by
@@ -100,6 +110,9 @@ pub mod mac_keycode {
     pub const SHIFT_R: u16 = 0x3c;
     pub const OPTION_R: u16 = 0x3d;
     pub const CONTROL_R: u16 = 0x3e;
+    pub const VOLUME_UP: u16 = 0x48;
+    pub const VOLUME_DOWN: u16 = 0x49;
+    pub const MUTE: u16 = 0x4a;
 
     pub const F5: u16 = 0x60;
     pub const F6: u16 = 0x61;
@@ -108,8 +121,10 @@ pub mod mac_keycode {
     pub const F8: u16 = 0x64;
     pub const F9: u16 = 0x65;
     pub const F11: u16 = 0x67;
+    pub const F14: u16 = 0x6b;
     pub const F10: u16 = 0x6d;
     pub const F12: u16 = 0x6f;
+    pub const F15: u16 = 0x71;
     pub const HOME: u16 = 0x73;
     pub const PAGE_UP: u16 = 0x74;
     pub const FORWARD_DELETE: u16 = 0x75;
@@ -142,6 +157,11 @@ pub fn keysym_to_mac_keycode(keysym: u32) -> Option<u16> {
         x11::RIGHT => Some(mac_keycode::RIGHT),
         x11::DOWN => Some(mac_keycode::DOWN),
         x11::UP => Some(mac_keycode::UP),
+        x11::XF86_AUDIO_RAISE_VOLUME => Some(mac_keycode::VOLUME_UP),
+        x11::XF86_AUDIO_LOWER_VOLUME => Some(mac_keycode::VOLUME_DOWN),
+        x11::XF86_AUDIO_MUTE => Some(mac_keycode::MUTE),
+        x11::XF86_MON_BRIGHTNESS_DOWN => Some(mac_keycode::F14),
+        x11::XF86_MON_BRIGHTNESS_UP => Some(mac_keycode::F15),
         x11::F1 => Some(mac_keycode::F1),
         x11::F2 => Some(mac_keycode::F2),
         x11::F3 => Some(mac_keycode::F3),
@@ -348,6 +368,14 @@ pub fn gpui_key_to_keysym_for_mode(
         "down" => Some(x11::DOWN),
         "f1" => Some(x11::F1),
         "f2" => Some(x11::F2),
+        "audiovolumeup" => Some(x11::XF86_AUDIO_RAISE_VOLUME),
+        "audiovolumedown" => Some(x11::XF86_AUDIO_LOWER_VOLUME),
+        "audiovolumemute" => Some(x11::XF86_AUDIO_MUTE),
+        "mediaplaypause" => Some(x11::XF86_AUDIO_PLAY),
+        "mediatracknext" => Some(x11::XF86_AUDIO_NEXT),
+        "mediatrackprevious" => Some(x11::XF86_AUDIO_PREV),
+        "brightnessdown" => Some(x11::XF86_MON_BRIGHTNESS_DOWN),
+        "brightnessup" => Some(x11::XF86_MON_BRIGHTNESS_UP),
         "f3" => Some(x11::F3),
         "f4" => Some(x11::F4),
         "f5" => Some(x11::F5),

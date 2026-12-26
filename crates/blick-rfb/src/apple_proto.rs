@@ -43,6 +43,7 @@ pub mod cli_msg {
     pub const DROP_EVENT: u8 = 0x20;
     pub const VIEWER_INFO: u8 = 0x21;
     pub const FILE_COPY: u8 = 0x22;
+    pub const HID_REPORT: u8 = 0x26;
 }
 
 /// Virtual display mode requested via `SetDisplayConfiguration` (`0x1d`).
@@ -464,6 +465,34 @@ pub fn file_url_to_posix_path(url: &str) -> Option<String> {
         return None;
     }
     Some(path)
+}
+
+/// Build an Apple `0x26` (`HIDReport`) client message carrying a raw HID report payload
+/// for a target display (`HandleHIDReport` -> `SSAgent_HIDReport_rpc`).
+///
+/// Wire layout (little-endian fields inside `HandleHIDReport`):
+/// `[0] = 0x26`, `[1] = 0`, `[2..4] = u16 LE (16 + report.len())`, `[4..6] = u16 LE (1)`,
+/// `[6..14] = u64 LE (0)`, `[14..18] = u32 LE display_id`, `[18..20] = u16 LE report.len()`,
+/// `[20..20+len] = report`.
+pub fn build_hid_report(display_id: u32, report: &[u8]) -> Result<Vec<u8>, RfbError> {
+    if report.is_empty() || report.len() > 4096 {
+        return Err(RfbError::Protocol(format!(
+            "invalid HIDReport payload length ({} bytes)",
+            report.len()
+        )));
+    }
+    let report_len = report.len() as u16;
+    let msg_size = 16u16 + report_len;
+    let mut out = Vec::with_capacity(20 + report.len());
+    out.push(cli_msg::HID_REPORT);
+    out.push(0);
+    out.extend_from_slice(&msg_size.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes());
+    out.extend_from_slice(&display_id.to_le_bytes());
+    out.extend_from_slice(&report_len.to_le_bytes());
+    out.extend_from_slice(report);
+    Ok(out)
 }
 
 /// Build an Apple `0x16` (`AssistCursor`) message for Observe-only mode.
@@ -1635,6 +1664,20 @@ mod tests {
             u32::from_be_bytes(msg[d2_mode0_flags_off..d2_mode0_flags_off + 4].try_into().unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn hid_report_encodes_exact_little_endian_header_and_payload() {
+        let report = [0x01u8, 0x02, 0x03, 0x04];
+        let pkt = build_hid_report(7, &report).unwrap();
+        assert_eq!(pkt.len(), 24);
+        assert_eq!(pkt[0], cli_msg::HID_REPORT);
+        assert_eq!(u16::from_le_bytes([pkt[2], pkt[3]]), 20);
+        assert_eq!(u16::from_le_bytes([pkt[4], pkt[5]]), 1);
+        assert_eq!(u32::from_le_bytes([pkt[14], pkt[15], pkt[16], pkt[17]]), 7);
+        assert_eq!(u16::from_le_bytes([pkt[18], pkt[19]]), 4);
+        assert_eq!(&pkt[20..], &report);
+        assert!(build_hid_report(0, &[]).is_err());
     }
 
     #[test]

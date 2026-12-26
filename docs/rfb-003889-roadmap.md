@@ -19,7 +19,7 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 | 9 | Dedicated Pop-Out Window for Virtual Display #2 (`video2_port`) | **Done** | `blick-app` |
 | 10 | Observe-Mode Assist Cursor (`0x16` `AssistCursor`) | **Done** | `blick-rfb`, `blick-app` |
 | 11 | Windows Optional Hardware HEVC (H.265) Decoder | **Done** | `blick-app`, `blick-vault`, `blick-rfb` |
-| 12 | Raw HID Reports (`HIDReport` — Media & Special Keys) | Planned | `blick-rfb`, `blick-app` |
+| 12 | Raw HID Reports (`0x26` `HIDReport`) & Media / Special Keys | **Done** | `blick-rfb`, `blick-app` |
 | 13 | Session Control Extensions (`ModifySession` / `SecondaryUpdates`) & EDR Investigation | Planned | `blick-rfb`, `blick-app` |
 
 ---

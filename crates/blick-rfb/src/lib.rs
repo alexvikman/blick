@@ -264,6 +264,11 @@ pub enum RfbCommand {
         y: u16,
         flags: u32,
     },
+    /// Send a raw HID report (`0x26` `HIDReport`) for a target display on `RFB 003.889`.
+    HidReport {
+        display_id: u32,
+        report: Vec<u8>,
+    },
     Disconnect,
 }
 
@@ -304,6 +309,7 @@ pub enum RfbEvent {
         supports_curtain: bool,
         supports_drag_drop: bool,
         supports_assist_cursor: bool,
+        supports_hid_report: bool,
     },
     KeyboardInputSourceChanged {
         input_source_id: String,
@@ -733,6 +739,13 @@ impl RfbSession {
         let _ = self
             .cmd_tx
             .send(RfbCommand::AssistCursor { enabled, x, y, flags });
+    }
+
+    /// Send a raw HID report (`0x26` `HIDReport`) targeting `display_id` on `RFB 003.889`.
+    pub fn send_hid_report(&self, display_id: u32, report: Vec<u8>) {
+        let _ = self
+            .cmd_tx
+            .send(RfbCommand::HidReport { display_id, report });
     }
 
     /// Gracefully close the RFB connection.

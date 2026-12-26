@@ -524,6 +524,7 @@ async fn run_session_inner(
     let mut supports_curtain = false;
     let mut supports_drag_drop = false;
     let mut supports_assist_cursor = false;
+    let mut supports_hid_report = false;
     let mut encrypted = false;
     let mut v2_key_session_key: Option<[u8; 16]> = ard_wrap_key.as_ref().map(|k| **k);
 
@@ -537,6 +538,7 @@ async fn run_session_inner(
         supports_curtain = ext.supports_client_msg(cli_msg::CHANGE_SESSION_VISIBILITY);
         supports_drag_drop = ext.supports_client_msg(cli_msg::DROP_EVENT);
         supports_assist_cursor = ext.supports_client_msg(cli_msg::ASSIST_CURSOR);
+        supports_hid_report = ext.supports_client_msg(cli_msg::HID_REPORT);
         let supports_enc = ext.supports_client_msg(cli_msg::SET_ENCRYPTION);
         debug!(
             name = %ext.desktop_name,
@@ -697,6 +699,7 @@ async fn run_session_inner(
         supports_curtain,
         supports_drag_drop,
         supports_assist_cursor,
+        supports_hid_report,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop
@@ -1105,6 +1108,17 @@ async fn run_session_inner(
                                 writer
                                     .write_all(&apple_proto::assist_cursor(enabled, x, y, flags))
                                     .await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::HidReport { display_id, report } => {
+                            if !obs_w.load(Ordering::Relaxed)
+                                && apple_889
+                                && supports_hid_report
+                                && let Ok(pkt) = apple_proto::build_hid_report(display_id, &report)
+                            {
+                                writer.write_all(&pkt).await
                             } else {
                                 Ok(())
                             }
