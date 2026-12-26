@@ -519,6 +519,16 @@ async fn run_phase(
                         if crate::macos_video_decoder::is_hdr_p010(&buf) {
                             hp_p010_frames += 1;
                         }
+                        if let Some(sent) = resize_sent_at
+                            && resize_saw_layout
+                            && resize_turnaround_ms.is_none()
+                        {
+                            let bw = objc2_core_video::CVPixelBufferGetWidth(&buf) as u32;
+                            let bh = objc2_core_video::CVPixelBufferGetHeight(&buf) as u32;
+                            if (bw, bh) == (final_w, final_h) {
+                                resize_turnaround_ms = Some(sent.elapsed().as_millis() as u64);
+                            }
+                        }
                         Some(true)
                     } else {
                         Some(false)
@@ -676,10 +686,13 @@ async fn run_phase(
             ));
         } else {
             #[cfg(target_os = "macos")]
-            let p010_note = if hp_p010_frames > 0 {
-                format!(", p010_edr={hp_p010_frames}/{hp_hw_decoded}")
-            } else {
-                String::new()
+            let p010_note = {
+                let hw_note = format!(", vt_hw={}", vt_decoder.is_hardware_accelerated());
+                if hp_p010_frames > 0 {
+                    format!("{hw_note}, p010_edr={hp_p010_frames}/{hp_hw_decoded}")
+                } else {
+                    hw_note
+                }
             };
             #[cfg(not(target_os = "macos"))]
             let p010_note = "";

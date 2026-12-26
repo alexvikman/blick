@@ -55,8 +55,10 @@ struct VTDecompressionOutputCallbackRecord {
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
+    static kCFAllocatorNull: CFAllocatorRef;
     fn CFRetain(cf: *const c_void) -> *const c_void;
     fn CFRelease(cf: *const c_void);
+    fn CFBooleanGetValue(boolean: *const c_void) -> u8;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -92,13 +94,6 @@ unsafe extern "C" {
         block_buffer_out: *mut CMBlockBufferRef,
     ) -> OSStatus;
 
-    fn CMBlockBufferReplaceDataBytes(
-        source_bytes: *const c_void,
-        destination_buffer: CMBlockBufferRef,
-        offset_into_destination: usize,
-        data_length: usize,
-    ) -> OSStatus;
-
     fn CMSampleBufferCreateReady(
         allocator: CFAllocatorRef,
         data_buffer: CMBlockBufferRef,
@@ -114,7 +109,9 @@ unsafe extern "C" {
 
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
+    static kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: *const CFString;
     static kVTDecompressionPropertyKey_RealTime: *const c_void;
+    static kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder: *const c_void;
     static kVTDecompressionPropertyKey_PixelTransferProperties: *const c_void;
     static kVTPixelTransferPropertyKey_DestinationColorPrimaries: *const CFString;
     static kVTPixelTransferPropertyKey_DestinationTransferFunction: *const CFString;
@@ -135,6 +132,13 @@ unsafe extern "C" {
         property_value: *const c_void,
     ) -> OSStatus;
 
+    fn VTSessionCopyProperty(
+        session: VTDecompressionSessionRef,
+        property_key: *const c_void,
+        allocator: CFAllocatorRef,
+        property_value_out: *mut *const c_void,
+    ) -> OSStatus;
+
     fn VTDecompressionSessionDecodeFrame(
         session: VTDecompressionSessionRef,
         sample_buffer: CMSampleBufferRef,
@@ -145,6 +149,11 @@ unsafe extern "C" {
 
     fn VTDecompressionSessionInvalidate(session: VTDecompressionSessionRef);
 }
+
+/// `kVTInvalidSessionErr` (`-12903`): VideoToolbox session invalidated (e.g. macOS sleep/wake).
+const K_VT_INVALID_SESSION_ERR: OSStatus = -12903;
+/// `kVTVideoDecoderMalfunctionErr` (`-12911`): VideoToolbox hardware decoder reset/malfunction.
+const K_VT_DECODER_MALFUNCTION_ERR: OSStatus = -12911;
 
 unsafe extern "C" fn vt_output_callback(
     _decompression_output_ref_con: *mut c_void,
@@ -210,6 +219,7 @@ pub struct MacVideoDecoder {
     is_hdr: bool,
     prefer_native_edr: bool,
     output_is_p010: bool,
+    hw_accelerated: bool,
     format_desc: CMFormatDescriptionRef,
     session: VTDecompressionSessionRef,
     vps: Option<Vec<u8>>,
@@ -253,6 +263,7 @@ impl MacVideoDecoder {
             is_hdr: false,
             prefer_native_edr: false,
             output_is_p010: false,
+            hw_accelerated: false,
             format_desc: ptr::null(),
             session: ptr::null(),
             vps: None,
@@ -260,6 +271,12 @@ impl MacVideoDecoder {
             pps: None,
             sample_scratch: Vec::with_capacity(256 * 1024),
         }
+    }
+
+    /// Returns `true` if the active VideoToolbox session confirmed hardware acceleration via
+    /// `kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder`.
+    pub fn is_hardware_accelerated(&self) -> bool {
+        self.hw_accelerated
     }
 
     /// Control whether 10-bit HDR streams should decode into native `P010` (`x420`) for
@@ -286,6 +303,7 @@ impl MacVideoDecoder {
         self.codec = None;
         self.is_hdr = false;
         self.output_is_p010 = false;
+        self.hw_accelerated = false;
         self.vps = None;
         self.sps = None;
         self.pps = None;
@@ -377,7 +395,20 @@ impl MacVideoDecoder {
             return None;
         }
 
-        let buf = self.decode_length_prefixed_sample()?;
+        let (mut buf, status) = self.decode_length_prefixed_sample();
+        // Recover automatically after macOS sleep/wake or GPU switch invalidates the VT session.
+        if buf.is_none()
+            && matches!(status, K_VT_INVALID_SESSION_ERR | K_VT_DECODER_MALFUNCTION_ERR)
+            && self.rebuild_session(frame.codec)
+        {
+            warn!(
+                status,
+                codec = frame.codec.label(),
+                "VideoToolbox session invalidated; rebuilt decoder session"
+            );
+            buf = self.decode_length_prefixed_sample().0;
+        }
+        let buf = buf?;
         if is_hdr_p010(&buf) {
             ensure_hdr_color_attachments(&buf);
         }
@@ -454,6 +485,11 @@ impl MacVideoDecoder {
             ];
             let dest_attrs = CFDictionary::<CFString, CFType>::from_slices(&keys, &vals);
 
+            let spec_keys: [&CFString; 1] =
+                [&*kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder];
+            let spec_vals: [&CFType; 1] = [metal_true.as_ref()];
+            let decoder_spec = CFDictionary::<CFString, CFType>::from_slices(&spec_keys, &spec_vals);
+
             let cb = VTDecompressionOutputCallbackRecord {
                 decompression_output_callback: Some(vt_output_callback),
                 decompression_output_ref_con: ptr::null_mut(),
@@ -463,7 +499,7 @@ impl MacVideoDecoder {
             let s_status = VTDecompressionSessionCreate(
                 ptr::null(),
                 new_fmt,
-                ptr::null(),
+                CFRetained::as_ptr(&decoder_spec).as_ptr() as *const c_void,
                 CFRetained::as_ptr(&dest_attrs).as_ptr() as *const c_void,
                 &cb,
                 &mut new_session,
@@ -506,6 +542,22 @@ impl MacVideoDecoder {
                 );
             }
 
+            let mut hw_prop: *const c_void = ptr::null();
+            let hw_accelerated = if VTSessionCopyProperty(
+                new_session,
+                kVTDecompressionPropertyKey_UsingHardwareAcceleratedVideoDecoder,
+                ptr::null(),
+                &mut hw_prop,
+            ) == 0
+                && !hw_prop.is_null()
+            {
+                let v = CFBooleanGetValue(hw_prop) != 0;
+                CFRelease(hw_prop);
+                v
+            } else {
+                false
+            };
+
             if !self.session.is_null() {
                 VTDecompressionSessionInvalidate(self.session);
                 CFRelease(self.session);
@@ -515,25 +567,30 @@ impl MacVideoDecoder {
             }
             self.format_desc = new_fmt;
             self.session = new_session;
+            self.hw_accelerated = hw_accelerated;
             debug!(
                 codec = codec.label(),
                 hdr = self.is_hdr,
                 p010_edr = self.output_is_p010,
-                "VideoToolbox hardware decoder session ready"
+                hw_accelerated,
+                "VideoToolbox decoder session ready"
             );
             true
         }
     }
 
-    fn decode_length_prefixed_sample(&self) -> Option<CFRetained<CVPixelBuffer>> {
+    fn decode_length_prefixed_sample(&mut self) -> (Option<CFRetained<CVPixelBuffer>>, OSStatus) {
         let len = self.sample_scratch.len();
         unsafe {
+            // Zero-copy CMBlockBuffer wrapping `self.sample_scratch` via `kCFAllocatorNull`.
+            // Safe because `VTDecompressionSessionDecodeFrame` runs synchronously (`flags = 0`)
+            // and both `sample` and `block` are released before this method returns.
             let mut block: CMBlockBufferRef = ptr::null();
             let st1 = CMBlockBufferCreateWithMemoryBlock(
                 ptr::null(),
-                ptr::null_mut(),
+                self.sample_scratch.as_mut_ptr() as *mut c_void,
                 len,
-                ptr::null(),
+                kCFAllocatorNull,
                 ptr::null(),
                 0,
                 len,
@@ -541,18 +598,7 @@ impl MacVideoDecoder {
                 &mut block,
             );
             if st1 != 0 || block.is_null() {
-                return None;
-            }
-
-            let st2 = CMBlockBufferReplaceDataBytes(
-                self.sample_scratch.as_ptr() as *const c_void,
-                block,
-                0,
-                len,
-            );
-            if st2 != 0 {
-                CFRelease(block);
-                return None;
+                return (None, st1);
             }
 
             let sample_size = len;
@@ -570,7 +616,7 @@ impl MacVideoDecoder {
             );
             CFRelease(block);
             if st3 != 0 || sample.is_null() {
-                return None;
+                return (None, st3);
             }
 
             let mut out_buf: Option<CFRetained<CVPixelBuffer>> = None;
@@ -586,7 +632,7 @@ impl MacVideoDecoder {
             if st4 != 0 {
                 debug!(status = st4, "VTDecompressionSessionDecodeFrame returned non-zero");
             }
-            out_buf
+            (out_buf, st4)
         }
     }
 }

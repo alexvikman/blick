@@ -17,6 +17,9 @@ type AudioQueueRef = *mut c_void;
 const K_AUDIO_FORMAT_MPEG4_AAC_ELD: u32 = 0x656c_6420;
 const K_AUDIO_QUEUE_PARAM_VOLUME: u32 = 1;
 const RING_BUFFERS: usize = 12;
+/// Pre-buffer 3 × 10 ms (30 ms) AAC-ELD packets before calling `AudioQueueStart` to avoid
+/// initial underrun clicks on playback startup or after output device recovery.
+const PREBUFFER_PACKETS: usize = 3;
 const BUFFER_CAPACITY: u32 = 4096;
 
 #[repr(C)]
@@ -110,12 +113,27 @@ pub struct MacAudioPlayer {
     queue: AudioQueueRef,
     free: FreeQueue,
     callback_raw: *const Mutex<VecDeque<SendBufPtr>>,
+    queued_before_start: usize,
+    consecutive_errors: u32,
     started: bool,
     muted: bool,
 }
 
 impl MacAudioPlayer {
     pub fn new(muted: bool) -> Option<Self> {
+        let (queue, free, callback_raw) = Self::create_queue(muted)?;
+        Some(Self {
+            queue,
+            free,
+            callback_raw,
+            queued_before_start: 0,
+            consecutive_errors: 0,
+            started: false,
+            muted,
+        })
+    }
+
+    fn create_queue(muted: bool) -> Option<(AudioQueueRef, FreeQueue, *const Mutex<VecDeque<SendBufPtr>>)> {
         let format = AudioStreamBasicDescription {
             sample_rate: 48_000.0,
             format_id: K_AUDIO_FORMAT_MPEG4_AAC_ELD,
@@ -171,17 +189,39 @@ impl MacAudioPlayer {
             debug!("AudioToolbox AAC-ELD 48 kHz stereo output queue initialized");
         }
 
-        Some(Self {
-            queue,
-            free,
-            callback_raw,
-            started: false,
-            muted,
-        })
+        Some((queue, free, callback_raw))
+    }
+
+    fn recreate_queue(&mut self) -> bool {
+        unsafe {
+            if !self.queue.is_null() {
+                AudioQueueStop(self.queue, 1);
+                AudioQueueDispose(self.queue, 1);
+                self.queue = ptr::null_mut();
+            }
+            if !self.callback_raw.is_null() {
+                let _ = Arc::from_raw(self.callback_raw);
+                self.callback_raw = ptr::null();
+            }
+        }
+        self.started = false;
+        self.queued_before_start = 0;
+        self.consecutive_errors = 0;
+        if let Some((queue, free, callback_raw)) = Self::create_queue(self.muted) {
+            self.queue = queue;
+            self.free = free;
+            self.callback_raw = callback_raw;
+            true
+        } else {
+            false
+        }
     }
 
     pub fn set_muted(&mut self, muted: bool) {
         self.muted = muted;
+        if self.queue.is_null() {
+            return;
+        }
         unsafe {
             let _ = AudioQueueSetParameter(
                 self.queue,
@@ -193,6 +233,9 @@ impl MacAudioPlayer {
 
     pub fn push_packet(&mut self, payload: &[u8]) {
         if self.muted || payload.is_empty() || payload.len() > BUFFER_CAPACITY as usize {
+            return;
+        }
+        if self.queue.is_null() && !self.recreate_queue() {
             return;
         }
         let buf_ptr = match self.free.lock() {
@@ -216,12 +259,24 @@ impl MacAudioPlayer {
                 if let Ok(mut guard) = self.free.lock() {
                     guard.push_back(SendBufPtr(buf));
                 }
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                if self.consecutive_errors >= 3 {
+                    warn!(status = st, "AudioQueueEnqueueBuffer failed repeatedly; recreating output queue");
+                    let _ = self.recreate_queue();
+                }
                 return;
             }
+            self.consecutive_errors = 0;
             if !self.started {
-                let start_st = AudioQueueStart(self.queue, ptr::null());
-                if start_st == 0 {
-                    self.started = true;
+                self.queued_before_start += 1;
+                if self.queued_before_start >= PREBUFFER_PACKETS {
+                    let start_st = AudioQueueStart(self.queue, ptr::null());
+                    if start_st == 0 {
+                        self.started = true;
+                    } else {
+                        warn!(status = start_st, "AudioQueueStart failed; recreating output queue");
+                        let _ = self.recreate_queue();
+                    }
                 }
             }
         }
@@ -231,10 +286,14 @@ impl MacAudioPlayer {
 impl Drop for MacAudioPlayer {
     fn drop(&mut self) {
         unsafe {
-            AudioQueueStop(self.queue, 1);
-            AudioQueueDispose(self.queue, 1);
+            if !self.queue.is_null() {
+                AudioQueueStop(self.queue, 1);
+                AudioQueueDispose(self.queue, 1);
+            }
             // Safe to reclaim after synchronous AudioQueueDispose completes all callbacks.
-            let _ = Arc::from_raw(self.callback_raw);
+            if !self.callback_raw.is_null() {
+                let _ = Arc::from_raw(self.callback_raw);
+            }
         }
     }
 }
