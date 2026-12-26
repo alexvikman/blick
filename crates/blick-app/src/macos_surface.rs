@@ -110,24 +110,31 @@ impl MetalSurface {
             let uv_stride = CVPixelBufferGetBytesPerRowOfPlane(pixel_buf, 1);
             let uv_height = CVPixelBufferGetHeightOfPlane(pixel_buf, 1);
 
-            let (fw, fh, cur) =
-                if !y_ptr.is_null() && !uv_ptr.is_null() && y_height > 0 && uv_height > 0 {
-                    let y_plane = std::slice::from_raw_parts_mut(y_ptr, y_stride * y_height);
-                    let uv_plane = std::slice::from_raw_parts_mut(uv_ptr, uv_stride * uv_height);
-                    let (fw, fh, cur, converted_px) = convert_session_dirty_bands(
-                        session, write_idx, force_full, src_x, src_y, target_w, target_h, y_plane,
-                        y_stride, uv_plane, uv_stride,
-                    );
-                    if converted_px > 0 || force_full {
-                        self.slot_initialized[write_idx] = true;
-                        self.current_idx = write_idx;
-                        self.has_frame = true;
-                    }
-                    (fw, fh, cur)
-                } else {
-                    let (fw, fh) = session.dimensions();
-                    (fw, fh, session.cursor())
-                };
+            let (fw, fh, cur) = if !y_ptr.is_null()
+                && !uv_ptr.is_null()
+                && y_height > 0
+                && uv_height > 0
+                && let Some(y_len) = y_stride.checked_mul(y_height)
+                && let Some(uv_len) = uv_stride.checked_mul(uv_height)
+                && y_len > 0
+                && uv_len > 0
+            {
+                let y_plane = std::slice::from_raw_parts_mut(y_ptr, y_len);
+                let uv_plane = std::slice::from_raw_parts_mut(uv_ptr, uv_len);
+                let (fw, fh, cur, converted_px) = convert_session_dirty_bands(
+                    session, write_idx, force_full, src_x, src_y, target_w, target_h, y_plane,
+                    y_stride, uv_plane, uv_stride,
+                );
+                if converted_px > 0 || force_full {
+                    self.slot_initialized[write_idx] = true;
+                    self.current_idx = write_idx;
+                    self.has_frame = true;
+                }
+                (fw, fh, cur)
+            } else {
+                let (fw, fh) = session.dimensions();
+                (fw, fh, session.cursor())
+            };
 
             CVPixelBufferUnlockBaseAddress(pixel_buf, CVPixelBufferLockFlags(0));
             (fw, fh, cur, t0.elapsed().as_micros() as u64)

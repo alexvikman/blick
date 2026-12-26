@@ -652,7 +652,7 @@ impl<'a> BitReader<'a> {
 
     fn read_se(&mut self) -> Option<i32> {
         let code = self.read_ue()?;
-        let mag = ((code + 1) >> 1) as i32;
+        let mag = (code.checked_add(1)? >> 1) as i32;
         Some(if (code & 1) != 0 { mag } else { -mag })
     }
 }
@@ -697,6 +697,8 @@ impl BitWriter {
     }
 
     fn copy_prefix_bits(&mut self, rbsp: &[u8], bit_count: usize) {
+        let max_bits = rbsp.len().saturating_mul(8);
+        let bit_count = bit_count.min(max_bits);
         let full_bytes = bit_count >> 3;
         let rem_bits = bit_count & 7;
         for &b in &rbsp[..full_bytes] {
@@ -800,7 +802,8 @@ fn skip_hrd_parameters(br: &mut BitReader<'_>) -> Option<()> {
 /// or is malformed, leaving the original NAL untouched.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn patch_h264_sps_zero_reorder(nal: &[u8]) -> Option<Vec<u8>> {
-    if nal.len() < 4 || (nal[0] & 0x1f) != 7 {
+    const MAX_SPS_NAL_BYTES: usize = 4096;
+    if nal.len() < 4 || nal.len() > MAX_SPS_NAL_BYTES || (nal[0] & 0x1f) != 7 {
         return None;
     }
     let rbsp = rbsp_unescape(&nal[1..]);
@@ -1414,6 +1417,34 @@ pub fn nv12_to_bgra_subrect(
 ) {
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
+        let even_w = rect_w & !1;
+        let even_h = rect_h & !1;
+        if even_w == 0 || even_h == 0 {
+            return;
+        }
+        let y_ok = y0
+            .checked_add(even_h - 1)
+            .and_then(|r| r.checked_mul(y_stride))
+            .and_then(|o| o.checked_add(x0))
+            .and_then(|o| o.checked_add(even_w))
+            .is_some_and(|end| end <= y_plane.len());
+        let uv_ok = (y0 + even_h - 2)
+            .checked_shr(1)
+            .and_then(|r| r.checked_mul(uv_stride))
+            .and_then(|o| o.checked_add(x0))
+            .and_then(|o| o.checked_add(even_w))
+            .is_some_and(|end| end <= uv_plane.len());
+        let dst_ok = y0
+            .checked_add(even_h)
+            .and_then(|r| r.checked_mul(dst_stride))
+            .is_some_and(|end| end <= dst.len())
+            && x0
+                .checked_add(even_w)
+                .and_then(|c| c.checked_mul(4))
+                .is_some_and(|row_bytes| row_bytes <= dst_stride);
+        if !y_ok || !uv_ok || !dst_ok {
+            return;
+        }
         unsafe {
             if color.full_range {
                 nv12_to_bgra_subrect_avx2_full_range(

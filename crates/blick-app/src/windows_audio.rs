@@ -234,12 +234,18 @@ impl WindowsAudioPlayer {
                             Ok(dst_ptr) => {
                                 let byte_len =
                                     (frames as usize) * channels * std::mem::size_of::<f32>();
-                                std::ptr::copy_nonoverlapping(
-                                    samples.as_ptr() as *const u8,
-                                    dst_ptr,
-                                    byte_len,
-                                );
-                                if let Err(err) = out.render.ReleaseBuffer(frames, 0) {
+                                if dst_ptr.is_null() {
+                                    invalidated = true;
+                                } else {
+                                    std::ptr::copy_nonoverlapping(
+                                        samples.as_ptr() as *const u8,
+                                        dst_ptr,
+                                        byte_len,
+                                    );
+                                }
+                                if !invalidated
+                                    && let Err(err) = out.render.ReleaseBuffer(frames, 0)
+                                {
                                     warn!(error = %err, "WASAPI ReleaseBuffer failed; reopening audio endpoint");
                                     invalidated = true;
                                 } else if !out.started {

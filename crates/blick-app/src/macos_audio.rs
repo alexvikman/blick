@@ -247,6 +247,14 @@ impl MacAudioPlayer {
         };
 
         unsafe {
+            if (*buf).audio_data.is_null()
+                || payload.len() > (*buf).audio_data_bytes_capacity as usize
+            {
+                if let Ok(mut guard) = self.free.lock() {
+                    guard.push_back(SendBufPtr(buf));
+                }
+                return;
+            }
             ptr::copy_nonoverlapping(payload.as_ptr(), (*buf).audio_data, payload.len());
             (*buf).audio_data_byte_size = payload.len() as u32;
             let desc = AudioStreamPacketDescription {

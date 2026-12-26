@@ -476,10 +476,18 @@ impl WindowsVideoDecoder {
     }
 
     unsafe fn prepare_input_sample(&mut self, len: usize, is_keyframe: bool) -> Option<IMFSample> {
+        const MAX_ACCESS_UNIT_BYTES: usize = 32 * 1024 * 1024;
+        if len == 0 || len > MAX_ACCESS_UNIT_BYTES || len > self.annex_b.len() {
+            return None;
+        }
         unsafe {
             if self.reusable_in_buf.is_none() || self.reusable_in_cap < len {
-                let alloc_cap = len.next_power_of_two().max(256 * 1024);
-                let buf = MFCreateMemoryBuffer(alloc_cap as u32).ok()?;
+                let alloc_cap = len
+                    .checked_next_power_of_two()
+                    .unwrap_or(MAX_ACCESS_UNIT_BYTES)
+                    .clamp(256 * 1024, MAX_ACCESS_UNIT_BYTES);
+                let alloc_u32 = u32::try_from(alloc_cap).ok()?;
+                let buf = MFCreateMemoryBuffer(alloc_u32).ok()?;
                 let sample = MFCreateSample().ok()?;
                 sample.AddBuffer(&buf).ok()?;
                 self.reusable_in_buf = Some(buf);
@@ -488,10 +496,18 @@ impl WindowsVideoDecoder {
             }
             let buf = self.reusable_in_buf.as_ref()?;
             let mut ptr_raw: *mut u8 = std::ptr::null_mut();
-            buf.Lock(&mut ptr_raw, None, None).ok()?;
-            std::ptr::copy_nonoverlapping(self.annex_b.as_ptr(), ptr_raw, len);
+            let mut max_len: u32 = 0;
+            buf.Lock(&mut ptr_raw, Some(&mut max_len), None).ok()?;
+            let copy_ok = !ptr_raw.is_null() && (max_len as usize) >= len;
+            if copy_ok {
+                std::ptr::copy_nonoverlapping(self.annex_b.as_ptr(), ptr_raw, len);
+            }
             let _ = buf.Unlock();
-            buf.SetCurrentLength(len as u32).ok()?;
+            if !copy_ok {
+                return None;
+            }
+            let len_u32 = u32::try_from(len).ok()?;
+            buf.SetCurrentLength(len_u32).ok()?;
             let sample = self.reusable_in_sample.as_ref()?;
             let pts_100ns = self.sample_index.saturating_mul(166_667); // ~60 fps tick in 100ns units
             self.sample_index = self.sample_index.saturating_add(1);
@@ -751,46 +767,62 @@ impl WindowsVideoDecoder {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
                 let mut cur_len: u32 = 0;
                 if buf.Lock(&mut data_ptr, None, Some(&mut cur_len)).is_ok() {
-                    let slice = std::slice::from_raw_parts(data_ptr, cur_len as usize);
-                    let coded_w = self.coded_width as usize;
-                    let coded_h = self.coded_height as usize;
-                    let (off_x, off_y, vis_w, vis_h) =
-                        if let Some((ox, oy, aw, ah)) = self.display_aperture {
-                            (ox as usize, oy as usize, aw as usize, ah as usize)
-                        } else {
-                            let fw = if frame.width > 0 {
-                                (frame.width as usize).min(coded_w)
+                    if !data_ptr.is_null() && cur_len > 0 {
+                        let slice = std::slice::from_raw_parts(data_ptr, cur_len as usize);
+                        let coded_w = self.coded_width as usize;
+                        let coded_h = self.coded_height as usize;
+                        let (off_x, off_y, vis_w, vis_h) =
+                            if let Some((ox, oy, aw, ah)) = self.display_aperture {
+                                (ox as usize, oy as usize, aw as usize, ah as usize)
                             } else {
-                                coded_w
+                                let fw = if frame.width > 0 {
+                                    (frame.width as usize).min(coded_w)
+                                } else {
+                                    coded_w
+                                };
+                                let fh = if frame.height > 0 {
+                                    (frame.height as usize).min(coded_h)
+                                } else {
+                                    coded_h
+                                };
+                                (0, 0, fw, fh)
                             };
-                            let fh = if frame.height > 0 {
-                                (frame.height as usize).min(coded_h)
-                            } else {
-                                coded_h
-                            };
-                            (0, 0, fw, fh)
-                        };
-                    let out_w = (vis_w & !1).max(2);
-                    let out_h = (vis_h & !1).max(2);
-                    let stride = self.stride.max(coded_w);
-                    let y_bytes = stride * coded_h;
-                    let uv_bytes = stride * (coded_h / 2);
-                    let y_start = off_y * stride + off_x;
-                    let uv_start = (off_y / 2) * stride + off_x;
-                    if slice.len() >= y_bytes + uv_bytes
-                        && y_start + (out_h - 1) * stride + out_w <= y_bytes
-                        && uv_start + ((out_h / 2) - 1) * stride + out_w <= uv_bytes
-                    {
-                        let _ = nv12_cache.diff_nv12(
-                            &slice[y_start..y_bytes],
-                            stride,
-                            &slice[y_bytes + uv_start..y_bytes + uv_bytes],
-                            stride,
-                            out_w,
-                            out_h,
-                            self.color_space,
-                        );
-                        decoded = Some((out_w as u32, out_h as u32));
+                        let out_w = (vis_w & !1).max(2);
+                        let out_h = (vis_h & !1).max(2);
+                        let stride = self.stride.max(coded_w);
+                        let bounds_ok = coded_w >= 2
+                            && coded_h >= 2
+                            && stride
+                                .checked_mul(coded_h)
+                                .zip(stride.checked_mul(coded_h / 2))
+                                .and_then(|(y_bytes, uv_bytes)| {
+                                    let total = y_bytes.checked_add(uv_bytes)?;
+                                    let y_start = off_y.checked_mul(stride)?.checked_add(off_x)?;
+                                    let uv_start =
+                                        (off_y / 2).checked_mul(stride)?.checked_add(off_x)?;
+                                    let y_end = y_start
+                                        .checked_add((out_h - 1).checked_mul(stride)?)?
+                                        .checked_add(out_w)?;
+                                    let uv_end = uv_start
+                                        .checked_add((out_h / 2 - 1).checked_mul(stride)?)?
+                                        .checked_add(out_w)?;
+                                    (slice.len() >= total
+                                        && y_end <= y_bytes
+                                        && uv_end <= uv_bytes)
+                                        .then_some((y_bytes, uv_bytes, y_start, uv_start))
+                                });
+                        if let Some((y_bytes, uv_bytes, y_start, uv_start)) = bounds_ok {
+                            let _ = nv12_cache.diff_nv12(
+                                &slice[y_start..y_bytes],
+                                stride,
+                                &slice[y_bytes + uv_start..y_bytes + uv_bytes],
+                                stride,
+                                out_w,
+                                out_h,
+                                self.color_space,
+                            );
+                            decoded = Some((out_w as u32, out_h as u32));
+                        }
                     }
                     let _ = buf.Unlock();
                 }

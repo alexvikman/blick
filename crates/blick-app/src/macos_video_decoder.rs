@@ -580,7 +580,15 @@ impl MacVideoDecoder {
     }
 
     fn decode_length_prefixed_sample(&mut self) -> (Option<CFRetained<CVPixelBuffer>>, OSStatus) {
+        const MAX_SAMPLE_BYTES: usize = 32 * 1024 * 1024;
         let len = self.sample_scratch.len();
+        if len == 0
+            || len > MAX_SAMPLE_BYTES
+            || self.session.is_null()
+            || self.format_desc.is_null()
+        {
+            return (None, -1);
+        }
         unsafe {
             // Zero-copy CMBlockBuffer wrapping `self.sample_scratch` via `kCFAllocatorNull`.
             // Safe because `VTDecompressionSessionDecodeFrame` runs synchronously (`flags = 0`)
