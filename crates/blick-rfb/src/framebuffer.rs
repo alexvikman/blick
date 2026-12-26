@@ -316,29 +316,28 @@ impl Framebuffer {
             self.resize(width, height);
         }
         let row_bytes = (self.width as usize) * 4;
+        let tile_row_bytes = (TILE_SIZE as usize) * 4;
+        let tiles_x = self.tiles_x as usize;
         let mut any_changed = resized;
 
-        for ty in 0..self.tiles_y {
-            let py0 = (ty * TILE_SIZE) as usize;
-            let py1 = ((ty + 1) * TILE_SIZE).min(self.height) as usize;
-            for tx in 0..self.tiles_x {
-                let px0 = (tx * TILE_SIZE) as usize;
-                let px1 = ((tx + 1) * TILE_SIZE).min(self.width) as usize;
-                let byte_x0 = px0 * 4;
-                let byte_x1 = px1 * 4;
-                let mut tile_dirty = resized;
-                for row in py0..py1 {
-                    let off = row * row_bytes;
-                    let src_slice = &bgra[off + byte_x0..off + byte_x1];
-                    let dst_slice = &mut self.pixels[off + byte_x0..off + byte_x1];
-                    if dst_slice != src_slice {
-                        dst_slice.copy_from_slice(src_slice);
-                        tile_dirty = true;
-                    }
-                }
-                if tile_dirty {
-                    let idx = (ty * self.tiles_x + tx) as usize;
-                    self.dirty_tiles[idx] = true;
+        // Scan in sequential row-major order so hardware prefetchers stream both framebuffers
+        // at full DRAM bandwidth instead of thrashing L2 across tile columns.
+        for row in 0..(self.height as usize) {
+            let ty = row / (TILE_SIZE as usize);
+            let off = row * row_bytes;
+            let src_row = &bgra[off..off + row_bytes];
+            let dst_row = &mut self.pixels[off..off + row_bytes];
+            if !resized && dst_row == src_row {
+                continue;
+            }
+            for tx in 0..tiles_x {
+                let bx0 = tx * tile_row_bytes;
+                let bx1 = (bx0 + tile_row_bytes).min(row_bytes);
+                let src_seg = &src_row[bx0..bx1];
+                let dst_seg = &mut dst_row[bx0..bx1];
+                if resized || dst_seg != src_seg {
+                    dst_seg.copy_from_slice(src_seg);
+                    self.dirty_tiles[ty * tiles_x + tx] = true;
                     any_changed = true;
                 }
             }

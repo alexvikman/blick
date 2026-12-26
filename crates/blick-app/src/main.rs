@@ -15,6 +15,7 @@ mod macos_surface;
 #[cfg(target_os = "macos")]
 mod macos_video_decoder;
 mod observe_grid;
+mod probe;
 mod quick_connect;
 mod screen_view;
 mod settings_view;
@@ -54,8 +55,15 @@ fn main() {
         )
         .init();
 
+    // Headless live probe / profiler mode (`blick-app --probe [options]`).
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.iter().any(|a| a == "--probe") {
+        let code = probe::run_cli(&cli_args);
+        std::process::exit(code);
+    }
+
     // Opt-in flight-recorder profiler via `--profile` CLI flag (or `BLICK_PROFILE=1` env var).
-    if std::env::args().skip(1).any(|a| a == "--profile") {
+    if cli_args.iter().any(|a| a == "--profile") {
         blick_rfb::profiler::set_global_profiling_enabled(true);
     }
 

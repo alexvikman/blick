@@ -715,6 +715,48 @@ impl SrtpReceiver {
     }
 }
 
+/// RFC 3711 SRTP sender (AES-256-CM + HMAC-SHA1-80), used by loopback harnesses & benchmarks.
+pub struct SrtpSender {
+    keys: SessionKeys,
+}
+
+impl SrtpSender {
+    pub fn new(master: &MasterKey) -> Self {
+        Self {
+            keys: SessionKeys::derive(master, 0),
+        }
+    }
+
+    /// Protect an RTP packet `(12-byte header + payload)` at `(ssrc, sequence, roc)` in place
+    /// and append the 10-byte HMAC-SHA1-80 authentication tag.
+    #[allow(clippy::too_many_arguments)]
+    pub fn protect(
+        &self,
+        payload_type: u8,
+        marker: bool,
+        sequence: u16,
+        timestamp: u32,
+        ssrc: u32,
+        roc: u32,
+        payload: &[u8],
+    ) -> Vec<u8> {
+        let mut pkt = Vec::with_capacity(12 + payload.len() + AUTH_TAG_LEN);
+        pkt.push(0x80);
+        pkt.push((payload_type & 0x7f) | if marker { 0x80 } else { 0 });
+        pkt.extend_from_slice(&sequence.to_be_bytes());
+        pkt.extend_from_slice(&timestamp.to_be_bytes());
+        pkt.extend_from_slice(&ssrc.to_be_bytes());
+        let start = pkt.len();
+        pkt.extend_from_slice(payload);
+        let index = (u64::from(roc) << 16) | u64::from(sequence);
+        let iv = self.keys.iv(ssrc, index);
+        aes_ctr_xor(&self.keys.cipher, iv, &mut pkt[start..]);
+        let tag = self.keys.tag(&[&pkt, &roc.to_be_bytes()]);
+        pkt.extend_from_slice(&tag);
+        pkt
+    }
+}
+
 /// RFC 3711 SRTCP sender (AES-256-CM + HMAC-SHA1-80).
 pub struct SrtcpSender {
     keys: SessionKeys,

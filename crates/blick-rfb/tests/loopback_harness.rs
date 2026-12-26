@@ -1,0 +1,581 @@
+//! End-to-end loopback `RFB 003.889` + encrypted record layer + High Performance (`1010`/`0x1c`)
+//! + UDP SRTP/SRTCP integration test harness. Runs cleanly with zero external hosts or credentials.
+
+#![forbid(unsafe_code)]
+
+use std::time::{Duration, Instant};
+
+use aes::Aes128;
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit, generic_array::GenericArray};
+use blick_rfb::apple_media::{
+    DepacketizeOutcome, ENCODING_MEDIA_STREAM, MSG_MEDIA_STREAM_CONFIG, MediaCodec,
+    MediaOfferState, RateFeedback, SrtcpReceiver, SrtcpSender, SrtpReceiver, SrtpSender,
+    VideoDepacketizer, rtcp_receiver_report,
+};
+use blick_rfb::apple_proto::cli_msg;
+use blick_rfb::decoder::enc;
+use blick_rfb::record::{SessionReader, SessionWriter};
+use blick_rfb::{ConnectionConfig, RfbEvent, RfbSession};
+use md5::{Digest as _, Md5};
+use num_bigint::BigUint;
+use tokio::io::AsyncReadExt;
+use tokio::net::{TcpListener, UdpSocket};
+
+// Deterministic 128-bit prime for loopback ARD Type 30 DH handshake.
+const TEST_PRIME_BE: [u8; 16] = [
+    0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x61,
+];
+const TEST_SERVER_PRIV_BE: [u8; 16] = [
+    0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x89,
+];
+const TEST_SESSION_KEY: [u8; 16] = [0x2a; 16];
+const TEST_SESSION_IV: [u8; 16] = [0x5c; 16];
+
+fn to_padded_be(val: &BigUint, len: usize) -> Vec<u8> {
+    let raw = val.to_bytes_be();
+    let mut out = vec![0u8; len];
+    let start = len.saturating_sub(raw.len());
+    let src_start = raw.len().saturating_sub(len);
+    out[start..].copy_from_slice(&raw[src_start..]);
+    out
+}
+
+fn set_cap_bit(caps: &mut [u8; 16], msg_type: u8) {
+    let byte_idx = (msg_type / 8) as usize;
+    let bit_idx = 7 - (msg_type % 8);
+    if let Some(slot) = caps.get_mut(byte_idx) {
+        *slot |= 1 << bit_idx;
+    }
+}
+
+fn build_extended_server_init(name: &str) -> Vec<u8> {
+    let mut caps = [0u8; 16];
+    set_cap_bit(&mut caps, cli_msg::SET_ENCRYPTION);
+    set_cap_bit(&mut caps, cli_msg::INPUT_EVENT_2);
+    set_cap_bit(&mut caps, cli_msg::SET_DISPLAY);
+    set_cap_bit(&mut caps, cli_msg::SET_DISPLAY_CONFIGURATION);
+
+    let mut out = Vec::with_capacity(22 + name.len());
+    out.extend_from_slice(&0u16.to_be_bytes());
+    out.extend_from_slice(&0x0001u32.to_be_bytes());
+    out.extend_from_slice(&caps);
+    out.extend_from_slice(name.as_bytes());
+    out
+}
+
+fn build_rekey_fbu(wrap_key: &[u8; 16], key: &[u8; 16], iv: &[u8; 16]) -> Vec<u8> {
+    let cipher = Aes128::new(GenericArray::from_slice(wrap_key));
+    let mut wrapped_key = *key;
+    let mut wrapped_iv = *iv;
+    cipher.encrypt_block(GenericArray::from_mut_slice(&mut wrapped_key));
+    cipher.encrypt_block(GenericArray::from_mut_slice(&mut wrapped_iv));
+
+    let mut msg = Vec::with_capacity(4 + 12 + 36);
+    msg.extend_from_slice(&[0u8, 0, 0, 1]); // FBU, 1 rect
+    msg.extend_from_slice(&[0u8; 8]); // x, y, w, h
+    msg.extend_from_slice(&enc::APPLE_REKEY.to_be_bytes());
+    msg.extend_from_slice(&1u32.to_be_bytes()); // generation
+    msg.extend_from_slice(&wrapped_key);
+    msg.extend_from_slice(&wrapped_iv);
+    msg
+}
+
+fn build_display_layout_fbu(fb_w: u16, fb_h: u16, density: f64, is_virtual: bool) -> Vec<u8> {
+    let mut payload = vec![0u8; 0x14 + 0x38];
+    payload[0x06..0x08].copy_from_slice(&fb_w.to_be_bytes());
+    payload[0x08..0x0a].copy_from_slice(&fb_h.to_be_bytes());
+    payload[0x0a..0x0e].copy_from_slice(&1u32.to_be_bytes()); // current_screen
+    payload[0x0e..0x12].copy_from_slice(&(if is_virtual { 1u32 } else { 0u32 }).to_be_bytes());
+    payload[0x12..0x14].copy_from_slice(&1u16.to_be_bytes()); // 1 screen
+
+    let rec = &mut payload[0x14..0x14 + 0x38];
+    rec[0..8].copy_from_slice(&density.to_be_bytes());
+    rec[0x10..0x14].copy_from_slice(&1u32.to_be_bytes());
+    let log_w = (f64::from(fb_w) / density) as u16;
+    let log_h = (f64::from(fb_h) / density) as u16;
+    rec[0x18..0x1a].copy_from_slice(&log_h.to_be_bytes());
+    rec[0x1a..0x1c].copy_from_slice(&log_w.to_be_bytes());
+    rec[0x20..0x22].copy_from_slice(&fb_h.to_be_bytes());
+    rec[0x22..0x24].copy_from_slice(&fb_w.to_be_bytes());
+
+    let mut fbu = Vec::with_capacity(4 + 12 + 2 + payload.len());
+    fbu.extend_from_slice(&[0u8, 0, 0, 1]);
+    fbu.extend_from_slice(&[0u8; 8]);
+    fbu.extend_from_slice(&enc::APPLE_DISPLAY_LAYOUT.to_be_bytes());
+    fbu.extend_from_slice(&(payload.len() as u16).to_be_bytes());
+    fbu.extend_from_slice(&payload);
+    fbu
+}
+
+fn build_raw_solid_fbu(w: u16, h: u16, bgrx: [u8; 4]) -> Vec<u8> {
+    let mut fbu = Vec::with_capacity(4 + 12 + (w as usize) * (h as usize) * 4);
+    fbu.extend_from_slice(&[0u8, 0, 0, 1]);
+    fbu.extend_from_slice(&0u16.to_be_bytes());
+    fbu.extend_from_slice(&0u16.to_be_bytes());
+    fbu.extend_from_slice(&w.to_be_bytes());
+    fbu.extend_from_slice(&h.to_be_bytes());
+    fbu.extend_from_slice(&enc::RAW.to_be_bytes());
+    for _ in 0..(w as usize * h as usize) {
+        fbu.extend_from_slice(&bgrx);
+    }
+    fbu
+}
+
+fn build_media_reply_fbu(body: &[u8]) -> Vec<u8> {
+    let mut fbu = Vec::with_capacity(4 + 12 + 2 + body.len());
+    fbu.extend_from_slice(&[0u8, 0, 0, 1]);
+    fbu.extend_from_slice(&[0u8; 8]);
+    fbu.extend_from_slice(&ENCODING_MEDIA_STREAM.to_be_bytes());
+    fbu.extend_from_slice(&(body.len() as u16).to_be_bytes());
+    fbu.extend_from_slice(body);
+    fbu
+}
+
+async fn perform_server_handshake(
+    stream: tokio::net::TcpStream,
+    expected_user: &str,
+    expected_pass: &str,
+) -> (
+    SessionReader<tokio::net::tcp::OwnedReadHalf>,
+    SessionWriter<tokio::net::tcp::OwnedWriteHalf>,
+) {
+    let (read_half, write_half) = stream.into_split();
+    let mut reader = SessionReader::new(read_half);
+    let mut writer = SessionWriter::new(write_half);
+
+    writer.write_all(b"RFB 003.889\n").await.unwrap();
+    writer.flush().await.unwrap();
+
+    let mut client_banner = [0u8; 12];
+    reader.read_exact(&mut client_banner).await.unwrap();
+    assert_eq!(&client_banner, b"RFB 003.889\n");
+
+    // Offer ARD Type 30 only.
+    writer.write_all(&[1u8, 30u8]).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let chosen = reader.read_u8().await.unwrap();
+    assert_eq!(chosen, 30);
+
+    // Send DH parameters (g=2, key_len=16, prime, server_pub).
+    let prime = BigUint::from_bytes_be(&TEST_PRIME_BE);
+    let priv_key = BigUint::from_bytes_be(&TEST_SERVER_PRIV_BE);
+    let server_pub = BigUint::from(2u16).modpow(&priv_key, &prime);
+    let server_pub_bytes = to_padded_be(&server_pub, 16);
+
+    let mut dh = Vec::with_capacity(4 + 32);
+    dh.extend_from_slice(&2u16.to_be_bytes());
+    dh.extend_from_slice(&16u16.to_be_bytes());
+    dh.extend_from_slice(&TEST_PRIME_BE);
+    dh.extend_from_slice(&server_pub_bytes);
+    writer.write_all(&dh).await.unwrap();
+    writer.flush().await.unwrap();
+
+    let mut enc_creds = [0u8; 128];
+    let mut client_pub_bytes = [0u8; 16];
+    reader.read_exact(&mut enc_creds).await.unwrap();
+    reader.read_exact(&mut client_pub_bytes).await.unwrap();
+
+    let client_pub = BigUint::from_bytes_be(&client_pub_bytes);
+    let shared = to_padded_be(&client_pub.modpow(&priv_key, &prime), 16);
+    let wrap_key: [u8; 16] = Md5::digest(&shared).into();
+
+    let cipher = Aes128::new(GenericArray::from_slice(&wrap_key));
+    for chunk in enc_creds.as_chunks_mut::<16>().0 {
+        cipher.decrypt_block(GenericArray::from_mut_slice(chunk));
+    }
+    let user = std::str::from_utf8(enc_creds[..64].split(|&b| b == 0).next().unwrap()).unwrap();
+    let pass = std::str::from_utf8(enc_creds[64..128].split(|&b| b == 0).next().unwrap()).unwrap();
+    assert_eq!(user, expected_user);
+    assert_eq!(pass, expected_pass);
+
+    // SecurityResult = OK
+    writer.write_all(&0u32.to_be_bytes()).await.unwrap();
+    writer.flush().await.unwrap();
+
+    // ClientInit (0x81 = Apple extended ServerInit)
+    let client_init = reader.read_u8().await.unwrap();
+    assert_eq!(client_init, 0x81);
+
+    // ServerInit
+    let name_block = build_extended_server_init("Mock Mac Studio");
+    let mut init = Vec::with_capacity(24 + name_block.len());
+    init.extend_from_slice(&640u16.to_be_bytes());
+    init.extend_from_slice(&480u16.to_be_bytes());
+    init.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+    init.extend_from_slice(&(name_block.len() as u32).to_be_bytes());
+    init.extend_from_slice(&name_block);
+    writer.write_all(&init).await.unwrap();
+    writer.flush().await.unwrap();
+
+    // Read cleartext prelude: ViewerInfo (66), SetMode (4), AutoPasteboard (8), SetEncryption x2 (12 + 8).
+    let mut prelude = [0u8; 66 + 4 + 8 + 12 + 8];
+    reader.read_exact(&mut prelude).await.unwrap();
+    assert_eq!(prelude[0], cli_msg::VIEWER_INFO);
+    assert_eq!(prelude[66], cli_msg::SET_MODE);
+    assert_eq!(prelude[70], cli_msg::AUTO_PASTEBOARD);
+    assert_eq!(prelude[78], cli_msg::SET_ENCRYPTION);
+
+    // Send cleartext 0x44f rekey and enable encrypted record layer on both directions.
+    let rekey = build_rekey_fbu(&wrap_key, &TEST_SESSION_KEY, &TEST_SESSION_IV);
+    writer.write_all(&rekey).await.unwrap();
+    writer.flush().await.unwrap();
+
+    reader.enable_encryption(&TEST_SESSION_KEY, TEST_SESSION_IV);
+    writer.enable_encryption(&TEST_SESSION_KEY, TEST_SESSION_IV);
+    (reader, writer)
+}
+
+async fn read_one_client_msg(
+    reader: &mut SessionReader<tokio::net::tcp::OwnedReadHalf>,
+) -> (u8, Vec<u8>) {
+    let kind = reader.read_u8().await.unwrap();
+    match kind {
+        0 => {
+            let mut b = vec![0u8; 19];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        2 => {
+            let _pad = reader.read_u8().await.unwrap();
+            let count = reader.read_u16().await.unwrap() as usize;
+            let mut b = vec![0u8; count * 4];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        3 => {
+            let mut b = vec![0u8; 9];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        4 => {
+            let mut b = vec![0u8; 7];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        5 => {
+            let mut b = vec![0u8; 5];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        cli_msg::AUTO_FB_UPDATE => {
+            let mut b = vec![0u8; 15];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        cli_msg::AUTO_PASTEBOARD => {
+            let mut b = vec![0u8; 7];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        cli_msg::SET_DISPLAY_CONFIGURATION | MSG_MEDIA_STREAM_CONFIG => {
+            let _pad = reader.read_u8().await.unwrap();
+            let len = reader.read_u16().await.unwrap() as usize;
+            let mut b = vec![0u8; len];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        other => panic!("unexpected RFB client message type {other:#x}"),
+    }
+}
+
+#[tokio::test]
+async fn loopback_889_encrypted_session_virtual_display_and_keystroke_roundtrip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        // Expect initial 0x1d Virtual Display, SetPixelFormat, SetEncodings, AutoFBUpdate, FBUReq.
+        let mut saw_vd = false;
+        let mut saw_encodings = false;
+        for _ in 0..5 {
+            let (kind, _body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::SET_DISPLAY_CONFIGURATION {
+                saw_vd = true;
+            } else if kind == 2 {
+                saw_encodings = true;
+            }
+        }
+        assert!(saw_vd, "client must send 0x1d Virtual Display config");
+        assert!(saw_encodings, "client must send SetEncodings");
+
+        // Send 0x451 AppleDisplayLayout (64x64 @ 2x virtual display) + solid RAW frame.
+        writer
+            .write_all(&build_display_layout_fbu(64, 64, 2.0, true))
+            .await
+            .unwrap();
+        writer
+            .write_all(&build_raw_solid_fbu(64, 64, [0x11, 0x22, 0x33, 0xff]))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // Wait until client sends KeyEvent (type 4) with keysym 0x0061 ('a').
+        let mut saw_key_a = false;
+        for _ in 0..10 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == 4 {
+                let down = body[0] != 0;
+                let ks = u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
+                if down && ks == 0x0061 {
+                    saw_key_a = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_key_a, "server must receive encrypted RFB KeyEvent('a')");
+    });
+
+    let mut cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    cfg.initial_viewport = Some((1280, 800, 2.0));
+
+    let (session, mut rx) = RfbSession::connect(cfg);
+    let mut got_connected = false;
+    let mut got_vd_2x = false;
+    let mut got_frame = false;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(got_connected && got_vd_2x && got_frame) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    desktop_name,
+                    apple_889,
+                    encrypted,
+                    supports_virtual_display,
+                    ..
+                } => {
+                    assert_eq!(desktop_name, "Mock Mac Studio");
+                    assert!(apple_889);
+                    assert!(encrypted);
+                    assert!(supports_virtual_display);
+                    got_connected = true;
+                }
+                RfbEvent::DisplayModeChanged {
+                    on_virtual_display,
+                    density,
+                } => {
+                    assert!(on_virtual_display);
+                    assert!((density - 2.0).abs() < 0.01);
+                    got_vd_2x = true;
+                }
+                RfbEvent::FrameUpdated => {
+                    let delta = session.pull_delta();
+                    assert_eq!((delta.fb_width, delta.fb_height), (64, 64));
+                    assert!(!delta.dirty_tiles.is_empty());
+                    assert_eq!(&delta.dirty_tiles[0].bgra[..4], &[0x11, 0x22, 0x33, 0xff]);
+                    got_frame = true;
+                }
+                RfbEvent::Error(e) => panic!("unexpected RFB error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_connected && got_vd_2x && got_frame);
+
+    session.send_key(0x0061, true);
+    server.await.unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_high_performance_negotiation_and_error_fallback() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Reserve two unused ephemeral UDP ports and drop them immediately so the client can bind them.
+    let p1 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let p2 = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let audio_port = p1.local_addr().unwrap().port();
+    let video_port = p2.local_addr().unwrap().port();
+    drop(p1);
+    drop(p2);
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = perform_server_handshake(stream, "alex", "pw").await;
+
+        let mut advertised_1010 = false;
+        for _ in 0..5 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == 2 {
+                let first_enc = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                if first_enc == ENCODING_MEDIA_STREAM {
+                    advertised_1010 = true;
+                }
+            }
+        }
+        assert!(advertised_1010, "SetEncodings must advertise 1010 first when HP enabled");
+
+        // Send layout + MediaReply::Ports.
+        writer
+            .write_all(&build_display_layout_fbu(64, 64, 2.0, true))
+            .await
+            .unwrap();
+        let mut ports_body = vec![0u8; 36];
+        ports_body[0..2].copy_from_slice(&1u16.to_be_bytes());
+        ports_body[8..10].copy_from_slice(&audio_port.to_be_bytes());
+        ports_body[10..14].copy_from_slice(&1u32.to_be_bytes());
+        ports_body[14..16].copy_from_slice(&video_port.to_be_bytes());
+        ports_body[16..20].copy_from_slice(&1u32.to_be_bytes());
+        writer
+            .write_all(&build_media_reply_fbu(&ports_body))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // Wait for client's 0x1c High Performance config offer.
+        let mut saw_offer = false;
+        for _ in 0..8 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == MSG_MEDIA_STREAM_CONFIG {
+                assert_eq!(u16::from_be_bytes([body[0], body[1]]), 3); // version 3
+                assert_eq!(&body[0x7c..0x84], b"bplist00");
+                saw_offer = true;
+                break;
+            }
+        }
+        assert!(saw_offer, "client must reply to Ports with 0x1c offer");
+
+        // Send MediaReply::Answer (kind 2), then simulate a mid-stream MediaReply::Error (kind 3).
+        let mut answer = vec![0u8; 18];
+        answer[0..2].copy_from_slice(&2u16.to_be_bytes());
+        writer.write_all(&build_media_reply_fbu(&answer)).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut err_reply = vec![0u8; 16];
+        err_reply[0..2].copy_from_slice(&3u16.to_be_bytes());
+        err_reply[8..12].copy_from_slice(&4u32.to_be_bytes());
+        err_reply[12..16].copy_from_slice(&42u32.to_be_bytes());
+        writer.write_all(&build_media_reply_fbu(&err_reply)).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // Client must drop 1010 from SetEncodings after fallback.
+        let mut dropped_1010 = false;
+        for _ in 0..10 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == 2 {
+                let first_enc = i32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                if first_enc != ENCODING_MEDIA_STREAM {
+                    dropped_1010 = true;
+                    break;
+                }
+            }
+        }
+        assert!(dropped_1010, "client must re-send SetEncodings without 1010 after fallback");
+
+        // Deliver a fallback RAW frame and confirm seamless RFB recovery.
+        writer
+            .write_all(&build_raw_solid_fbu(64, 64, [0xaa, 0xbb, 0xcc, 0xff]))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let mut cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("pw".to_string()),
+    );
+    cfg.high_performance = true;
+    cfg.preferred_media_codec = MediaCodec::Hevc;
+    cfg.initial_viewport = Some((1280, 800, 2.0));
+
+    let (session, mut rx) = RfbSession::connect(cfg);
+    let mut got_active = false;
+    let mut got_fallback = false;
+    let mut got_recovery_frame = false;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(got_active && got_fallback && got_recovery_frame) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::MediaStreamActive { codec } => {
+                    assert_eq!(codec, MediaCodec::Hevc);
+                    got_active = true;
+                }
+                RfbEvent::MediaStreamFallback(_) => {
+                    got_fallback = true;
+                }
+                RfbEvent::FrameUpdated if got_fallback => {
+                    let delta = session.pull_delta();
+                    assert_eq!(&delta.dirty_tiles[0].bgra[..4], &[0xaa, 0xbb, 0xcc, 0xff]);
+                    got_recovery_frame = true;
+                }
+                RfbEvent::Error(e) => panic!("unexpected error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_active && got_fallback && got_recovery_frame);
+    server.await.unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_udp_srtp_video_and_srtcp_feedback_roundtrip() {
+    let offer = MediaOfferState::generate(MediaCodec::Hevc).unwrap();
+    let srv_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let cli_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let srv_addr = srv_sock.local_addr().unwrap();
+    let cli_addr = cli_sock.local_addr().unwrap();
+
+    let tx_srtp = SrtpSender::new(&offer.video_keys.1);
+    let mut rx_srtp = SrtpReceiver::new(&offer.video_keys.1);
+    let mut cli_srtcp_tx = SrtcpSender::new(&offer.video_keys.0);
+    let mut srv_srtcp_rx = SrtcpReceiver::new(&offer.video_keys.0);
+    let mut depkt = VideoDepacketizer::new(MediaCodec::Hevc);
+    let mut rate_fb = RateFeedback::new(Instant::now());
+
+    // Server sends a fragmented 2-packet HEVC IDR access unit over real loopback UDP.
+    let p1 = tx_srtp.protect(100, false, 10, 24_000, 0x0bad_f00d, 0, &[0x62, 0x01, 0x93, 1, 2, 3]);
+    let p2 = tx_srtp.protect(100, true, 11, 24_000, 0x0bad_f00d, 0, &[0x62, 0x01, 0x53, 4, 5, 6]);
+    srv_sock.send_to(&p1, cli_addr).await.unwrap();
+    srv_sock.send_to(&p2, cli_addr).await.unwrap();
+
+    let mut buf = [0u8; 2048];
+    let n1 = cli_sock.recv(&mut buf).await.unwrap();
+    let h1 = rx_srtp.unprotect(&mut buf[..n1]).unwrap();
+    rate_fb.received(h1.ssrc, h1.timestamp, Instant::now());
+    assert_eq!(
+        depkt.push(&h1, &buf[h1.payload.0..h1.payload.1]),
+        DepacketizeOutcome::Pending
+    );
+
+    let n2 = cli_sock.recv(&mut buf).await.unwrap();
+    let h2 = rx_srtp.unprotect(&mut buf[..n2]).unwrap();
+    rate_fb.received(h2.ssrc, h2.timestamp, Instant::now());
+    match depkt.push(&h2, &buf[h2.payload.0..h2.payload.1]) {
+        DepacketizeOutcome::Unit {
+            nalus,
+            is_keyframe,
+            ack_picture,
+            ..
+        } => {
+            assert!(is_keyframe);
+            assert_eq!(ack_picture, Some(24_000));
+            assert_eq!(nalus, vec![vec![19 << 1, 0x01, 1, 2, 3, 4, 5, 6]]);
+        }
+        other => panic!("expected complete HEVC IDR unit, got {other:?}"),
+    }
+
+    // Client sends SRTCP Receiver Report + RCTL rate feedback back over real UDP.
+    let rr = cli_srtcp_tx.protect(&rtcp_receiver_report(offer.video_ssrc));
+    let rctl = cli_srtcp_tx.protect(&rate_fb.report(offer.video_ssrc, Instant::now()).unwrap());
+    cli_sock.send_to(&rr, srv_addr).await.unwrap();
+    cli_sock.send_to(&rctl, srv_addr).await.unwrap();
+
+    let rn1 = srv_sock.recv(&mut buf).await.unwrap();
+    assert!(srv_srtcp_rx.authenticate(&buf[..rn1]).is_ok());
+    let rn2 = srv_sock.recv(&mut buf).await.unwrap();
+    assert!(srv_srtcp_rx.authenticate(&buf[..rn2]).is_ok());
+}

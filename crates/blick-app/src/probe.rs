@@ -1,0 +1,663 @@
+//! Headless live connection probe & profiler (`blick-app --probe`).
+//!
+//! Connects directly to a real Mac over LAN/VPN without opening any GUI window, exercises
+//! Standard `0x3f3` Adaptive DCT (with real NEON NV12 / tile-pull measurement) and/or
+//! High Performance `1010`/`0x1c` 60 fps SRTP video + audio (with real VideoToolbox /
+//! Media Foundation hardware decode), prints diagnostic findings, and writes a JSON report.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use blick_rfb::{ConnectionConfig, MediaCodec, QualityProfile, RfbEvent, RfbSession};
+use serde::Serialize;
+
+#[cfg(target_os = "macos")]
+use crate::macos_surface::MetalSurface;
+#[cfg(target_os = "macos")]
+use crate::macos_video_decoder::MacVideoDecoder;
+#[cfg(target_os = "windows")]
+use crate::windows_video_decoder::WindowsVideoDecoder;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeMode {
+    Both,
+    Standard,
+    HighPerformance,
+}
+
+#[derive(Debug, Clone)]
+struct ProbeOptions {
+    host: String,
+    port: u16,
+    username: Option<String>,
+    password: Option<String>,
+    mode: ProbeMode,
+    duration_secs: u64,
+    codec: MediaCodec,
+    virtual_display: bool,
+    resize_test: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct PhaseReport {
+    phase: String,
+    high_performance: bool,
+    requested_codec: String,
+    negotiated_codec: Option<String>,
+    apple_889: bool,
+    encrypted: bool,
+    supports_virtual_display: bool,
+    on_virtual_display: bool,
+    density: f32,
+    final_width: u32,
+    final_height: u32,
+    connected_ms: Option<u64>,
+    first_layout_ms: Option<u64>,
+    first_frame_ms: Option<u64>,
+    hp_active_ms: Option<u64>,
+    hp_first_hw_frame_ms: Option<u64>,
+    resize_turnaround_ms: Option<u64>,
+    rfb_frames: u64,
+    rfb_present_p50_us: u64,
+    rfb_present_p95_us: u64,
+    rfb_present_max_us: u64,
+    hp_video_units: u64,
+    hp_keyframes: u64,
+    hp_hw_decoded: u64,
+    hp_hw_failed: u64,
+    hp_hw_decode_p50_us: u64,
+    hp_hw_decode_p95_us: u64,
+    hp_hw_decode_max_us: u64,
+    hp_audio_packets: u64,
+    hp_fallback: Option<String>,
+    last_encoding: String,
+    peak_fps: u32,
+    error: Option<String>,
+    profiler_summary_path: String,
+    diagnostics: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct ProbeReport {
+    target_host: String,
+    target_port: u16,
+    os: &'static str,
+    arch: &'static str,
+    phases: Vec<PhaseReport>,
+}
+
+/// Entrypoint invoked from `main()` when `--probe` is passed on the command line.
+pub fn run_cli(args: &[String]) -> i32 {
+    let opts = match parse_options(args) {
+        Ok(o) => o,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return 2;
+        }
+    };
+
+    blick_rfb::profiler::set_global_profiling_enabled(true);
+
+    println!(
+        "=== Blick Headless Probe ===\nTarget: {}:{} | OS: {}/{} | Mode: {:?} | Duration: {}s/phase",
+        opts.host,
+        opts.port,
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        opts.mode,
+        opts.duration_secs
+    );
+
+    let rt = match tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+    {
+        Ok(r) => r,
+        Err(err) => {
+            eprintln!("Failed to start Tokio runtime: {err}");
+            return 1;
+        }
+    };
+
+    let mut phases = Vec::new();
+    let run_std = matches!(opts.mode, ProbeMode::Both | ProbeMode::Standard);
+    let run_hp = matches!(opts.mode, ProbeMode::Both | ProbeMode::HighPerformance);
+
+    if run_std {
+        let rep = rt.block_on(run_phase(&opts, "standard_adaptive_dct", false, opts.resize_test));
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+    if run_hp {
+        let rep = rt.block_on(run_phase(&opts, "high_performance_srtp", true, false));
+        print_phase_report(&rep);
+        phases.push(rep);
+    }
+
+    let report = ProbeReport {
+        target_host: opts.host.clone(),
+        target_port: opts.port,
+        os: std::env::consts::OS,
+        arch: std::env::consts::ARCH,
+        phases,
+    };
+
+    let out_path = dirs::config_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("Blick")
+        .join("profiles")
+        .join("probe-latest.json");
+    if let Some(parent) = out_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&report)
+        && fs::write(&out_path, json).is_ok()
+    {
+        println!("\nSaved probe JSON report: {}", out_path.display());
+    }
+
+    let any_error = report.phases.iter().any(|p| p.error.is_some());
+    if any_error { 1 } else { 0 }
+}
+
+async fn run_phase(
+    opts: &ProbeOptions,
+    phase_name: &str,
+    high_performance: bool,
+    resize_test: bool,
+) -> PhaseReport {
+    println!("\n--- Phase: {phase_name} (hp={high_performance}, codec={}) ---", opts.codec.label());
+
+    let mut cfg = ConnectionConfig::new(
+        opts.host.clone(),
+        opts.port,
+        opts.username.clone(),
+        opts.password.clone(),
+    );
+    cfg.quality = QualityProfile::Auto;
+    cfg.virtual_display = opts.virtual_display;
+    cfg.initial_viewport = Some((1440, 900, 2.0));
+    cfg.high_performance = high_performance;
+    cfg.preferred_media_codec = opts.codec;
+
+    let t0 = Instant::now();
+    let (session, mut event_rx) = RfbSession::connect(cfg);
+    let summary_path = session.profiler().summary_path().display().to_string();
+
+    #[cfg(target_os = "macos")]
+    let mut metal_surface = MetalSurface::new();
+    #[cfg(target_os = "macos")]
+    let mut vt_decoder = MacVideoDecoder::new();
+    #[cfg(target_os = "windows")]
+    let mut mf_decoder: Option<WindowsVideoDecoder> = None;
+    #[cfg(target_os = "windows")]
+    let mut bgra_scratch: Vec<u8> = Vec::new();
+
+    let mut apple_889 = false;
+    let mut encrypted = false;
+    let mut supports_vd = false;
+    let mut on_vd = false;
+    let mut density = 1.0f32;
+    let mut final_w = 0u32;
+    let mut final_h = 0u32;
+
+    let mut connected_ms: Option<u64> = None;
+    let mut first_layout_ms: Option<u64> = None;
+    let mut first_frame_ms: Option<u64> = None;
+    let mut hp_active_ms: Option<u64> = None;
+    let mut hp_first_hw_frame_ms: Option<u64> = None;
+    let mut negotiated_codec: Option<String> = None;
+
+    let mut rfb_frames = 0u64;
+    let mut rfb_present_us: Vec<u64> = Vec::new();
+    let mut hp_video_units = 0u64;
+    let mut hp_keyframes = 0u64;
+    let mut hp_hw_decoded = 0u64;
+    let mut hp_hw_failed = 0u64;
+    let mut hp_hw_decode_us: Vec<u64> = Vec::new();
+    let mut hp_audio_packets = 0u64;
+    let mut hp_fallback: Option<String> = None;
+    let mut last_encoding = String::from("Init");
+    let mut peak_fps = 0u32;
+    let mut error: Option<String> = None;
+
+    let mut resize_sent_at: Option<Instant> = None;
+    let mut resize_saw_layout = false;
+    let mut resize_turnaround_ms: Option<u64> = None;
+
+    let deadline = Instant::now() + Duration::from_secs(opts.duration_secs.max(3));
+    let resize_at = Instant::now() + Duration::from_secs((opts.duration_secs / 2).max(2));
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            break;
+        }
+        if resize_test
+            && resize_sent_at.is_none()
+            && connected_ms.is_some()
+            && first_frame_ms.is_some()
+            && now >= resize_at
+            && supports_vd
+        {
+            resize_sent_at = Some(now);
+            session.resize_virtual_display(1280, 800, 2.0);
+        }
+
+        let remaining = deadline.saturating_duration_since(now).min(Duration::from_millis(250));
+        match tokio::time::timeout(remaining, event_rx.recv()).await {
+            Ok(Some(ev)) => match ev {
+                RfbEvent::Status(_) | RfbEvent::ScreensChanged(_) | RfbEvent::ClipboardText(_) | RfbEvent::Bell => {}
+                RfbEvent::Connected {
+                    width,
+                    height,
+                    apple_889: is_889,
+                    encrypted: enc,
+                    supports_virtual_display,
+                    ..
+                } => {
+                    connected_ms = Some(t0.elapsed().as_millis() as u64);
+                    final_w = width;
+                    final_h = height;
+                    apple_889 = is_889;
+                    encrypted = enc;
+                    supports_vd = supports_virtual_display;
+                }
+                RfbEvent::DisplayModeChanged {
+                    on_virtual_display,
+                    density: d,
+                } => {
+                    if first_layout_ms.is_none() {
+                        first_layout_ms = Some(t0.elapsed().as_millis() as u64);
+                    }
+                    on_vd = on_virtual_display;
+                    density = d;
+                }
+                RfbEvent::DesktopResized { width, height } => {
+                    final_w = width;
+                    final_h = height;
+                    if resize_sent_at.is_some() && !resize_saw_layout {
+                        resize_saw_layout = true;
+                    }
+                }
+                RfbEvent::FrameUpdated => {
+                    if first_frame_ms.is_none() {
+                        first_frame_ms = Some(t0.elapsed().as_millis() as u64);
+                    }
+                    if let Some(sent) = resize_sent_at
+                        && resize_saw_layout
+                        && resize_turnaround_ms.is_none()
+                    {
+                        resize_turnaround_ms = Some(sent.elapsed().as_millis() as u64);
+                    }
+                    rfb_frames += 1;
+                    let (fw, fh) = session.dimensions();
+                    if fw > 1 && fh > 1 {
+                        final_w = fw;
+                        final_h = fh;
+                        #[cfg(target_os = "macos")]
+                        {
+                            let (_, _, _, nv12_us) =
+                                metal_surface.update_from_session(&session, 0, 0, fw, fh);
+                            rfb_present_us.push(nv12_us);
+                        }
+                        #[cfg(not(target_os = "macos"))]
+                        {
+                            let tp = Instant::now();
+                            let _ = session.pull_delta();
+                            rfb_present_us.push(tp.elapsed().as_micros() as u64);
+                        }
+                    }
+                }
+                RfbEvent::MediaStreamActive { codec } => {
+                    if hp_active_ms.is_none() {
+                        hp_active_ms = Some(t0.elapsed().as_millis() as u64);
+                    }
+                    negotiated_codec = Some(codec.label().to_string());
+                }
+                RfbEvent::MediaVideoFrame(frame) => {
+                    if first_frame_ms.is_none() {
+                        first_frame_ms = Some(t0.elapsed().as_millis() as u64);
+                    }
+                    negotiated_codec = Some(frame.codec.label().to_string());
+                    if frame.width > 0 && frame.height > 0 {
+                        final_w = frame.width;
+                        final_h = frame.height;
+                    }
+                    hp_video_units += 1;
+                    if frame.is_keyframe {
+                        hp_keyframes += 1;
+                    }
+
+                    let td = Instant::now();
+                    #[cfg(target_os = "macos")]
+                    let ok = vt_decoder.decode(&frame).is_some();
+                    #[cfg(target_os = "windows")]
+                    let ok = {
+                        if mf_decoder.is_none() {
+                            mf_decoder = WindowsVideoDecoder::new(frame.width, frame.height).ok();
+                        }
+                        if let Some(ref mut dec) = mf_decoder {
+                            if let Some((w, h)) = dec.decode(&frame, &mut bgra_scratch) {
+                                session.replace_bgra_diff(w, h, &bgra_scratch);
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+                    let ok = false;
+
+                    let us = td.elapsed().as_micros() as u64;
+                    if ok {
+                        hp_hw_decoded += 1;
+                        hp_hw_decode_us.push(us);
+                        if hp_first_hw_frame_ms.is_none() {
+                            hp_first_hw_frame_ms = Some(t0.elapsed().as_millis() as u64);
+                        }
+                    } else {
+                        hp_hw_failed += 1;
+                    }
+                }
+                RfbEvent::MediaAudioFrame(_) => {
+                    hp_audio_packets += 1;
+                }
+                RfbEvent::MediaStreamFallback(reason) => {
+                    hp_fallback = Some(reason);
+                }
+                RfbEvent::Stats(st) => {
+                    last_encoding = st.encoding.to_string();
+                    peak_fps = peak_fps.max(st.fps);
+                }
+                RfbEvent::Error(err) => {
+                    error = Some(err);
+                    break;
+                }
+                RfbEvent::Disconnected => {
+                    break;
+                }
+            },
+            Ok(None) => break,
+            Err(_) => {}
+        }
+    }
+
+    session.disconnect();
+    // Give the background session a brief moment to flush its profiler summary cleanly.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let (rfb_p50, rfb_p95, rfb_max) = percentiles(&mut rfb_present_us);
+    let (hp_p50, hp_p95, hp_max) = percentiles(&mut hp_hw_decode_us);
+
+    let mut diagnostics = Vec::new();
+    if let Some(ref err) = error {
+        diagnostics.push(format!("FAIL: session error: {err}"));
+    }
+    if !apple_889 && error.is_none() {
+        diagnostics.push("WARN: negotiated legacy RFB 003.008 instead of Apple 003.889".to_string());
+    }
+    if let Some(ms) = first_frame_ms
+        && ms > 2500
+    {
+        diagnostics.push(format!("WARN: slow time-to-first-frame ({ms} ms)"));
+    }
+    if first_frame_ms.is_none() && error.is_none() {
+        diagnostics.push("FAIL: no video/framebuffer frames received before timeout".to_string());
+    }
+    if high_performance {
+        if let Some(ref fb) = hp_fallback {
+            diagnostics.push(format!("WARN: High Performance fell back to RFB: {fb}"));
+        } else if hp_video_units == 0 {
+            diagnostics.push("WARN: High Performance active/requested but 0 SRTP video units arrived".to_string());
+        } else if hp_hw_decoded == 0 {
+            diagnostics.push(format!(
+                "FAIL: received {hp_video_units} SRTP video units ({hp_keyframes} keyframes) but hardware decoder produced 0 frames"
+            ));
+        } else {
+            diagnostics.push(format!(
+                "OK: High Performance hardware decode active ({hp_hw_decoded}/{hp_video_units} frames, p50={hp_p50}us p95={hp_p95}us, audio={hp_audio_packets} pkts)"
+            ));
+        }
+    } else if rfb_frames > 0 {
+        diagnostics.push(format!(
+            "OK: Standard RFB decoded {rfb_frames} frames ({final_w}x{final_h} @{density:.1}x, present p50={rfb_p50}us p95={rfb_p95}us)"
+        ));
+    }
+
+    PhaseReport {
+        phase: phase_name.to_string(),
+        high_performance,
+        requested_codec: opts.codec.label().to_string(),
+        negotiated_codec,
+        apple_889,
+        encrypted,
+        supports_virtual_display: supports_vd,
+        on_virtual_display: on_vd,
+        density,
+        final_width: final_w,
+        final_height: final_h,
+        connected_ms,
+        first_layout_ms,
+        first_frame_ms,
+        hp_active_ms,
+        hp_first_hw_frame_ms,
+        resize_turnaround_ms,
+        rfb_frames,
+        rfb_present_p50_us: rfb_p50,
+        rfb_present_p95_us: rfb_p95,
+        rfb_present_max_us: rfb_max,
+        hp_video_units,
+        hp_keyframes,
+        hp_hw_decoded,
+        hp_hw_failed,
+        hp_hw_decode_p50_us: hp_p50,
+        hp_hw_decode_p95_us: hp_p95,
+        hp_hw_decode_max_us: hp_max,
+        hp_audio_packets,
+        hp_fallback,
+        last_encoding,
+        peak_fps,
+        error,
+        profiler_summary_path: summary_path,
+        diagnostics,
+    }
+}
+
+fn print_phase_report(rep: &PhaseReport) {
+    println!(
+        "  Protocol:   apple_889={} encrypted={} vd_supported={} on_vd={} ({}x{} @{:.1}x)",
+        rep.apple_889,
+        rep.encrypted,
+        rep.supports_virtual_display,
+        rep.on_virtual_display,
+        rep.final_width,
+        rep.final_height,
+        rep.density
+    );
+    println!(
+        "  Timings:    connected={:?}ms  first_layout={:?}ms  first_frame={:?}ms  resize={:?}ms",
+        rep.connected_ms, rep.first_layout_ms, rep.first_frame_ms, rep.resize_turnaround_ms
+    );
+    println!(
+        "  RFB Frames: {} (encoding={} peak_fps={} present p50={}us p95={}us max={}us)",
+        rep.rfb_frames,
+        rep.last_encoding,
+        rep.peak_fps,
+        rep.rfb_present_p50_us,
+        rep.rfb_present_p95_us,
+        rep.rfb_present_max_us
+    );
+    if rep.high_performance {
+        println!(
+            "  HP Media:   codec={:?} active={:?}ms first_hw={:?}ms units={} (kf={}) hw_ok={} hw_fail={} decode p50={}us p95={}us max={}us audio_pkts={}",
+            rep.negotiated_codec,
+            rep.hp_active_ms,
+            rep.hp_first_hw_frame_ms,
+            rep.hp_video_units,
+            rep.hp_keyframes,
+            rep.hp_hw_decoded,
+            rep.hp_hw_failed,
+            rep.hp_hw_decode_p50_us,
+            rep.hp_hw_decode_p95_us,
+            rep.hp_hw_decode_max_us,
+            rep.hp_audio_packets
+        );
+        if let Some(ref fb) = rep.hp_fallback {
+            println!("  HP Fallback: {fb}");
+        }
+    }
+    println!("  Profiler:   {}", rep.profiler_summary_path);
+    for d in &rep.diagnostics {
+        println!("  -> {d}");
+    }
+}
+
+fn percentiles(samples: &mut [u64]) -> (u64, u64, u64) {
+    if samples.is_empty() {
+        return (0, 0, 0);
+    }
+    samples.sort_unstable();
+    let n = samples.len();
+    let p50 = samples[n / 2];
+    let p95 = samples[((n - 1) * 95) / 100];
+    let max = samples[n - 1];
+    (p50, p95, max)
+}
+
+fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
+    let mut env_map = load_probe_env_files();
+    for key in [
+        "BLICK_PROBE_HOST",
+        "BLICK_PROBE_PORT",
+        "BLICK_PROBE_USER",
+        "BLICK_PROBE_PASS",
+    ] {
+        if let Ok(val) = std::env::var(key)
+            && !val.trim().is_empty()
+        {
+            env_map.insert(key.to_string(), val);
+        }
+    }
+
+    let mut host = env_map.get("BLICK_PROBE_HOST").cloned().unwrap_or_default();
+    let mut port = env_map
+        .get("BLICK_PROBE_PORT")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .unwrap_or(5900);
+    let username = env_map
+        .get("BLICK_PROBE_USER")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let password = env_map
+        .get("BLICK_PROBE_PASS")
+        .cloned()
+        .filter(|s| !s.is_empty());
+
+    let mut mode = ProbeMode::Both;
+    let mut duration_secs = 8u64;
+    let mut codec = if cfg!(target_os = "macos") {
+        MediaCodec::Hevc
+    } else {
+        MediaCodec::H264
+    };
+    let mut virtual_display = true;
+    let mut resize_test = false;
+
+    for arg in args {
+        if let Some(v) = arg.strip_prefix("--host=") {
+            host = v.trim().to_string();
+        } else if let Some(v) = arg.strip_prefix("--port=") {
+            port = v
+                .trim()
+                .parse::<u16>()
+                .map_err(|_| format!("Invalid --port value: {v}"))?;
+        } else if let Some(v) = arg.strip_prefix("--mode=") {
+            mode = match v.trim().to_ascii_lowercase().as_str() {
+                "both" => ProbeMode::Both,
+                "standard" | "std" | "rfb" => ProbeMode::Standard,
+                "hp" | "high" | "high-performance" => ProbeMode::HighPerformance,
+                other => return Err(format!("Invalid --mode={other} (use both|standard|hp)")),
+            };
+        } else if let Some(v) = arg.strip_prefix("--duration=") {
+            duration_secs = v
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| format!("Invalid --duration value: {v}"))?
+                .clamp(3, 120);
+        } else if let Some(v) = arg.strip_prefix("--codec=") {
+            codec = match v.trim().to_ascii_lowercase().as_str() {
+                "hevc" | "h265" => MediaCodec::Hevc,
+                "h264" | "avc" => MediaCodec::H264,
+                other => return Err(format!("Invalid --codec={other} (use hevc|h264)")),
+            };
+        } else if arg == "--no-virtual-display" {
+            virtual_display = false;
+        } else if arg == "--resize-test" {
+            resize_test = true;
+        }
+    }
+
+    if host.trim().is_empty() {
+        return Err(
+            "Missing probe target host.\n\
+             Create a git-ignored `.probe.env` in the repo root (or `~/.config/Blick/probe.env`) with:\n\
+               BLICK_PROBE_HOST=Mac-mini-som-tillhor-Alexander.local\n\
+               BLICK_PROBE_PORT=5900\n\
+               BLICK_PROBE_USER=<macos-username>\n\
+               BLICK_PROBE_PASS=<macos-password>\n\
+             Then run: cargo run --release -p blick-app -- --probe"
+                .to_string(),
+        );
+    }
+
+    Ok(ProbeOptions {
+        host,
+        port,
+        username,
+        password,
+        mode,
+        duration_secs,
+        codec,
+        virtual_display,
+        resize_test,
+    })
+}
+
+fn load_probe_env_files() -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let mut candidates = Vec::new();
+    if let Some(cfg_dir) = dirs::config_dir() {
+        candidates.push(cfg_dir.join("Blick").join("probe.env"));
+    }
+    candidates.push(PathBuf::from(".probe.env"));
+
+    for path in candidates {
+        let Ok(raw) = fs::read_to_string(&path) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            if let Some((k, v)) = trimmed.split_once('=') {
+                let key = k.trim().to_string();
+                let mut val = v.trim().to_string();
+                if ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
+                    && val.len() >= 2
+                {
+                    val = val[1..val.len() - 1].to_string();
+                }
+                map.insert(key, val);
+            }
+        }
+    }
+    map
+}
