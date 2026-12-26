@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+
+  build-macos:
+    needs: verify
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Build Blick.app, DMG installer, and updater archive
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "$GITHUB_REF_TYPE" != "tag" ]]; then
+            VERSION="$(awk -F'"' '/^version *= *"/ { print $2; exit }' Cargo.toml)"
+          fi
+          mkdir -p release-artifacts
+          ./scripts/bundle-macos.sh --release --dmg "release-artifacts/Blick-${VERSION}-macos-arm64.dmg"
+          ditto -c -k --keepParent dist/Blick.app "release-artifacts/Blick-${VERSION}-macos-arm64.app.zip"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blick-macos-arm64
+          path: release-artifacts/*
+
+  build-windows:
+    needs: verify
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust toolchain
+        run: rustup toolchain install
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          try {
+            Add-MpPreference -ExclusionPath $env:GITHUB_WORKSPACE, "$env:USERPROFILE\.cargo", "$env:USERPROFILE\.rustup"
+          } catch {
+            Write-Host "Skipping Defender exclusion: $_"
+          }
+      - name: Install pinned WiX toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
+      - name: Build Windows MSI installer and portable archive
+        shell: pwsh
+        run: |
+          $CargoToml = Get-Content Cargo.toml -Raw
+          $Version = if ($env:GITHUB_REF_TYPE -eq "tag") {
+            $env:GITHUB_REF_NAME -replace '^v', ''
+          } elseif ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $Matches[1]
+          } else {
+            "0.1.0"
+          }
+          New-Item -ItemType Directory -Force -Path release-artifacts | Out-Null
+          .\scripts\package-windows.ps1 `
+            -BuildMsi `
+            -MsiVersion $Version `
+            -MsiOut "release-artifacts\Blick-$Version-windows-x86_64.msi"
+          Compress-Archive -Path dist\Blick-Windows\* -DestinationPath "release-artifacts\Blick-$Version-windows-x86_64.zip" -Force
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: blick-windows-x86_64
+          path: release-artifacts/*
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-macos, build-windows]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Generate SHA-256 checksums
+        working-directory: artifacts
+        run: |
+          sha256sum Blick-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            artifacts/Blick-*
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          assets=(
+            "artifacts/Blick-${VERSION}-macos-arm64.dmg"
+            "artifacts/Blick-${VERSION}-macos-arm64.app.zip"
+            "artifacts/Blick-${VERSION}-windows-x86_64.msi"
+            "artifacts/Blick-${VERSION}-windows-x86_64.zip"
+            "artifacts/SHA256SUMS.txt"
+          )
+          if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "$GH_REPO" \
+              "${assets[@]}" \
+              --title "Blick ${GITHUB_REF_NAME}" \
+              --notes-file "docs/releases/${GITHUB_REF_NAME}.md"
+          else
+            gh release create "${GITHUB_REF_NAME}" \
+              --repo "$GH_REPO" \
+              "${assets[@]}" \
+              --title "Blick ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi

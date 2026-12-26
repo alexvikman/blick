@@ -11,7 +11,8 @@ use gpui::{
 use crate::text_input::TextField;
 use crate::theme::Theme;
 use crate::updater::{
-    UpdateChannel, UpdateState, can_self_install, current_version_label, open_release_url,
+    UpdateChannel, UpdateState, can_self_install, current_version_label, install_mode_label,
+    open_release_url,
 };
 
 /// Events emitted from [`SettingsView`] to the owning [`Workspace`].
@@ -301,7 +302,7 @@ impl SettingsView {
                     )
                     .into_any_element()
             }
-            UpdateState::Installed { release } => div()
+            UpdateState::Installed { release, .. } => div()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -349,65 +350,108 @@ impl SettingsView {
                 .into_any_element(),
         };
 
+        let channel_card = |id: &'static str,
+                            channel: UpdateChannel,
+                            title: &'static str,
+                            desc: &'static str| {
+            let active = selected_channel == channel;
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .p(px(12.0))
+                .rounded(px(8.0))
+                .bg(if active {
+                    theme.accent_soft
+                } else {
+                    theme.input_bg
+                })
+                .border_1()
+                .border_color(if active {
+                    theme.accent
+                } else {
+                    theme.border_subtle
+                })
+                .cursor_pointer()
+                .hover(|s| s.border_color(theme.accent))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.config.update_channel = channel.as_str().to_string();
+                    this.emit_save(cx);
+                    cx.emit(SettingsEvent::CheckUpdates(channel));
+                }))
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(if active {
+                                    theme.accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .child(title),
+                        )
+                        .when(active, |row| {
+                            row.child(
+                                div()
+                                    .w(px(7.0))
+                                    .h(px(7.0))
+                                    .rounded_full()
+                                    .bg(theme.accent),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.0))
+                        .text_color(theme.text_muted)
+                        .child(desc),
+                )
+        };
+
         section_card(theme, "Updates")
             .child(
                 div()
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .gap(px(2.0))
                     .child(
                         div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(
-                                div()
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_primary)
-                                    .child(SharedString::from(format!(
-                                        "Current version: {version_label}"
-                                    ))),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child(if self_install {
-                                        "In-app updates enabled (SHA-256 verified)"
-                                    } else {
-                                        "Development binary (updates open GitHub Releases)"
-                                    }),
-                            ),
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(format!(
+                                "Current version: {version_label}"
+                            ))),
                     )
                     .child(
                         div()
-                            .flex()
-                            .gap(px(6.0))
-                            .child(choice_chip(
-                                "chan-nightly",
-                                "Nightly",
-                                selected_channel == UpdateChannel::Nightly,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.update_channel =
-                                        UpdateChannel::Nightly.as_str().to_string();
-                                    this.emit_save(cx);
-                                    cx.emit(SettingsEvent::CheckUpdates(UpdateChannel::Nightly));
-                                }),
-                            ))
-                            .child(choice_chip(
-                                "chan-stable",
-                                "Stable",
-                                selected_channel == UpdateChannel::Stable,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.config.update_channel =
-                                        UpdateChannel::Stable.as_str().to_string();
-                                    this.emit_save(cx);
-                                    cx.emit(SettingsEvent::CheckUpdates(UpdateChannel::Stable));
-                                }),
-                            )),
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child(install_mode_label()),
                     ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .child(channel_card(
+                        "chan-stable",
+                        UpdateChannel::Stable,
+                        "Stable",
+                        "Tagged releases (vX.Y.Z) built for day-to-day stability.",
+                    ))
+                    .child(channel_card(
+                        "chan-nightly",
+                        UpdateChannel::Nightly,
+                        "Nightly",
+                        "Latest main builds with newest features and performance fixes.",
+                    )),
             )
             .child(status_row)
     }

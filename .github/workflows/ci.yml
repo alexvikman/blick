@@ -10,6 +10,7 @@ on:
     paths-ignore:
       - "README.md"
       - "docs/**.md"
+  workflow_call:
   workflow_dispatch:
 
 permissions:
@@ -47,6 +48,7 @@ jobs:
       - name: Install pinned Rust toolchain
         run: rustup toolchain install
       - name: Cache Cargo dependencies and build artifacts
+        if: github.workflow == 'CI' && github.ref_type != 'tag'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -74,6 +76,7 @@ jobs:
   nightly-macos:
     name: Nightly build (macOS)
     if: >-
+      github.workflow == 'CI' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main'
     needs: [test, scripts]
@@ -112,6 +115,7 @@ jobs:
   nightly-windows:
     name: Nightly build (Windows)
     if: >-
+      github.workflow == 'CI' &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
       github.ref == 'refs/heads/main'
     needs: [test, scripts]
@@ -130,6 +134,12 @@ jobs:
           } catch {
             Write-Host "Skipping Defender exclusion: $_"
           }
+      - name: Install pinned WiX toolset
+        shell: pwsh
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.UI.wixext/5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
       - name: Cache Cargo registry and release artifacts
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -141,15 +151,24 @@ jobs:
           restore-keys: |
             nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
             nightly-windows-${{ runner.arch }}-
-      - name: Build Windows portable archive
+      - name: Build Windows MSI installer and portable archive
         shell: pwsh
         env:
           BLICK_NIGHTLY_COMMIT: ${{ github.sha }}
           BLICK_NIGHTLY_BUILD_SEQ: ${{ github.run_number }}
+          RUN_NUMBER: ${{ github.run_number }}
         run: |
           $Short = $env:BLICK_NIGHTLY_COMMIT.Substring(0, 7).ToLowerInvariant()
+          $CargoToml = Get-Content Cargo.toml -Raw
+          $BaseVer = if ($CargoToml -match '(?m)^version\s*=\s*"([^"]+)"') { $Matches[1] } else { "0.1.0" }
+          $MsiRev = ([int]$env:RUN_NUMBER) % 65535
+          if ($MsiRev -eq 0) { $MsiRev = 1 }
+          $MsiVer = "$BaseVer.$MsiRev"
           New-Item -ItemType Directory -Force -Path nightly-artifacts | Out-Null
-          .\scripts\package-windows.ps1
+          .\scripts\package-windows.ps1 `
+            -BuildMsi `
+            -MsiVersion $MsiVer `
+            -MsiOut "nightly-artifacts\Blick-nightly-$Short-windows-x86_64.msi"
           Compress-Archive -Path dist\Blick-Windows\* -DestinationPath "nightly-artifacts\Blick-nightly-$Short-windows-x86_64.zip" -Force
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -187,6 +206,7 @@ jobs:
             sha256sum \
               "Blick-nightly-${short}-macos-arm64.dmg" \
               "Blick-nightly-${short}-macos-arm64.app.zip" \
+              "Blick-nightly-${short}-windows-x86_64.msi" \
               "Blick-nightly-${short}-windows-x86_64.zip"
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
@@ -196,6 +216,7 @@ jobs:
           subject-path: |
             artifacts/Blick-nightly-*-macos-arm64.dmg
             artifacts/Blick-nightly-*-macos-arm64.app.zip
+            artifacts/Blick-nightly-*-windows-x86_64.msi
             artifacts/Blick-nightly-*-windows-x86_64.zip
       - name: Publish immutable nightly pre-release
         env:
@@ -214,7 +235,8 @@ jobs:
           - **macOS (Apple Silicon):** open \`Blick-nightly-${short}-macos-arm64.dmg\` and drag \`Blick.app\` to \`Applications\`.
             Because nightly builds are ad-hoc signed, remove the quarantine flag once if macOS prompts:
             \`xattr -dr com.apple.quarantine /Applications/Blick.app\`
-          - **Windows (x86_64):** extract \`Blick-nightly-${short}-windows-x86_64.zip\` and run \`blick.exe\`.
+          - **Windows (x86_64):** run the \`Blick-nightly-${short}-windows-x86_64.msi\` installer (or extract portable \`Blick-nightly-${short}-windows-x86_64.zip\`).
+          - **In-app updates:** open **Settings → Updates** to switch between **Stable** and **Nightly** at any time.
 
           Verify downloads:
           \`\`\`sh
@@ -226,6 +248,7 @@ jobs:
             --repo "$GH_REPO" \
             "artifacts/Blick-nightly-${short}-macos-arm64.dmg" \
             "artifacts/Blick-nightly-${short}-macos-arm64.app.zip" \
+            "artifacts/Blick-nightly-${short}-windows-x86_64.msi" \
             "artifacts/Blick-nightly-${short}-windows-x86_64.zip" \
             artifacts/SHA256SUMS.txt \
             --target "$SHA" \

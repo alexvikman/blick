@@ -253,27 +253,30 @@ pub enum UpdateState {
     },
     Installed {
         release: ReleaseInfo,
+        target: InstallTarget,
     },
     Error(String),
 }
 
 /// Detected on-disk installation target for in-place upgrades.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[allow(dead_code)]
 pub enum InstallTarget {
-    #[cfg(target_os = "macos")]
+    /// macOS `.app` bundle (e.g. `/Applications/Blick.app`).
     MacApp(PathBuf),
-    #[cfg(target_os = "windows")]
+    /// Windows executable in a user-writable directory (portable `.zip`).
     WindowsPortable(PathBuf),
+    /// Windows executable installed per-machine via `.msi` (e.g. `C:\Program Files\Blick\blick.exe`).
+    WindowsMsi { exe: PathBuf, staging_msi: PathBuf },
 }
 
 impl InstallTarget {
-    /// Detect whether the currently running binary is an installed app bundle / portable folder.
+    /// Detect whether the currently running binary supports in-place self-updates.
     pub fn detect() -> Option<Self> {
-        let exe = std::env::current_exe().ok()?;
-        let exe = fs::canonicalize(&exe).unwrap_or(exe);
-
         #[cfg(target_os = "macos")]
         {
+            let exe = std::env::current_exe().ok()?;
+            let exe = fs::canonicalize(&exe).unwrap_or(exe);
             // .../Blick.app/Contents/MacOS/blick-app -> .../Blick.app
             let macos_dir = exe.parent()?;
             let contents_dir = macos_dir.parent()?;
@@ -291,17 +294,31 @@ impl InstallTarget {
 
         #[cfg(target_os = "windows")]
         {
+            let exe = std::env::current_exe().ok()?;
+            let name = exe.file_name()?.to_str()?;
+            if !name.eq_ignore_ascii_case("blick.exe") {
+                return None;
+            }
             let dir = exe.parent()?;
             if can_write_dir(dir) {
                 Some(Self::WindowsPortable(exe))
             } else {
-                None
+                // Never stage an elevated MSI inside a shared `%TEMP%` directory.
+                let cache_base = dirs::cache_dir().or_else(dirs::data_local_dir)?;
+                let staging_msi = cache_base
+                    .join("Blick")
+                    .join("updates")
+                    .join(format!(
+                        "Blick-update-{}-{}.msi",
+                        std::process::id(),
+                        uuid::Uuid::new_v4().simple()
+                    ));
+                Some(Self::WindowsMsi { exe, staging_msi })
             }
         }
 
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = exe;
             None
         }
     }
@@ -309,10 +326,83 @@ impl InstallTarget {
     pub fn asset_name(&self, release: &ReleaseInfo) -> String {
         let ver = release.asset_version();
         match self {
-            #[cfg(target_os = "macos")]
             Self::MacApp(_) => format!("Blick-{ver}-macos-arm64.app.zip"),
-            #[cfg(target_os = "windows")]
             Self::WindowsPortable(_) => format!("Blick-{ver}-windows-x86_64.zip"),
+            Self::WindowsMsi { .. } => format!("Blick-{ver}-windows-x86_64.msi"),
+        }
+    }
+
+    pub fn mode_description(&self) -> &'static str {
+        match self {
+            Self::MacApp(_) => "In-app updates enabled (macOS app bundle · SHA-256 verified)",
+            Self::WindowsPortable(_) => {
+                "In-app updates enabled (Windows portable · SHA-256 verified)"
+            }
+            Self::WindowsMsi { .. } => {
+                "In-app updates enabled (Windows MSI installer · SHA-256 verified)"
+            }
+        }
+    }
+
+    /// Clean up leftover `.old` or staged `.msi` artifacts from a previous self-update.
+    pub fn cleanup_previous_update(&self) {
+        match self {
+            Self::MacApp(app) => {
+                if let Some(parent) = app.parent()
+                    && let Some(app_name) = app.file_name().and_then(|n| n.to_str())
+                    && let Ok(entries) = fs::read_dir(parent)
+                {
+                    let old_prefix = format!(".{app_name}.old");
+                    let update_prefix = format!(".{app_name}.update");
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name();
+                        let name = fname.to_string_lossy();
+                        if !name.starts_with(&old_prefix) && !name.starts_with(&update_prefix) {
+                            continue;
+                        }
+                        let path = entry.path();
+                        let Ok(meta) = fs::symlink_metadata(&path) else {
+                            continue;
+                        };
+                        if meta.file_type().is_symlink() {
+                            continue;
+                        }
+                        if meta.is_dir() {
+                            let _ = fs::remove_dir_all(&path);
+                        } else {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
+            Self::WindowsPortable(exe) => {
+                if let Ok(old_exe) = sibling_hidden(exe, "old") {
+                    let _ = fs::remove_file(old_exe);
+                }
+                if let Ok(new_exe) = sibling_hidden(exe, "new") {
+                    let _ = fs::remove_file(new_exe);
+                }
+            }
+            Self::WindowsMsi { staging_msi, .. } => {
+                if let Some(dir) = staging_msi.parent()
+                    && let Ok(entries) = fs::read_dir(dir)
+                {
+                    for entry in entries.flatten() {
+                        let fname = entry.file_name();
+                        let name = fname.to_string_lossy();
+                        if !name.starts_with("Blick-update-") || !name.ends_with(".msi") {
+                            continue;
+                        }
+                        let path = entry.path();
+                        if let Ok(meta) = fs::symlink_metadata(&path)
+                            && !meta.file_type().is_symlink()
+                            && meta.is_file()
+                        {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -320,10 +410,24 @@ impl InstallTarget {
         match self {
             #[cfg(target_os = "macos")]
             Self::MacApp(app) => install_mac_app(app, release, bytes),
+            #[cfg(not(target_os = "macos"))]
+            Self::MacApp(_) => {
+                let _ = (release, bytes);
+                Err("macOS app bundle updates are only supported on macOS".to_string())
+            }
             #[cfg(target_os = "windows")]
             Self::WindowsPortable(exe) => {
                 let _ = release;
                 install_windows_portable_zip(exe, bytes)
+            }
+            #[cfg(not(target_os = "windows"))]
+            Self::WindowsPortable(_) => {
+                let _ = (release, bytes);
+                Err("Windows portable updates are only supported on Windows".to_string())
+            }
+            Self::WindowsMsi { staging_msi, .. } => {
+                let _ = release;
+                stage_windows_msi(staging_msi, bytes)
             }
         }
     }
@@ -334,17 +438,22 @@ pub fn can_self_install() -> bool {
     InstallTarget::detect().is_some()
 }
 
-/// Relaunch the newly installed Blick binary/app bundle. Caller should call `cx.quit()` right after.
-pub fn relaunch_installed_app() -> Result<(), String> {
-    let Some(target) = InstallTarget::detect() else {
-        return Err("could not detect installed Blick bundle to relaunch".to_string());
-    };
+/// Human-readable description of the detected update install mode.
+pub fn install_mode_label() -> &'static str {
+    InstallTarget::detect()
+        .map(|t| t.mode_description())
+        .unwrap_or("Manual installer mode (opens GitHub Releases)")
+}
+
+/// Relaunch the newly installed Blick binary/app bundle (or kick off a staged Windows MSI upgrade).
+/// Caller should call `cx.quit()` right after.
+pub fn relaunch_installed_app(target: &InstallTarget) -> Result<(), String> {
     match target {
         #[cfg(target_os = "macos")]
         InstallTarget::MacApp(app) => {
             Command::new("/usr/bin/open")
                 .arg("-n")
-                .arg(&app)
+                .arg(app)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -352,15 +461,24 @@ pub fn relaunch_installed_app() -> Result<(), String> {
                 .map_err(|e| format!("failed to relaunch Blick.app: {e}"))?;
             Ok(())
         }
+        #[cfg(not(target_os = "macos"))]
+        InstallTarget::MacApp(_) => Err("macOS relaunch is only supported on macOS".to_string()),
         #[cfg(target_os = "windows")]
         InstallTarget::WindowsPortable(exe) => {
-            Command::new(&exe)
+            Command::new(exe)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .spawn()
                 .map_err(|e| format!("failed to relaunch blick.exe: {e}"))?;
             Ok(())
+        }
+        #[cfg(not(target_os = "windows"))]
+        InstallTarget::WindowsPortable(_) => {
+            Err("Windows relaunch is only supported on Windows".to_string())
+        }
+        InstallTarget::WindowsMsi { exe, staging_msi } => {
+            launch_windows_msi_upgrade(exe, staging_msi)
         }
     }
 }
@@ -698,7 +816,17 @@ fn can_write_dir(dir: &Path) -> bool {
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     if let Some(parent) = path.parent() {
+        if let Ok(meta) = fs::symlink_metadata(parent)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_dir())
+        {
+            return Err("refusing symlinked or non-directory update parent path".to_string());
+        }
         fs::create_dir_all(parent).map_err(|e| format!("create dir failed: {e}"))?;
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!("refusing to overwrite symlink at {}", path.display()));
     }
     let _ = fs::remove_file(path);
     let mut opts = OpenOptions::new();
@@ -954,9 +1082,130 @@ fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<(), Stri
     Ok(())
 }
 
+static STAGED_MSI_SHA256: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+fn stage_windows_msi(staging_msi: &Path, msi_bytes: &[u8]) -> Result<(), String> {
+    write_private_file(staging_msi, msi_bytes)?;
+    let digest = sha256_hex(msi_bytes);
+    if let Ok(mut guard) = STAGED_MSI_SHA256.get_or_init(|| Mutex::new(None)).lock() {
+        *guard = Some(digest);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn launch_windows_msi_upgrade(exe: &Path, staging_msi: &Path) -> Result<(), String> {
+    let expected_sha256 = STAGED_MSI_SHA256
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone())
+        .ok_or_else(|| "staged MSI SHA-256 digest missing; refusing unverified MSI launch".to_string())?;
+
+    let system_root = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    let powershell_exe = system_root
+        .join("System32")
+        .join("WindowsPowerShell")
+        .join("v1.0")
+        .join("powershell.exe");
+
+    let staging_msi_str = staging_msi.to_string_lossy();
+    if staging_msi_str.contains('"') || staging_msi_str.contains('\0') {
+        return Err("staged MSI path contains disallowed characters".to_string());
+    }
+
+    // Wait for this process to exit, lock the staged MSI read-only (FileShare.Read),
+    // re-verify its SHA-256 digest before elevation, run msiexec /passive, and relaunch Blick.
+    const UPGRADE_SCRIPT: &str = "\
+        $ErrorActionPreference='Stop'; \
+        $fs = $null; \
+        try { \
+            try { Wait-Process -Id ([int]$env:BLICK_UPDATE_PID) -Timeout 30 } catch {}; \
+            $fs = [System.IO.File]::Open($env:BLICK_UPDATE_MSI, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read); \
+            $sha = [System.Security.Cryptography.SHA256]::Create(); \
+            try { $hashBytes = $sha.ComputeHash($fs) } finally { $sha.Dispose() }; \
+            $actual = ([System.BitConverter]::ToString($hashBytes) -replace '-','').ToLowerInvariant(); \
+            if ($actual -ne $env:BLICK_UPDATE_SHA256) { exit 2 }; \
+            $msiexec = Join-Path $env:SystemRoot 'System32\\msiexec.exe'; \
+            $quotedMsi = '\"' + $env:BLICK_UPDATE_MSI + '\"'; \
+            $p = Start-Process -FilePath $msiexec -ArgumentList @('/i', $quotedMsi, '/passive', '/norestart', 'INSTALLDESKTOPSHORTCUT=0') -Wait -PassThru; \
+            if ($p -and $p.ExitCode -eq 0 -and (Test-Path -LiteralPath $env:BLICK_UPDATE_EXE)) { \
+                Start-Process -FilePath $env:BLICK_UPDATE_EXE \
+            } \
+        } finally { \
+            if ($fs) { try { $fs.Dispose() } catch {} }; \
+            Remove-Item -LiteralPath $env:BLICK_UPDATE_MSI -Force -ErrorAction SilentlyContinue \
+        }";
+
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new(&powershell_exe)
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            UPGRADE_SCRIPT,
+        ])
+        .env("BLICK_UPDATE_PID", std::process::id().to_string())
+        .env("BLICK_UPDATE_MSI", staging_msi)
+        .env("BLICK_UPDATE_EXE", exe)
+        .env("BLICK_UPDATE_SHA256", expected_sha256)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("failed to launch Windows Installer upgrade helper: {e}"))?;
+    Ok(())
+}
+
+#[cfg(not(target_os = "windows"))]
+fn launch_windows_msi_upgrade(_exe: &Path, _staging_msi: &Path) -> Result<(), String> {
+    Err("Windows MSI upgrades are only supported on Windows".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn install_targets_select_expected_assets() {
+        let nightly = ReleaseInfo {
+            tag_name: "nightly-20261226-101500-644d72f".to_string(),
+            target_commitish: "644d72f5b1b6".to_string(),
+            draft: false,
+            prerelease: true,
+            html_url: "https://github.com/alexvikman/blick/releases/tag/nightly-20261226-101500-644d72f".to_string(),
+            assets: Vec::new(),
+        };
+        let stable = ReleaseInfo {
+            tag_name: "v0.2.0".to_string(),
+            target_commitish: "main".to_string(),
+            draft: false,
+            prerelease: false,
+            html_url: "https://github.com/alexvikman/blick/releases/tag/v0.2.0".to_string(),
+            assets: Vec::new(),
+        };
+
+        let mac = InstallTarget::MacApp(PathBuf::from("/Applications/Blick.app"));
+        let port = InstallTarget::WindowsPortable(PathBuf::from(r"C:\Blick\blick.exe"));
+        let msi = InstallTarget::WindowsMsi {
+            exe: PathBuf::from(r"C:\Program Files\Blick\blick.exe"),
+            staging_msi: PathBuf::from(r"C:\Users\u\AppData\Local\Blick\updates\Blick.msi"),
+        };
+
+        assert_eq!(mac.asset_name(&nightly), "Blick-nightly-644d72f-macos-arm64.app.zip");
+        assert_eq!(port.asset_name(&nightly), "Blick-nightly-644d72f-windows-x86_64.zip");
+        assert_eq!(msi.asset_name(&nightly), "Blick-nightly-644d72f-windows-x86_64.msi");
+        assert_eq!(mac.asset_name(&stable), "Blick-0.2.0-macos-arm64.app.zip");
+        assert_eq!(port.asset_name(&stable), "Blick-0.2.0-windows-x86_64.zip");
+        assert_eq!(msi.asset_name(&stable), "Blick-0.2.0-windows-x86_64.msi");
+    }
 
     #[test]
     fn parses_nightly_tag_and_compares_channels() {

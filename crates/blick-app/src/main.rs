@@ -51,6 +51,11 @@ fn main() {
         blick_rfb::profiler::set_global_profiling_enabled(true);
     }
 
+    // Clean up any leftover `.old` or staged `.msi` files from a completed self-update.
+    if let Some(target) = updater::InstallTarget::detect() {
+        target.cleanup_previous_update();
+    }
+
     // Optional initial `blick://` URL passed on the CLI
     let initial_url_action: Option<BlickUrlAction> = std::env::args()
         .skip(1)

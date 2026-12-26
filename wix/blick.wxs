@@ -1,0 +1,129 @@
+<!-- WiX v5 Windows Installer (.msi) definition for Blick -->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package Name="Blick"
+           Manufacturer="Blick"
+           Version="$(var.Version)"
+           UpgradeCode="B74E2A91-6C15-4D83-A4F2-89C3E51D7B40"
+           Scope="perMachine"
+           Compressed="yes">
+
+    <MediaTemplate EmbedCab="yes" />
+
+    <!-- Allow clean upgrades in any direction (Stable <-> Nightly and Nightly -> Nightly). -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  AllowDowngrades="yes" />
+
+    <Icon Id="BlickIcon.ico" SourceFile="$(var.IconPath)" />
+    <Property Id="ARPPRODUCTICON" Value="BlickIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/alexvikman/blick" />
+    <Property Id="ARPNOREPAIR" Value="yes" Secure="yes" />
+    <!-- Do not drop a Desktop shortcut by default or recreate one on updates.
+         Users/admins can opt in via INSTALLDESKTOPSHORTCUT=1. -->
+    <Property Id="INSTALLDESKTOPSHORTCUT" Value="0" Secure="yes" />
+
+    <!-- Offer "Launch Blick" checkbox on the installer Finish screen. -->
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOXTEXT" Value="Launch Blick" />
+    <Property Id="WIXUI_EXITDIALOGOPTIONALCHECKBOX" Value="1" />
+    <Property Id="WixShellExecTarget" Value="[#BlickExe]" />
+    <CustomAction Id="LaunchApplication"
+                  DllEntry="WixShellExec"
+                  Impersonate="yes"
+                  BinaryRef="Wix4UtilCA_$(sys.BUILDARCHSHORT)" />
+
+    <UI>
+      <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
+      <!-- Skip the license screen for a clean two-step install wizard. -->
+      <Publish Dialog="WelcomeDlg"
+               Control="Next"
+               Event="NewDialog"
+               Value="InstallDirDlg"
+               Order="99" />
+      <Publish Dialog="InstallDirDlg"
+               Control="Back"
+               Event="NewDialog"
+               Value="WelcomeDlg"
+               Order="99" />
+      <Publish Dialog="ExitDialog"
+               Control="Finish"
+               Event="DoAction"
+               Value="LaunchApplication"
+               Condition="WIXUI_EXITDIALOGOPTIONALCHECKBOX = 1 and NOT Installed" />
+    </UI>
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="Blick" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Blick" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="DesktopFolder" />
+
+    <Feature Id="MainApplication" Title="Blick" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentRef Id="StartMenuShortcutComponent" />
+      <ComponentRef Id="DesktopShortcutComponent" />
+    </Feature>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="C82F3B14-5A67-49D1-8E32-41B9A6F0C218">
+        <File Id="BlickExe" Source="$(var.ExePath)" KeyPath="yes" Checksum="yes" />
+      </Component>
+      <Component Id="DocumentationFiles" Guid="D9304C25-6B78-4AE2-9F43-52C0B701D329">
+        <File Id="LicenseFile" Source="$(var.LicensePath)" KeyPath="yes" />
+        <File Id="ReadmeFile" Source="$(var.ReadmePath)" />
+      </Component>
+      <Component Id="UrlProtocolRegistration" Guid="E0415D36-7C89-4BF3-A054-63D1C812E43A">
+        <RegistryKey Root="HKLM" Key="Software\Classes\blick">
+          <RegistryValue Type="string" Value="URL:Blick Remote Desktop Protocol" KeyPath="yes" />
+          <RegistryValue Type="string" Name="URL Protocol" Value="" />
+          <RegistryKey Key="DefaultIcon">
+            <RegistryValue Type="string" Value="&quot;[#BlickExe]&quot;,0" />
+          </RegistryKey>
+          <RegistryKey Key="shell\open\command">
+            <RegistryValue Type="string" Value="&quot;[#BlickExe]&quot; &quot;%1&quot;" />
+          </RegistryKey>
+        </RegistryKey>
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="StartMenuShortcutComponent"
+               Directory="ApplicationProgramsFolder"
+               Guid="F1526E47-8D9A-4C04-B165-74E2D923F54B">
+      <Shortcut Id="ApplicationStartMenuShortcut"
+                Name="Blick"
+                Description="Native GPU-rendered Apple Remote Desktop client"
+                Target="[#BlickExe]"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="BlickIcon.ico" />
+      <RemoveFolder Id="RemoveApplicationProgramsFolder" On="uninstall" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Blick"
+                     Name="StartMenuShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+
+    <Component Id="DesktopShortcutComponent"
+               Directory="DesktopFolder"
+               Guid="A2637F58-9E0B-4D15-C276-85F3E034065C"
+               Condition="INSTALLDESKTOPSHORTCUT = 1">
+      <Shortcut Id="ApplicationDesktopShortcut"
+                Name="Blick"
+                Description="Native GPU-rendered Apple Remote Desktop client"
+                Target="[#BlickExe]"
+                WorkingDirectory="INSTALLFOLDER"
+                Icon="BlickIcon.ico" />
+      <RegistryValue Root="HKCU"
+                     Key="Software\Blick"
+                     Name="DesktopShortcut"
+                     Type="integer"
+                     Value="1"
+                     KeyPath="yes" />
+    </Component>
+  </Package>
+</Wix>

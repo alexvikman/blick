@@ -493,10 +493,11 @@ impl Workspace {
         );
 
         let rel_bg = release.clone();
+        let target_bg = target.clone();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Result<f32, String>>();
         std::thread::spawn(move || {
             let tx_prog = tx.clone();
-            let res = updater::download_and_install(&rel_bg, &target, move |pct| {
+            let res = updater::download_and_install(&rel_bg, &target_bg, move |pct| {
                 let _ = tx_prog.send(Ok(pct));
             });
             if let Err(err) = res {
@@ -539,10 +540,11 @@ impl Workspace {
                             this.set_update_state(
                                 UpdateState::Installed {
                                     release: release.clone(),
+                                    target: target.clone(),
                                 },
                                 cx,
                             );
-                            if relaunch_installed_app().is_ok() {
+                            if relaunch_installed_app(&target).is_ok() {
                                 cx.quit();
                             }
                         });
@@ -604,7 +606,9 @@ impl Workspace {
                         this.install_available_update(cx);
                     }
                     SettingsEvent::RestartToApplyUpdate => {
-                        if relaunch_installed_app().is_ok() {
+                        if let UpdateState::Installed { target, .. } = &this.update_state
+                            && relaunch_installed_app(target).is_ok()
+                        {
                             cx.quit();
                         }
                     }
@@ -1222,25 +1226,28 @@ impl Workspace {
                     )))
                     .into_any_element(),
             ),
-            UpdateState::Installed { .. } => Some(
-                div()
-                    .id("titlebar-restart-update-btn")
-                    .flex_shrink_0()
-                    .px(px(8.0))
-                    .py(px(3.0))
-                    .rounded(px(6.0))
-                    .bg(theme.status_connected)
-                    .text_size(px(11.0))
-                    .text_color(theme.accent_fg)
-                    .cursor_pointer()
-                    .on_click(cx.listener(|_, _, _, cx| {
-                        if relaunch_installed_app().is_ok() {
-                            cx.quit();
-                        }
-                    }))
-                    .child("Restart to Update")
-                    .into_any_element(),
-            ),
+            UpdateState::Installed { target, .. } => {
+                let target = target.clone();
+                Some(
+                    div()
+                        .id("titlebar-restart-update-btn")
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .py(px(3.0))
+                        .rounded(px(6.0))
+                        .bg(theme.status_connected)
+                        .text_size(px(11.0))
+                        .text_color(theme.accent_fg)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if relaunch_installed_app(&target).is_ok() {
+                                cx.quit();
+                            }
+                        }))
+                        .child("Restart to Update")
+                        .into_any_element(),
+                )
+            }
             _ => None,
         };
 
