@@ -301,6 +301,57 @@ impl Framebuffer {
         self.bump_gen();
     }
 
+    /// Copy a decoded full-frame BGRA8888 image into the framebuffer, marking ONLY the
+    /// 256x256 tiles whose pixels actually changed as dirty (minimizing GPU texture uploads).
+    pub fn replace_bgra_diff(&mut self, width: u32, height: u32, bgra: &[u8]) {
+        if width == 0 || height == 0 {
+            return;
+        }
+        let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+        if bgra.len() < expected {
+            return;
+        }
+        let resized = self.width != width || self.height != height;
+        if resized {
+            self.resize(width, height);
+        }
+        let row_bytes = (self.width as usize) * 4;
+        let mut any_changed = resized;
+
+        for ty in 0..self.tiles_y {
+            let py0 = (ty * TILE_SIZE) as usize;
+            let py1 = ((ty + 1) * TILE_SIZE).min(self.height) as usize;
+            for tx in 0..self.tiles_x {
+                let px0 = (tx * TILE_SIZE) as usize;
+                let px1 = ((tx + 1) * TILE_SIZE).min(self.width) as usize;
+                let byte_x0 = px0 * 4;
+                let byte_x1 = px1 * 4;
+                let mut tile_dirty = resized;
+                for row in py0..py1 {
+                    let off = row * row_bytes;
+                    let src_slice = &bgra[off + byte_x0..off + byte_x1];
+                    let dst_slice = &mut self.pixels[off + byte_x0..off + byte_x1];
+                    if dst_slice != src_slice {
+                        dst_slice.copy_from_slice(src_slice);
+                        tile_dirty = true;
+                    }
+                }
+                if tile_dirty {
+                    let idx = (ty * self.tiles_x + tx) as usize;
+                    self.dirty_tiles[idx] = true;
+                    any_changed = true;
+                }
+            }
+        }
+
+        if any_changed {
+            for slot in &mut self.surface_dirty {
+                slot.mark_all(self.width, self.height, self.dirty_band_h);
+            }
+            self.bump_gen();
+        }
+    }
+
     /// Mark all tiles and both double-buffered surface slots overlapping `(x, y, w, h)` as dirty
     /// without bumping the atomic generation counter (caller calls [`Self::commit_generation`]).
     pub fn mark_dirty_no_bump(&mut self, x: u32, y: u32, w: u32, h: u32) {

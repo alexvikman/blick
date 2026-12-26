@@ -591,6 +591,7 @@ dependencies = [
  "tracing-subscriber",
  "ureq",
  "uuid",
+ "windows 0.61.3",
  "zeroize",
  "zip",
 ]

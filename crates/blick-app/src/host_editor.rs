@@ -58,6 +58,7 @@ pub struct HostEditorModal {
     ssh_host: TextField,
     ssh_user: TextField,
     pinned_observe: bool,
+    high_performance: bool,
     active: Field,
     error: Option<String>,
 }
@@ -101,6 +102,7 @@ impl HostEditorModal {
             ssh_host: TextField::with_text(host.ssh_host.clone().unwrap_or_default(), false),
             ssh_user: TextField::with_text(host.ssh_username.clone().unwrap_or_default(), false),
             pinned_observe: host.pinned_observe,
+            high_performance: host.high_performance,
             active: if host.name.is_empty() {
                 Field::Name
             } else {
@@ -177,6 +179,7 @@ impl HostEditorModal {
         host.ssh_host = opt(self.ssh_host.text());
         host.ssh_username = opt(self.ssh_user.text());
         host.pinned_observe = self.pinned_observe;
+        host.high_performance = self.high_performance;
 
         cx.emit(HostEditorEvent::Save(Box::new(host)));
     }
@@ -387,6 +390,20 @@ impl Render for HostEditorModal {
                                 theme,
                                 cx.listener(|this, _, _, cx| {
                                     this.pinned_observe = !this.pinned_observe;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_pill(
+                                "he-hp-toggle",
+                                if self.high_performance {
+                                    "[x] High Performance (60 fps Video + Audio)"
+                                } else {
+                                    "[ ] High Performance (60 fps Video + Audio)"
+                                },
+                                self.high_performance,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.high_performance = !this.high_performance;
                                     cx.notify();
                                 }),
                             ))

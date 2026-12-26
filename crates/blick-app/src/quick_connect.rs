@@ -57,6 +57,7 @@ pub struct QuickConnectModal {
     password: TextField,
     active_field: ActiveField,
     quality: QualityProfile,
+    high_performance: bool,
     observe_only: bool,
     open_in_new_window: bool,
     error: Option<String>,
@@ -102,6 +103,7 @@ impl QuickConnectModal {
             password: TextField::new(true),
             active_field: initial_focus,
             quality: QualityProfile::Auto,
+            high_performance: false,
             observe_only: false,
             open_in_new_window: false,
             error: None,
@@ -168,6 +170,7 @@ impl QuickConnectModal {
 
         let mut config = ConnectionConfig::new(host, port, username, password);
         config.quality = self.quality;
+        config.high_performance = self.high_performance;
         config.observe_only = self.observe_only;
 
         self.error = None;
@@ -389,6 +392,20 @@ impl Render for QuickConnectModal {
                                 theme,
                                 cx.listener(|this, _, _, cx| {
                                     this.quality = this.quality.next();
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(option_chip(
+                                "qc-opt-hp",
+                                if self.high_performance {
+                                    "Video: High Performance (60 fps)".to_string()
+                                } else {
+                                    "Video: Standard (Adaptive DCT)".to_string()
+                                },
+                                self.high_performance,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.high_performance = !this.high_performance;
                                     cx.notify();
                                 }),
                             ))

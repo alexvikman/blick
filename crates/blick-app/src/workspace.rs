@@ -1530,12 +1530,25 @@ impl Workspace {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .when_some(active_session.zip(active_snap), |el, (sv, snap)| {
                         let sv_vd = sv.clone();
+                        let sv_hp = sv.clone();
+                        let sv_audio = sv.clone();
                         let sv_disp = sv.clone();
                         let sv_qual = sv.clone();
                         let sv_cap = sv.clone();
                         let sv_act = sv.clone();
                         let sv_files = sv.clone();
                         let sv_pop = sv.clone();
+                        let hp_label: &'static str = if snap.high_performance_active {
+                            match snap.high_performance_codec {
+                                Some(blick_rfb::MediaCodec::Hevc) => "HP · HEVC",
+                                Some(blick_rfb::MediaCodec::H264) => "HP · H.264",
+                                None => "HP · 60fps",
+                            }
+                        } else if snap.high_performance_requested {
+                            "HP…"
+                        } else {
+                            "HP"
+                        };
                         let badge = if snap.apple_889 {
                             if snap.on_virtual_display && snap.density >= 1.5 {
                                 "ARD · 2×"
@@ -1598,6 +1611,37 @@ impl Workspace {
                                 },
                             ))
                         })
+                        .when(
+                            snap.apple_889
+                                && snap.supports_virtual_display
+                                && snap.on_virtual_display,
+                            |row| {
+                                row.child(titlebar_session_pill(
+                                    "tb-hp-mode",
+                                    hp_label,
+                                    snap.high_performance_active
+                                        || snap.high_performance_requested,
+                                    theme,
+                                    move |_, _, cx| {
+                                        sv_hp.update(cx, |v, cx| v.toggle_high_performance(cx));
+                                    },
+                                ))
+                            },
+                        )
+                        .when(
+                            cfg!(target_os = "macos") && snap.high_performance_active,
+                            |row| {
+                                row.child(titlebar_session_pill(
+                                    "tb-hp-audio",
+                                    if snap.audio_muted { "Muted" } else { "Sound" },
+                                    !snap.audio_muted,
+                                    theme,
+                                    move |_, _, cx| {
+                                        sv_audio.update(cx, |v, cx| v.toggle_audio_mute(cx));
+                                    },
+                                ))
+                            },
+                        )
                         .when(!snap.on_virtual_display && snap.screens_len > 1, |row| {
                             row.child(titlebar_session_pill(
                                 "tb-disp-cycle",
@@ -2908,6 +2952,7 @@ fn build_host_connection(
     );
     conn.quality = map_quality_preset(host.default_quality);
     conn.observe_only = observe_only;
+    conn.high_performance = host.high_performance;
 
     let ssh = if host.use_ssh_tunnel {
         let ssh_host = host

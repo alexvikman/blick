@@ -7,9 +7,13 @@ mod actions;
 mod command_palette;
 mod file_transfer;
 mod host_editor;
+#[cfg(target_os = "macos")]
+mod macos_audio;
 mod macos_hotkeys;
 #[cfg(target_os = "macos")]
 mod macos_surface;
+#[cfg(target_os = "macos")]
+mod macos_video_decoder;
 mod observe_grid;
 mod quick_connect;
 mod screen_view;
@@ -21,6 +25,8 @@ mod url_handler;
 mod vault_modal;
 mod window_state;
 mod windows_keyboard_hook;
+#[cfg(target_os = "windows")]
+mod windows_video_decoder;
 mod workspace;
 
 use blick_net::SshConnectConfig;

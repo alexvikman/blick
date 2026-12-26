@@ -32,6 +32,7 @@ pub mod enc {
     pub const APPLE_ZLIB_1BIT: i32 = 0x3e8; // 1000
     pub const APPLE_ZLIB_4BIT_GRAY: i32 = 0x3e9; // 1001
     pub const APPLE_ZLIB_RGB555: i32 = 0x3ea; // 1002
+    pub const APPLE_MEDIA_STREAM: i32 = 0x3f2; // 1010
     pub const APPLE_ADAPTIVE: i32 = 0x3f3; // 1011
     pub const APPLE_CURSOR_POS: i32 = 0x44c; // 1100
     pub const APPLE_DISPLAY_INFO: i32 = 0x44d; // 1101
@@ -99,6 +100,8 @@ pub enum RectOutcome {
         is_virtual: bool,
         density: f32,
     },
+    /// `AppleMediaStream` (`1010` / `0x3f2`) control reply for High Performance SRTP media.
+    MediaReply(crate::apple_media::MediaReply),
 }
 
 struct CachedAppleCursor {
@@ -243,6 +246,13 @@ impl DecoderState {
                     .await?;
                 self.last_wrote_pixels = w > 0 && h > 0;
                 Ok(RectOutcome::Continue)
+            }
+            enc::APPLE_MEDIA_STREAM => {
+                let len = reader.read_u16().await? as usize;
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload).await?;
+                let reply = crate::apple_media::parse_media_reply(&payload)?;
+                Ok(RectOutcome::MediaReply(reply))
             }
             enc::APPLE_ADAPTIVE => {
                 self.decode_apple_adaptive(reader, fb, x, y, w, h).await?;

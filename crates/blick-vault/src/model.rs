@@ -95,6 +95,9 @@ pub struct MacHost {
     /// Include this Mac in the live Observe thumbnail grid on the Home dashboard.
     #[serde(default)]
     pub pinned_observe: bool,
+    /// Prefer High Performance 60 fps hardware video + audio streaming (`1010`) on Apple Silicon Macs.
+    #[serde(default)]
+    pub high_performance: bool,
     #[serde(default)]
     pub default_quality: QualityPreset,
     #[serde(default)]
@@ -139,6 +142,7 @@ impl MacHost {
             tags: Vec::new(),
             color: None,
             pinned_observe: false,
+            high_performance: false,
             default_quality: QualityPreset::Auto,
             default_scaling: ScalingMode::Fit,
             notes: String::new(),
@@ -295,7 +299,7 @@ impl Default for LocalAppConfig {
             theme_id: "slate".to_string(),
             default_scaling: ScalingMode::Fit,
             default_quality: QualityPreset::Auto,
-            windows_modifier_map: WindowsModifierMap::CtrlToCommand,
+            windows_modifier_map: WindowsModifierMap::SuperToCommand,
             sync_clipboard: true,
             sidebar_open: true,
             use_keychain_unlock: true,

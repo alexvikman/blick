@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod apple_adaptive;
+pub mod apple_media;
 pub mod apple_proto;
 pub mod auth;
 pub mod client;
@@ -23,6 +24,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
+pub use apple_media::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
 pub use framebuffer::{
     DirtyRect, DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE,
 };
@@ -72,6 +74,8 @@ pub enum RfbError {
     Protocol(String),
     #[error("unsupported RFB encoding {0}")]
     UnsupportedEncoding(i32),
+    #[error("cryptographic error: {0}")]
+    Crypto(String),
 }
 
 /// Parameters required to open an RFB / ARD session.
@@ -89,6 +93,11 @@ pub struct ConnectionConfig {
     pub virtual_display: bool,
     /// Optional initial canvas viewport `(width_points, height_points, scale_factor)`.
     pub initial_viewport: Option<(u16, u16, f32)>,
+    /// When true on Apple `003.889` with a virtual display, negotiate High Performance
+    /// 60 fps hardware video + audio over encrypted UDP SRTP (`1010` / `0x1c`).
+    pub high_performance: bool,
+    /// Preferred video codec for High Performance mode (`Hevc` on macOS, `H264` on Windows).
+    pub preferred_media_codec: MediaCodec,
 }
 
 impl ConnectionConfig {
@@ -98,6 +107,11 @@ impl ConnectionConfig {
         username: Option<String>,
         password: Option<String>,
     ) -> Self {
+        let preferred_media_codec = if cfg!(target_os = "macos") {
+            MediaCodec::Hevc
+        } else {
+            MediaCodec::H264
+        };
         Self {
             host: host.into(),
             port,
@@ -108,6 +122,8 @@ impl ConnectionConfig {
             allow_no_auth: false,
             virtual_display: true,
             initial_viewport: None,
+            high_performance: false,
+            preferred_media_codec,
         }
     }
 }
@@ -166,6 +182,8 @@ pub enum RfbCommand {
         height_points: u16,
         scale_factor: f32,
     },
+    /// Enable or disable High Performance 60 fps SRTP video + audio streaming (`1010`).
+    SetHighPerformance(bool),
     Disconnect,
 }
 
@@ -215,6 +233,12 @@ pub enum RfbEvent {
     ClipboardText(String),
     Bell,
     Stats(SessionStats),
+    MediaStreamActive {
+        codec: MediaCodec,
+    },
+    MediaVideoFrame(EncodedVideoFrame),
+    MediaAudioFrame(EncodedAudioFrame),
+    MediaStreamFallback(String),
     Error(String),
     Disconnected,
 }
@@ -356,6 +380,12 @@ impl RfbSession {
         self.fb.lock().thumbnail_bgra(max_w, max_h)
     }
 
+    /// Replace the framebuffer with a decoded full-frame BGRA image, marking only changed
+    /// 256x256 tiles dirty for minimal GPU uploads.
+    pub fn replace_bgra_diff(&self, width: u32, height: u32, bgra: &[u8]) {
+        self.fb.lock().replace_bgra_diff(width, height, bgra);
+    }
+
     /// Force all tiles to be re-uploaded on the next pull (e.g. after re-mounting a view).
     pub fn mark_all_dirty(&self) {
         self.fb.lock().mark_all_dirty();
@@ -435,6 +465,11 @@ impl RfbSession {
     /// Toggle read-only Observe mode vs interactive Control mode.
     pub fn set_observe_only(&self, observe_only: bool) {
         let _ = self.cmd_tx.send(RfbCommand::SetObserveOnly(observe_only));
+    }
+
+    /// Enable or disable High Performance 60 fps hardware video + audio streaming (`1010`).
+    pub fn set_high_performance(&self, enabled: bool) {
+        let _ = self.cmd_tx.send(RfbCommand::SetHighPerformance(enabled));
     }
 
     /// Gracefully close the RFB connection.

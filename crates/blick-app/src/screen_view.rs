@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
-    ConnectionConfig, ModifierState, QualityProfile, RemoteScreen, RfbEvent, RfbSession,
-    SessionStats, gpui_key_to_keysym_for_mode, x11,
+    ConnectionConfig, MediaCodec, ModifierState, QualityProfile, RemoteScreen, RfbEvent,
+    RfbSession, SessionStats, gpui_key_to_keysym_for_mode, x11,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
 #[cfg(not(target_os = "macos"))]
@@ -27,8 +27,14 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
 
 #[cfg(target_os = "macos")]
+use crate::macos_audio::MacAudioPlayer;
+#[cfg(target_os = "macos")]
 use crate::macos_surface::MetalSurface;
+#[cfg(target_os = "macos")]
+use crate::macos_video_decoder::MacVideoDecoder;
 use crate::theme::Theme;
+#[cfg(target_os = "windows")]
+use crate::windows_video_decoder::WindowsVideoDecoder;
 
 /// Events emitted by [`ScreenView`] up to its owning [`Workspace`].
 #[derive(Debug, Clone)]
@@ -74,6 +80,10 @@ pub struct SessionToolbarSnapshot {
     pub supports_virtual_display: bool,
     pub virtual_display: bool,
     pub on_virtual_display: bool,
+    pub high_performance_requested: bool,
+    pub high_performance_active: bool,
+    pub high_performance_codec: Option<MediaCodec>,
+    pub audio_muted: bool,
     pub quality: QualityProfile,
     pub keyboard_capture: bool,
     pub special_keys_open: bool,
@@ -103,6 +113,9 @@ pub struct ScreenView {
     encrypted: bool,
     supports_virtual_display: bool,
     on_virtual_display: bool,
+    hp_active: bool,
+    hp_codec: Option<MediaCodec>,
+    audio_muted: bool,
     received_first_frame: bool,
     last_requested_viewport: Option<(u16, u16, u8)>,
     fullscreen_hud_visible: bool,
@@ -118,12 +131,22 @@ pub struct ScreenView {
     _is_standalone_window: bool,
 
     // GPU presentation state:
-    // - macOS: zero-copy double-buffered CVPixelBuffer (`window.paint_surface`)
+    // - macOS: zero-copy double-buffered CVPixelBuffer (`window.paint_surface`) + VideoToolbox HP surface
     // - Windows/other: dirty-tile `RenderImage` cache explicitly released via `window.drop_image`
     #[cfg(target_os = "macos")]
     metal_surface: MetalSurface,
     #[cfg(target_os = "macos")]
     surface_dirty: bool,
+    #[cfg(target_os = "macos")]
+    hp_decoder: MacVideoDecoder,
+    #[cfg(target_os = "macos")]
+    hp_surface: Option<CFRetained<CVPixelBuffer>>,
+    #[cfg(target_os = "macos")]
+    audio_player: Option<MacAudioPlayer>,
+    #[cfg(target_os = "windows")]
+    hp_decoder: Option<WindowsVideoDecoder>,
+    #[cfg(target_os = "windows")]
+    hp_bgra_scratch: Vec<u8>,
     #[cfg(not(target_os = "macos"))]
     gpu_tiles: HashMap<(u32, u32), TileTexture>,
     remote_cursor_gen: u64,
@@ -195,7 +218,7 @@ impl ScreenView {
             config.initial_viewport = Some((w_pts, h_pts, window.scale_factor()));
         }
         let initial_viewport_key = config.initial_viewport.map(|(w, h, s)| {
-            let d: u8 = if s >= 1.5 { 2 } else { 1 };
+            let d: u8 = if s >= 1.2 { 2 } else { 1 };
             (w, h, d)
         });
 
@@ -273,6 +296,9 @@ impl ScreenView {
             encrypted: false,
             supports_virtual_display: false,
             on_virtual_display: false,
+            hp_active: false,
+            hp_codec: None,
+            audio_muted: false,
             received_first_frame: false,
             last_requested_viewport: initial_viewport_key,
             fullscreen_hud_visible: false,
@@ -291,6 +317,16 @@ impl ScreenView {
             metal_surface: MetalSurface::new(),
             #[cfg(target_os = "macos")]
             surface_dirty: true,
+            #[cfg(target_os = "macos")]
+            hp_decoder: MacVideoDecoder::new(),
+            #[cfg(target_os = "macos")]
+            hp_surface: None,
+            #[cfg(target_os = "macos")]
+            audio_player: None,
+            #[cfg(target_os = "windows")]
+            hp_decoder: None,
+            #[cfg(target_os = "windows")]
+            hp_bgra_scratch: Vec::new(),
             #[cfg(not(target_os = "macos"))]
             gpu_tiles: HashMap::new(),
             remote_cursor_gen: 0,
@@ -347,6 +383,10 @@ impl ScreenView {
             supports_virtual_display: self.supports_virtual_display,
             virtual_display: self.config.virtual_display,
             on_virtual_display: self.on_virtual_display,
+            high_performance_requested: self.config.high_performance,
+            high_performance_active: self.hp_active,
+            high_performance_codec: self.hp_codec,
+            audio_muted: self.audio_muted,
             quality: self.quality,
             keyboard_capture: self.keyboard_capture,
             special_keys_open: self.special_keys_open,
@@ -367,6 +407,47 @@ impl ScreenView {
         self.last_requested_viewport = None;
         cx.emit(ScreenViewEvent::ToolbarStateChanged);
         self.reconnect(cx);
+    }
+
+    /// Toggle High Performance 60 fps hardware video + audio streaming (`1010` / `0x1c`).
+    pub fn toggle_high_performance(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.high_performance;
+        self.config.high_performance = next;
+        if !next {
+            self.clear_hp_media_state();
+        }
+        if let Some(ref session) = self.session {
+            session.set_high_performance(next);
+        }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+        cx.notify();
+    }
+
+    /// Mute or unmute remote AAC-ELD audio during High Performance streaming.
+    pub fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
+        self.audio_muted = !self.audio_muted;
+        #[cfg(target_os = "macos")]
+        if let Some(ref mut player) = self.audio_player {
+            player.set_muted(self.audio_muted);
+        }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+        cx.notify();
+    }
+
+    fn clear_hp_media_state(&mut self) {
+        self.hp_active = false;
+        self.hp_codec = None;
+        #[cfg(target_os = "macos")]
+        {
+            self.hp_surface = None;
+            self.hp_decoder.reset();
+            self.audio_player = None;
+            self.surface_dirty = true;
+        }
+        #[cfg(target_os = "windows")]
+        {
+            self.hp_decoder = None;
+        }
     }
 
     pub fn emit_open_files(&mut self, cx: &mut Context<Self>) {
@@ -398,7 +479,7 @@ impl ScreenView {
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
-        let density_key: u8 = if scale_factor >= 1.5 { 2 } else { 1 };
+        let density_key: u8 = if scale_factor >= 1.2 { 2 } else { 1 };
         let clamped_w = width_pts.clamp(800, 3840);
         let clamped_h = height_pts.clamp(600, 2160);
         if let Some((pw, ph, pd)) = self.last_requested_viewport
@@ -534,6 +615,7 @@ impl ScreenView {
 
     /// Release all cached GPU surface/tile and cursor textures.
     pub fn release_gpu_textures(&mut self, window: &mut Window) {
+        self.clear_hp_media_state();
         #[cfg(target_os = "macos")]
         self.metal_surface.clear();
         #[cfg(not(target_os = "macos"))]
@@ -560,6 +642,7 @@ impl ScreenView {
         crate::macos_hotkeys::deactivate_if_owner(self.macos_hotkey_owner_id);
         crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
         self.release_all_modifiers();
+        self.clear_hp_media_state();
         if let Some(session) = self.session.take() {
             session.disconnect();
         }
@@ -758,6 +841,91 @@ impl ScreenView {
             RfbEvent::Bell => {}
             RfbEvent::Stats(stats) => {
                 self.stats = stats;
+                cx.notify();
+            }
+            RfbEvent::MediaStreamActive { codec } => {
+                self.hp_active = true;
+                self.hp_codec = Some(codec);
+                #[cfg(target_os = "macos")]
+                if self.audio_player.is_none() {
+                    self.audio_player = MacAudioPlayer::new(self.audio_muted);
+                }
+                cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                cx.notify();
+            }
+            RfbEvent::MediaVideoFrame(frame) => {
+                self.hp_active = true;
+                self.hp_codec = Some(frame.codec);
+                if frame.width > 0 && frame.height > 0 {
+                    self.fb_width = frame.width;
+                    self.fb_height = frame.height;
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    if let Some(pixel_buf) = self.hp_decoder.decode(&frame) {
+                        self.hp_surface = Some(pixel_buf);
+                        if !self.received_first_frame {
+                            self.received_first_frame = true;
+                            if matches!(self.state, ConnectionState::Connecting(_)) {
+                                self.state = ConnectionState::Connected;
+                                cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+                #[cfg(target_os = "windows")]
+                {
+                    if self.hp_decoder.is_none() {
+                        match WindowsVideoDecoder::new(frame.width, frame.height) {
+                            Ok(dec) => self.hp_decoder = Some(dec),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "Windows H.264 MFT unavailable; falling back to Adaptive DCT");
+                                self.config.high_performance = false;
+                                self.clear_hp_media_state();
+                                if let Some(ref session) = self.session {
+                                    session.set_high_performance(false);
+                                }
+                                cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                                cx.notify();
+                                return;
+                            }
+                        }
+                    }
+                    if let Some(ref mut dec) = self.hp_decoder
+                        && let Some((w, h)) = dec.decode(&frame, &mut self.hp_bgra_scratch)
+                        && let Some(ref session) = self.session
+                    {
+                        session.replace_bgra_diff(w, h, &self.hp_bgra_scratch);
+                        if !self.received_first_frame {
+                            self.received_first_frame = true;
+                            if matches!(self.state, ConnectionState::Connecting(_)) {
+                                self.state = ConnectionState::Connected;
+                                cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            RfbEvent::MediaAudioFrame(audio) => {
+                #[cfg(target_os = "macos")]
+                if !self.audio_muted {
+                    if self.audio_player.is_none() {
+                        self.audio_player = MacAudioPlayer::new(false);
+                    }
+                    if let Some(ref mut player) = self.audio_player {
+                        player.push_packet(&audio.payload);
+                    }
+                }
+                #[cfg(not(target_os = "macos"))]
+                let _ = audio;
+            }
+            RfbEvent::MediaStreamFallback(reason) => {
+                tracing::warn!(%reason, "High Performance media stream fell back to RFB");
+                self.config.high_performance = false;
+                self.clear_hp_media_state();
+                cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
             RfbEvent::Error(err) => {
@@ -1812,7 +1980,13 @@ impl Element for ScreenCanvasElement {
             // ONLY when the RFB generation counter actually advanced.
             #[cfg(target_os = "macos")]
             {
-                if view.received_first_frame
+                if view.hp_active && view.hp_surface.is_some() {
+                    if let Some(ref session) = view.session
+                        && let Some(cur) = session.cursor()
+                    {
+                        update_remote_cursor(view, &cur);
+                    }
+                } else if view.received_first_frame
                     && let Some(ref session) = view.session
                 {
                     let cur_gen = session.generation();
@@ -1923,14 +2097,19 @@ impl Element for ScreenCanvasElement {
 
             #[cfg(not(target_os = "macos"))]
             let tiles = {
+                // Snap every tile's four edges to exact shared physical device pixels so adjacent
+                // 256x256 tiles abut seamlessly with zero gap and zero overlapping seam through text.
+                let sf = window.scale_factor().max(1.0);
                 let mut tiles = Vec::with_capacity(view.gpu_tiles.len());
                 for tile in view.gpu_tiles.values() {
-                    let tx = origin_x + ((tile.pixel_x as f32) - _src_x) * scale;
-                    let ty = origin_y + ((tile.pixel_y as f32) - _src_y) * scale;
-                    let tw = (tile.width as f32) * scale + 0.5;
-                    let th = (tile.height as f32) * scale + 0.5;
+                    let x0 = ((origin_x + ((tile.pixel_x as f32) - _src_x) * scale) * sf).round() / sf;
+                    let y0 = ((origin_y + ((tile.pixel_y as f32) - _src_y) * scale) * sf).round() / sf;
+                    let x1 = ((origin_x + (((tile.pixel_x + tile.width) as f32) - _src_x) * scale) * sf).round() / sf;
+                    let y1 = ((origin_y + (((tile.pixel_y + tile.height) as f32) - _src_y) * scale) * sf).round() / sf;
+                    let tw = (x1 - x0).max(0.0);
+                    let th = (y1 - y0).max(0.0);
                     tiles.push((
-                        Bounds::new(point(px(tx), px(ty)), size(px(tw), px(th))),
+                        Bounds::new(point(px(x0), px(y0)), size(px(tw), px(th))),
                         Arc::clone(&tile.image),
                     ));
                 }
@@ -1944,7 +2123,11 @@ impl Element for ScreenCanvasElement {
                 hitbox,
                 cursor_style: view.remote_cursor_style,
                 #[cfg(target_os = "macos")]
-                surface: view.metal_surface.current(),
+                surface: if view.hp_active && view.hp_surface.is_some() {
+                    view.hp_surface.clone()
+                } else {
+                    view.metal_surface.current()
+                },
                 #[cfg(not(target_os = "macos"))]
                 tiles,
                 bg_color: view.theme.canvas_bg,

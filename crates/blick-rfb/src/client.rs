@@ -20,6 +20,9 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 use zeroize::Zeroizing;
 
+use crate::apple_media::{
+    MediaOfferState, MediaReply, MediaStreamHandle, MediaStreamParams, start_media_stream,
+};
 use crate::apple_proto::{
     self, VIRTUAL_OPENING_MODE, VirtualDisplayMode, cli_msg, compute_virtual_display_mode,
     map_buttons_for_889, parse_extended_server_init, parse_pasteboard_text, srv_msg,
@@ -60,6 +63,11 @@ enum WireOut {
     },
     AppleAutoPasteboard(bool),
     ApplePasteboardFetch(u32),
+    AppleMediaConfig(Vec<u8>),
+    SendEncodings {
+        quality: QualityProfile,
+        high_performance: bool,
+    },
     EnableContinuous {
         enable: bool,
         width: u16,
@@ -107,6 +115,7 @@ async fn run_session_inner(
         .map_err(|_| RfbError::Timeout(addr.clone()))?
         .map_err(RfbError::Io)?;
     let _ = stream.set_nodelay(true);
+    let peer_ip = stream.peer_addr().map(|a| a.ip()).ok();
     profiler.milestone("tcp_connected", &addr);
 
     let (read_half, write_half) = stream.into_split();
@@ -352,8 +361,13 @@ async fn run_session_inner(
             .await?;
     }
 
+    let mut hp_enabled = use_virtual_display && config.high_performance && peer_ip.is_some();
+    let hp_fallback_flag = Arc::new(AtomicBool::new(false));
+    let mut media_handle: Option<MediaStreamHandle> = None;
+    let mut active_media_codec = config.preferred_media_codec;
+
     send_set_pixel_format(&mut writer, pixel_format).await?;
-    send_set_encodings(&mut writer, config.quality, server_is_apple, apple_889).await?;
+    send_set_encodings(&mut writer, config.quality, server_is_apple, apple_889, hp_enabled).await?;
 
     if apple_889 {
         let interval = if config.observe_only {
@@ -418,6 +432,7 @@ async fn run_session_inner(
     let w_atomic = Arc::clone(&cur_w_atomic);
     let h_atomic = Arc::clone(&cur_h_atomic);
     let mut current_quality = config.quality;
+    let mut writer_hp = hp_enabled;
 
     let writer_handle = tokio::spawn(async move {
         let mut last_buttons: u8 = 0;
@@ -503,6 +518,22 @@ async fn run_session_inner(
                         writer
                             .write_all(&apple_proto::pasteboard_fetch(req_id))
                             .await
+                    }
+                    WireOut::AppleMediaConfig(msg) => writer.write_all(&msg).await,
+                    WireOut::SendEncodings {
+                        quality,
+                        high_performance,
+                    } => {
+                        current_quality = quality;
+                        writer_hp = high_performance;
+                        send_set_encodings(
+                            &mut writer,
+                            current_quality,
+                            server_is_apple,
+                            apple_889,
+                            writer_hp,
+                        )
+                        .await
                     }
                     WireOut::EnableContinuous {
                         enable,
@@ -598,6 +629,7 @@ async fn run_session_inner(
                                     current_quality,
                                     server_is_apple,
                                     apple_889,
+                                    writer_hp,
                                 )
                                 .await
                                 {
@@ -638,7 +670,8 @@ async fn run_session_inner(
                                 Ok(())
                             }
                         }
-                        RfbCommand::ResizeVirtualDisplay { .. } => Ok(()),
+                        RfbCommand::ResizeVirtualDisplay { .. }
+                        | RfbCommand::SetHighPerformance(_) => Ok(()),
                         RfbCommand::Disconnect => {
                             disconnect = true;
                             Ok(())
@@ -673,6 +706,7 @@ async fn run_session_inner(
     let mut vd_active_mode: Option<VirtualDisplayMode> = initial_vd_mode;
     let mut vd_queued_mode: Option<VirtualDisplayMode> = None;
     let mut pasteboard_req_seq = 0u32;
+    let mut reader_quality = config.quality;
 
     let mut frames_in_window = 0u32;
     let mut rects_in_window = 0u32;
@@ -733,12 +767,71 @@ async fn run_session_inner(
                                         width: 1,
                                         height: 1,
                                     });
+                                    if let Some(h) = media_handle.take() {
+                                        h.stop();
+                                    }
                                     let _ = wire_tx_ui.send(WireOut::AppleSetDisplayConfig {
                                         mode: target,
                                         dynamic: true,
                                     });
                                 }
                             }
+                        }
+                    }
+                    Some(RfbCommand::SetHighPerformance(enable)) => {
+                        if use_virtual_display && peer_ip.is_some() {
+                            if enable && !hp_enabled {
+                                hp_enabled = true;
+                                hp_fallback_flag.store(false, Ordering::Release);
+                                if let Some(h) = media_handle.take() {
+                                    h.stop();
+                                }
+                                let _ = wire_tx_ui.send(WireOut::SendEncodings {
+                                    quality: reader_quality,
+                                    high_performance: true,
+                                });
+                                let interval = if observe_flag.load(Ordering::Relaxed) {
+                                    APPLE_AUTO_INTERVAL_OBSERVE_US
+                                } else {
+                                    APPLE_AUTO_INTERVAL_ACTIVE_US
+                                };
+                                let _ = wire_tx_ui.send(WireOut::AppleAutoUpdate {
+                                    interval_us: interval,
+                                    width: cur_width as u16,
+                                    height: cur_height as u16,
+                                });
+                            } else if !enable && hp_enabled {
+                                hp_enabled = false;
+                                hp_fallback_flag.store(false, Ordering::Release);
+                                if let Some(h) = media_handle.take() {
+                                    h.stop();
+                                }
+                                let _ = wire_tx_ui.send(WireOut::SendEncodings {
+                                    quality: reader_quality,
+                                    high_performance: false,
+                                });
+                                let interval = if observe_flag.load(Ordering::Relaxed) {
+                                    APPLE_AUTO_INTERVAL_OBSERVE_US
+                                } else {
+                                    APPLE_AUTO_INTERVAL_ACTIVE_US
+                                };
+                                let _ = wire_tx_ui.send(WireOut::AppleAutoUpdate {
+                                    interval_us: interval,
+                                    width: cur_width as u16,
+                                    height: cur_height as u16,
+                                });
+                                let _ = wire_tx_ui.send(WireOut::FbUpdateReq {
+                                    incremental: false,
+                                    width: cur_width as u16,
+                                    height: cur_height as u16,
+                                });
+                            }
+                        }
+                    }
+                    Some(RfbCommand::SetQuality(q)) => {
+                        reader_quality = q;
+                        if wire_tx_ui.send(WireOut::Command(RfbCommand::SetQuality(q))).is_err() {
+                            break Ok(());
                         }
                     }
                     Some(cmd) => {
@@ -851,6 +944,125 @@ async fn run_session_inner(
                                                 "{cur_width}x{cur_height} virtual={is_virtual} density={density:.1}x"
                                             ),
                                         );
+                                    }
+                                }
+                                RectOutcome::MediaReply(reply) => {
+                                    match reply {
+                                        MediaReply::Ports {
+                                            audio_port,
+                                            video_port,
+                                            ..
+                                        } => {
+                                            if hp_enabled && let Some(ip) = peer_ip {
+                                                if let Some(h) = media_handle.take() {
+                                                    h.stop();
+                                                }
+                                                hp_fallback_flag.store(false, Ordering::Release);
+                                                let codec = config.preferred_media_codec;
+                                                active_media_codec = codec;
+                                                match MediaOfferState::generate(codec) {
+                                                    Ok(offer) => {
+                                                        let config_msg = offer.build_config_message(
+                                                            cur_width as u16,
+                                                            cur_height as u16,
+                                                        );
+                                                        match start_media_stream(MediaStreamParams {
+                                                            peer_ip: ip,
+                                                            video_port,
+                                                            audio_port,
+                                                            width: cur_width as u16,
+                                                            height: cur_height as u16,
+                                                            offer,
+                                                            event_tx: event_tx.clone(),
+                                                            on_fallback: Arc::clone(&hp_fallback_flag),
+                                                        })
+                                                        .await
+                                                        {
+                                                            Ok(handle) => {
+                                                                media_handle = Some(handle);
+                                                                let _ = wire_tx.send(
+                                                                    WireOut::AppleMediaConfig(
+                                                                        config_msg,
+                                                                    ),
+                                                                );
+                                                            }
+                                                            Err(err) => {
+                                                                warn!(error = %err, "Failed to start High Performance UDP stream; falling back");
+                                                                hp_enabled = false;
+                                                                let _ = wire_tx.send(
+                                                                    WireOut::SendEncodings {
+                                                                        quality: reader_quality,
+                                                                        high_performance: false,
+                                                                    },
+                                                                );
+                                                                let _ = wire_tx.send(
+                                                                    WireOut::FbUpdateReq {
+                                                                        incremental: false,
+                                                                        width: cur_width as u16,
+                                                                        height: cur_height as u16,
+                                                                    },
+                                                                );
+                                                                let _ = event_tx.send(
+                                                                    RfbEvent::MediaStreamFallback(
+                                                                        err.to_string(),
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        warn!(error = %err, "Media offer generation failed");
+                                                        hp_enabled = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        MediaReply::Answer { videos } => {
+                                            info!(
+                                                videos,
+                                                codec = active_media_codec.label(),
+                                                "High Performance media stream accepted by remote Mac"
+                                            );
+                                            last_encoding_name = match active_media_codec {
+                                                crate::MediaCodec::Hevc => "HP HEVC",
+                                                crate::MediaCodec::H264 => "HP H.264",
+                                            };
+                                            let _ = wire_tx.send(WireOut::SendEncodings {
+                                                quality: reader_quality,
+                                                high_performance: true,
+                                            });
+                                            let _ = event_tx.send(RfbEvent::MediaStreamActive {
+                                                codec: active_media_codec,
+                                            });
+                                        }
+                                        MediaReply::Error { kind, sub_code } => {
+                                            warn!(
+                                                kind,
+                                                sub_code,
+                                                "Remote Mac rejected High Performance media stream; falling back to Adaptive DCT"
+                                            );
+                                            hp_enabled = false;
+                                            if let Some(h) = media_handle.take() {
+                                                h.stop();
+                                            }
+                                            let _ = wire_tx.send(WireOut::SendEncodings {
+                                                quality: reader_quality,
+                                                high_performance: false,
+                                            });
+                                            let _ = wire_tx.send(WireOut::FbUpdateReq {
+                                                incremental: false,
+                                                width: cur_width as u16,
+                                                height: cur_height as u16,
+                                            });
+                                            let _ = event_tx.send(RfbEvent::MediaStreamFallback(
+                                                format!(
+                                                    "Remote Mac rejected High Performance mode ({kind}/{sub_code})"
+                                                ),
+                                            ));
+                                        }
+                                        MediaReply::Other(code) => {
+                                            debug!(code, "Ignoring unknown 1010 media reply code");
+                                        }
                                     }
                                 }
                                 RectOutcome::Continue => {}
@@ -1073,6 +1285,31 @@ async fn run_session_inner(
                 }
             }
             _ = stats_tick.tick() => {
+                if hp_enabled && hp_fallback_flag.swap(false, Ordering::AcqRel) {
+                    hp_enabled = false;
+                    if let Some(h) = media_handle.take() {
+                        h.stop();
+                    }
+                    let _ = wire_tx.send(WireOut::SendEncodings {
+                        quality: reader_quality,
+                        high_performance: false,
+                    });
+                    let interval = if observe_flag.load(Ordering::Relaxed) {
+                        APPLE_AUTO_INTERVAL_OBSERVE_US
+                    } else {
+                        APPLE_AUTO_INTERVAL_ACTIVE_US
+                    };
+                    let _ = wire_tx.send(WireOut::AppleAutoUpdate {
+                        interval_us: interval,
+                        width: cur_width as u16,
+                        height: cur_height as u16,
+                    });
+                    let _ = wire_tx.send(WireOut::FbUpdateReq {
+                        incremental: false,
+                        width: cur_width as u16,
+                        height: cur_height as u16,
+                    });
+                }
                 let _ = event_tx.send(RfbEvent::Stats(SessionStats {
                     fps: frames_in_window,
                     rects_per_sec: rects_in_window,
@@ -1085,6 +1322,9 @@ async fn run_session_inner(
         }
     };
 
+    if let Some(h) = media_handle.take() {
+        h.stop();
+    }
     let _ = wire_tx.send(WireOut::Shutdown);
     let _ = writer_handle.await;
     read_res
@@ -1223,29 +1463,34 @@ async fn send_set_encodings<W: tokio::io::AsyncWrite + Unpin>(
     quality: QualityProfile,
     server_is_apple: bool,
     apple_889: bool,
+    high_performance: bool,
 ) -> Result<(), RfbError> {
     let encodings: Vec<i32> = if apple_889 {
-        // On Apple RFB 003.889, macOS picks the FIRST codec listed from {0x3f3, 0x3ea, Zlib, ZRLE}.
+        // On Apple RFB 003.889, macOS picks the FIRST codec listed from {1010, 0x3f3, 0x3ea, Zlib, ZRLE}.
         // Advertising BOTH `0x451` (AppleDisplayLayout) and `0x44d` (DisplayInfo) causes macOS
         // to send rich display layouts, and `0x450` enables cached cursor shapes.
-        let mut list = match quality {
-            QualityProfile::Auto | QualityProfile::VpnBalanced => vec![
+        let mut list = Vec::with_capacity(16);
+        if high_performance {
+            list.push(enc::APPLE_MEDIA_STREAM);
+        }
+        match quality {
+            QualityProfile::Auto | QualityProfile::VpnBalanced => list.extend_from_slice(&[
                 enc::APPLE_ADAPTIVE,
                 enc::ZRLE,
                 enc::COPY_RECT,
-            ],
-            QualityProfile::LanCrisp => vec![
+            ]),
+            QualityProfile::LanCrisp => list.extend_from_slice(&[
                 enc::ZLIB,
                 enc::ZRLE,
                 enc::COPY_RECT,
-            ],
-            QualityProfile::LowBandwidth => vec![
+            ]),
+            QualityProfile::LowBandwidth => list.extend_from_slice(&[
                 enc::APPLE_ZLIB_RGB555,
                 enc::APPLE_ADAPTIVE,
                 enc::ZRLE,
                 enc::COPY_RECT,
-            ],
-        };
+            ]),
+        }
         list.extend_from_slice(&[
             enc::APPLE_DISPLAY_LAYOUT,
             enc::APPLE_DISPLAY_INFO,

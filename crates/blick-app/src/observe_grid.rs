@@ -259,7 +259,11 @@ impl ObserveGridView {
             RfbEvent::ScreensChanged(_)
             | RfbEvent::DisplayModeChanged { .. }
             | RfbEvent::ClipboardText(_)
-            | RfbEvent::Bell => {}
+            | RfbEvent::Bell
+            | RfbEvent::MediaStreamActive { .. }
+            | RfbEvent::MediaVideoFrame(_)
+            | RfbEvent::MediaAudioFrame(_)
+            | RfbEvent::MediaStreamFallback(_) => {}
         }
     }
 }

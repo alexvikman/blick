@@ -1,0 +1,1576 @@
+//! Apple RFB `003.889` High Performance media stream protocol (encoding `1010` / message `0x1c`).
+//!
+//! Negotiates encrypted SRTP/SRTCP UDP video (HEVC or H.264, 60 fps, whole-frame `tilesPerFrame = 1`)
+//! and audio (AAC-ELD 48 kHz stereo) streams with macOS Screen Sharing / ARD, authenticates and
+//! decrypts incoming RTP packets (RFC 3711 AES-256-CM + HMAC-SHA1-80), reassembles complete
+//! video access units (RFC 7798 HEVC / RFC 6184 H.264) and audio frames, and sends periodic
+//! SRTCP keepalives, `RCTL` one-way-delay rate feedback, reference ACKs, and PLI recovery requests.
+
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use aes::Aes256;
+use aes::cipher::{BlockEncrypt as _, KeyInit as _};
+use sha1::{Digest as _, Sha1};
+use tokio::net::UdpSocket;
+use tokio::sync::mpsc;
+use tracing::{debug, info, warn};
+
+use crate::{RfbError, RfbEvent};
+
+/// RFB encoding `1010` (`0x3f2`): macOS High Performance media stream negotiation & replies.
+pub const ENCODING_MEDIA_STREAM: i32 = 1010;
+
+/// RFB client message `0x1c`: media stream server configuration & offer payload.
+pub const MSG_MEDIA_STREAM_CONFIG: u8 = 0x1c;
+
+/// `0x1c` flags: 60 fps + capture display without baking cursor into video frames.
+pub const FLAG_60FPS: u32 = 0x1;
+pub const FLAG_NO_CURSOR: u32 = 0x4;
+pub const DEFAULT_MEDIA_FLAGS: u32 = FLAG_60FPS | FLAG_NO_CURSOR;
+
+/// 46-byte SRTP master key material: 32 bytes AES-256 key + 14 bytes salt.
+pub type MasterKey = [u8; 46];
+
+/// `(viewer_to_server, server_to_viewer)` SRTP master keys.
+pub type KeyPair = (MasterKey, MasterKey);
+
+const MODE_AUDIO: u8 = 8;
+const MODE_VIDEO: u8 = 7;
+
+const REMOTE_ENDPOINT_INFO: &[u8] = &[
+    0x08, 0x00, 0x10, 0x01, 0x1a, 0x0d, b'V', b'i', b'r', b't', b'u', b'a', b'l', b'M', b'a', b'c',
+    b'2', b',', b'1', 0x22, 0x08, b'2', b'2', b'1', b'5', b'.', b'5', b'.', b'1', 0x2a, 0x05,
+    b'2', b'5', b'G', b'8', b'3',
+];
+const NEGOTIATOR_VERSION: &str = "Viceroy 1.7.0";
+const AUDIO_CAP_ID: u64 = 17_169_649_764_059_066_368;
+const VIDEO_CAP_ID: u64 = 17_169_649_764_516_085_760;
+
+const CODEC_BITRATE_ENTRIES: &[(u64, u64, Option<u64>)] = &[
+    (1, 299, None),
+    (4074, 0, Some(16_384)),
+    (0, 75_000_000, Some(524_288)),
+    (0, 20_000_000, Some(98_304)),
+    (0, 40_000_000, Some(12_288)),
+    (0, 60_000_000, Some(262_144)),
+    (16, 4100, None),
+    (0, 100_000_000, Some(1_048_576)),
+    (4, 6500, None),
+    (0, 6_000_000, Some(131_072)),
+];
+
+const AUTH_TAG_LEN: usize = 10;
+const EXTENSION_PROFILE: u16 = 0x9301;
+const EXTENSION_VARIES: u16 = 0x0030;
+const EXTENSION_REFRESH: u16 = 0x0020;
+
+const RTCP_RECEIVER_REPORT: u8 = 201;
+const VIDEO_CLOCK_HZ: f64 = 24_000.0;
+const REPORTED_BANDWIDTH_KBPS: u16 = 60_000;
+const SPURIOUS_LAG_SECS: f64 = 30.0;
+
+const HEVC_NAL_AP: u8 = 48;
+const HEVC_NAL_FU: u8 = 49;
+const H264_STAP_A: u8 = 24;
+const H264_FU_A: u8 = 28;
+const H264_DESCRIPTION: u8 = 18;
+const H264_IDR: u8 = 5;
+const H264_SPS: u8 = 7;
+const H264_PPS: u8 = 8;
+
+/// Video codec negotiated for High Performance mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MediaCodec {
+    /// HEVC (H.265, RTP PT 100) — ideal for Apple Silicon hardware decode.
+    #[default]
+    Hevc,
+    /// H.264 High profile 8-bit 4:2:0 (RTP PT 123) — universally supported by built-in Windows MFT & VideoToolbox.
+    H264,
+}
+
+impl MediaCodec {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Hevc => "HEVC",
+            Self::H264 => "H.264",
+        }
+    }
+
+    pub fn is_irap_or_idr(self, nal: &[u8]) -> bool {
+        if nal.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Hevc => (16..=23).contains(&hevc_nal_type(nal[0])),
+            Self::H264 => (nal[0] & 0x1f) == H264_IDR,
+        }
+    }
+
+    pub fn is_parameter_set(self, nal: &[u8]) -> bool {
+        if nal.is_empty() {
+            return false;
+        }
+        match self {
+            Self::Hevc => (32..=34).contains(&hevc_nal_type(nal[0])),
+            Self::H264 => matches!(nal[0] & 0x1f, H264_SPS | H264_PPS),
+        }
+    }
+}
+
+/// Complete reassembled video access unit (NAL units without Annex-B start codes).
+#[derive(Debug, Clone)]
+pub struct EncodedVideoFrame {
+    pub codec: MediaCodec,
+    pub width: u32,
+    pub height: u32,
+    pub timestamp: u32,
+    pub is_keyframe: bool,
+    pub nalus: Vec<Vec<u8>>,
+}
+
+/// Single AAC-ELD audio access unit (48 kHz stereo, 480 samples/packet).
+#[derive(Debug, Clone)]
+pub struct EncodedAudioFrame {
+    pub timestamp: u32,
+    pub payload: Vec<u8>,
+}
+
+/// Parsed server reply carried inside an encoding-`1010` rectangle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaReply {
+    Ports {
+        audio_port: u16,
+        video_port: u16,
+        video2_port: Option<u16>,
+    },
+    Answer {
+        videos: usize,
+    },
+    Error {
+        kind: u32,
+        sub_code: u32,
+    },
+    Other(u16),
+}
+
+/// Parse the payload of an encoding-`1010` rectangle (following its `u16` length prefix).
+pub fn parse_media_reply(body: &[u8]) -> Result<MediaReply, RfbError> {
+    if body.len() < 8 {
+        return Err(RfbError::Protocol(format!(
+            "media stream reply too short ({} bytes)",
+            body.len()
+        )));
+    }
+    let kind = u16::from_be_bytes([body[0], body[1]]);
+    match kind {
+        1 => {
+            if body.len() < 36 {
+                return Err(RfbError::Protocol(format!(
+                    "media stream ports reply truncated ({} bytes)",
+                    body.len()
+                )));
+            }
+            let audio_flags = u32::from_be_bytes([body[10], body[11], body[12], body[13]]);
+            let video_flags = u32::from_be_bytes([body[16], body[17], body[18], body[19]]);
+            let video2_flags = u32::from_be_bytes([body[22], body[23], body[24], body[25]]);
+            if (audio_flags & video_flags & 1) == 0 {
+                return Err(RfbError::Protocol(
+                    "media stream ports reply did not enable both audio and video legs".to_string(),
+                ));
+            }
+            Ok(MediaReply::Ports {
+                audio_port: u16::from_be_bytes([body[8], body[9]]),
+                video_port: u16::from_be_bytes([body[14], body[15]]),
+                video2_port: (video2_flags & 1 != 0)
+                    .then(|| u16::from_be_bytes([body[20], body[21]])),
+            })
+        }
+        2 => {
+            if body.len() < 18 {
+                return Err(RfbError::Protocol(format!(
+                    "media stream answer truncated ({} bytes)",
+                    body.len()
+                )));
+            }
+            let audio_len = usize::from(u16::from_be_bytes([body[8], body[9]]));
+            let video_len = usize::from(u16::from_be_bytes([body[10], body[11]]));
+            let video2_len = usize::from(u16::from_be_bytes([body[12], body[13]]));
+            let expected = 18 + audio_len + video_len + video2_len;
+            if body.len() != expected {
+                return Err(RfbError::Protocol(format!(
+                    "media stream answer size mismatch ({} != {expected})",
+                    body.len()
+                )));
+            }
+            Ok(MediaReply::Answer {
+                videos: if video2_len == 0 { 1 } else { 2 },
+            })
+        }
+        3 => {
+            if body.len() < 16 {
+                return Err(RfbError::Protocol(
+                    "media stream error reply truncated".to_string(),
+                ));
+            }
+            Ok(MediaReply::Error {
+                kind: u32::from_be_bytes([body[8], body[9], body[10], body[11]]),
+                sub_code: u32::from_be_bytes([body[12], body[13], body[14], body[15]]),
+            })
+        }
+        other => Ok(MediaReply::Other(other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Minimal Protobuf + bplist00 Offer Builder for 0x1c
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Proto(Vec<u8>);
+
+impl Proto {
+    fn varint(&mut self, mut value: u64) {
+        while value >= 0x80 {
+            self.0.push((value as u8) | 0x80);
+            value >>= 7;
+        }
+        self.0.push(value as u8);
+    }
+
+    fn uint(&mut self, field: u64, value: u64) {
+        self.varint(field << 3);
+        self.varint(value);
+    }
+
+    fn bytes(&mut self, field: u64, value: &[u8]) {
+        self.varint((field << 3) | 2);
+        self.varint(value.len() as u64);
+        self.0.extend_from_slice(value);
+    }
+
+    fn message(&mut self, field: u64, inner: Proto) {
+        self.bytes(field, &inner.0);
+    }
+}
+
+fn codec_entry((f1, f2, f3): (u64, u64, Option<u64>)) -> Proto {
+    let mut entry = Proto::default();
+    entry.uint(1, f1);
+    entry.uint(2, f2);
+    if let Some(f3) = f3 {
+        entry.uint(3, f3);
+    }
+    entry
+}
+
+fn blob_tail(blob: &mut Proto, codecs: &[(u64, u64, Option<u64>)], cap_id: u64) {
+    blob.bytes(6, NEGOTIATOR_VERSION.as_bytes());
+    blob.uint(8, 0);
+    for &entry in codecs {
+        blob.message(9, codec_entry(entry));
+    }
+    blob.uint(13, cap_id);
+    blob.uint(14, 2);
+    blob.uint(16, 0);
+}
+
+fn audio_offer_blob(ssrc: u32) -> Vec<u8> {
+    let mut blob = Proto::default();
+    blob.uint(1, 1);
+    blob.uint(2, 1);
+    let mut stream = Proto::default();
+    stream.uint(1, u64::from(ssrc));
+    stream.uint(2, 0);
+    stream.uint(3, 0);
+    // Supported audio payload type bitmask (includes AAC-ELD PT 101).
+    stream.uint(4, 24_191);
+    stream.uint(5, 0);
+    stream.uint(6, 0);
+    blob.message(3, stream);
+    blob_tail(&mut blob, CODEC_BITRATE_ENTRIES, AUDIO_CAP_ID);
+    blob.0
+}
+
+fn video_codec_level(which: u64) -> Proto {
+    let mut level = Proto::default();
+    level.uint(1, 1);
+    level.uint(2, which);
+    level.uint(3, 50_115);
+    level.uint(4, 0);
+    level
+}
+
+fn video_codec(id: u64, levels: &[u64], features: &str, f4: u64) -> Proto {
+    let mut codec = Proto::default();
+    codec.uint(1, id);
+    for &level in levels {
+        codec.message(2, video_codec_level(level));
+    }
+    codec.bytes(3, features.as_bytes());
+    codec.uint(4, f4);
+    codec
+}
+
+fn video_offer_blob(ssrc: u32, width: u16, height: u16, codec: MediaCodec) -> Vec<u8> {
+    let mut blob = Proto::default();
+    blob.uint(1, 1);
+    blob.uint(2, 1);
+    let mut stream = Proto::default();
+    stream.uint(1, u64::from(ssrc));
+    stream.uint(2, 0);
+    stream.message(
+        3,
+        video_codec(
+            123,
+            &[1, 2, 1, 2],
+            "FLS;MS:-1;LF:-1;LTR;CABAC;POS:0;EOD:1;HTS:2;RR:3;AR:4/3,5/8;XR:4/3,5/8;",
+            1,
+        ),
+    );
+    if codec == MediaCodec::Hevc {
+        stream.message(
+            3,
+            video_codec(
+                100,
+                &[1, 2],
+                "FLS;LF:-1;POS:5;EOD:1;HTS:2;RR:3;POSE:4;AR:4/3,5/8;XR:4/3,5/8;",
+                14,
+            ),
+        );
+    }
+    stream.uint(4, u64::from(width));
+    stream.uint(5, u64::from(height));
+    // Whole-frame mode (1 tile per frame) simplifies decoding across both HEVC and H.264.
+    stream.uint(6, 1);
+    stream.uint(7, 1);
+    stream.uint(8, 63);
+    stream.uint(9, 1);
+    stream.uint(12, 1);
+    blob.message(5, stream);
+
+    let mut codecs = CODEC_BITRATE_ENTRIES.to_vec();
+    let bitrate = codecs.remove(4);
+    codecs.insert(0, bitrate);
+    blob_tail(&mut blob, &codecs, VIDEO_CAP_ID);
+    blob.0
+}
+
+enum PlistVal<'a> {
+    Data(&'a [u8]),
+    Int(u8),
+    Str(&'a str),
+}
+
+fn bplist_dict(entries: &[(&str, PlistVal<'_>)]) -> Vec<u8> {
+    fn marker(out: &mut Vec<u8>, kind: u8, count: usize) {
+        if count < 15 {
+            out.push(kind | count as u8);
+        } else if count < 256 {
+            out.extend_from_slice(&[kind | 0x0f, 0x10, count as u8]);
+        } else {
+            out.extend_from_slice(&[kind | 0x0f, 0x11]);
+            out.extend_from_slice(&(count as u16).to_be_bytes());
+        }
+    }
+
+    let mut out = b"bplist00".to_vec();
+    let mut offsets = Vec::with_capacity(1 + entries.len() * 2);
+    offsets.push(out.len());
+    let n = entries.len();
+    marker(&mut out, 0xd0, n);
+    for i in 0..n {
+        out.push((1 + i) as u8);
+    }
+    for i in 0..n {
+        out.push((1 + n + i) as u8);
+    }
+    for (key, _) in entries {
+        offsets.push(out.len());
+        marker(&mut out, 0x50, key.len());
+        out.extend_from_slice(key.as_bytes());
+    }
+    for (_, value) in entries {
+        offsets.push(out.len());
+        match value {
+            PlistVal::Data(bytes) => {
+                marker(&mut out, 0x40, bytes.len());
+                out.extend_from_slice(bytes);
+            }
+            PlistVal::Int(v) => out.extend_from_slice(&[0x10, *v]),
+            PlistVal::Str(s) => {
+                marker(&mut out, 0x50, s.len());
+                out.extend_from_slice(s.as_bytes());
+            }
+        }
+    }
+    let table = out.len();
+    for offset in &offsets {
+        out.extend_from_slice(&(*offset as u16).to_be_bytes());
+    }
+    out.extend_from_slice(&[0, 0, 0, 0, 0, 0, 2, 1]);
+    out.extend_from_slice(&(offsets.len() as u64).to_be_bytes());
+    out.extend_from_slice(&0u64.to_be_bytes());
+    out.extend_from_slice(&(table as u64).to_be_bytes());
+    out
+}
+
+fn zlib_compress(blob: &[u8]) -> Vec<u8> {
+    let mut enc = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    let _ = enc.write_all(blob);
+    enc.finish().unwrap_or_default()
+}
+
+fn build_offer_plist(mode: u8, blob: &[u8], call_id: &str) -> Vec<u8> {
+    let compressed = zlib_compress(blob);
+    bplist_dict(&[
+        (
+            "avcMediaStreamOptionRemoteEndpointInfo",
+            PlistVal::Data(REMOTE_ENDPOINT_INFO),
+        ),
+        ("avcMediaStreamNegotiatorMode", PlistVal::Int(mode)),
+        (
+            "avcMediaStreamNegotiatorMediaBlob",
+            PlistVal::Data(&compressed),
+        ),
+        ("avcMediaStreamOptionCallID", PlistVal::Str(call_id)),
+    ])
+}
+
+/// Cryptographic identities & SSRCs for one High Performance media session.
+#[derive(Clone)]
+pub struct MediaOfferState {
+    pub session_uuid: [u8; 16],
+    pub call_id: String,
+    pub audio_keys: KeyPair,
+    pub audio_ssrc: u32,
+    pub video_keys: KeyPair,
+    pub video_ssrc: u32,
+    pub codec: MediaCodec,
+}
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], RfbError> {
+    let mut buf = [0u8; N];
+    getrandom::fill(&mut buf)
+        .map_err(|e| RfbError::Crypto(format!("OS CSPRNG failed for media keys: {e}")))?;
+    Ok(buf)
+}
+
+impl MediaOfferState {
+    pub fn generate(codec: MediaCodec) -> Result<Self, RfbError> {
+        let session_uuid = random_bytes::<16>()?;
+        let call_uuid = random_bytes::<16>()?;
+        let call_id = format_uuid(&call_uuid);
+        let audio_keys = (random_bytes::<46>()?, random_bytes::<46>()?);
+        let video_keys = (random_bytes::<46>()?, random_bytes::<46>()?);
+        let audio_ssrc = u32::from_be_bytes(random_bytes::<4>()?) | 1;
+        let video_ssrc = u32::from_be_bytes(random_bytes::<4>()?) | 1;
+        Ok(Self {
+            session_uuid,
+            call_id,
+            audio_keys,
+            audio_ssrc,
+            video_keys,
+            video_ssrc,
+            codec,
+        })
+    }
+
+    /// Build the `0x1c` version-3 configuration message for a single virtual display of `(width, height)` backing pixels.
+    pub fn build_config_message(&self, width: u16, height: u16) -> Vec<u8> {
+        let even_w = (width & !1).max(64);
+        let even_h = (height & !1).max(64);
+        let audio_offer =
+            build_offer_plist(MODE_AUDIO, &audio_offer_blob(self.audio_ssrc), &self.call_id);
+        let video_offer = build_offer_plist(
+            MODE_VIDEO,
+            &video_offer_blob(self.video_ssrc, even_w, even_h, self.codec),
+            &self.call_id,
+        );
+
+        let mut msg = vec![0u8; 0x80];
+        msg[0] = MSG_MEDIA_STREAM_CONFIG;
+        msg[4..6].copy_from_slice(&3u16.to_be_bytes());
+        msg[6..10].copy_from_slice(&DEFAULT_MEDIA_FLAGS.to_be_bytes());
+        msg[0x0a..0x0c].copy_from_slice(&(audio_offer.len() as u16).to_be_bytes());
+        msg[0x0c..0x0e].copy_from_slice(&(video_offer.len() as u16).to_be_bytes());
+        msg[0x14..0x24].copy_from_slice(&self.session_uuid);
+        msg[0x24..0x52].copy_from_slice(&self.audio_keys.0);
+        msg[0x52..0x80].copy_from_slice(&self.audio_keys.1);
+        msg.extend_from_slice(&audio_offer);
+        msg.extend_from_slice(&self.video_keys.0);
+        msg.extend_from_slice(&self.video_keys.1);
+        msg.extend_from_slice(&video_offer);
+        let body_len = (msg.len() - 4) as u16;
+        msg[2..4].copy_from_slice(&body_len.to_be_bytes());
+        msg
+    }
+}
+
+fn format_uuid(b: &[u8; 16]) -> String {
+    format!(
+        "{:02X}{:02X}{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}-{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}",
+        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
+        b[14], b[15]
+    )
+}
+
+// ---------------------------------------------------------------------------
+// RFC 3711 SRTP / SRTCP (AES-256-CM + HMAC-SHA1-80)
+// ---------------------------------------------------------------------------
+
+fn hmac_sha1_80(key: &[u8; 20], parts: &[&[u8]]) -> [u8; AUTH_TAG_LEN] {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..20 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha1::new();
+    inner.update(ipad);
+    for p in parts {
+        inner.update(p);
+    }
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha1::new();
+    outer.update(opad);
+    outer.update(inner_hash);
+    let full = outer.finalize();
+    let mut tag = [0u8; AUTH_TAG_LEN];
+    tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
+    tag
+}
+
+fn aes_ctr_xor(cipher: &Aes256, iv: u128, data: &mut [u8]) {
+    for (i, chunk) in data.chunks_mut(16).enumerate() {
+        let mut block = iv.wrapping_add(i as u128).to_be_bytes();
+        cipher.encrypt_block((&mut block).into());
+        for (byte, k) in chunk.iter_mut().zip(block) {
+            *byte ^= k;
+        }
+    }
+}
+
+struct SessionKeys {
+    cipher: Aes256,
+    auth: [u8; 20],
+    salt: u128,
+}
+
+impl SessionKeys {
+    fn derive(master: &MasterKey, base: u8) -> Self {
+        let mut master_key = [0u8; 32];
+        master_key.copy_from_slice(&master[..32]);
+        let master_cipher = Aes256::new(&master_key.into());
+
+        let mut master_salt = [0u8; 16];
+        master_salt[2..].copy_from_slice(&master[32..46]);
+        let x = u128::from_be_bytes(master_salt);
+
+        let derive_label = |label: u8, n: usize| {
+            let mut out = vec![0u8; n];
+            aes_ctr_xor(
+                &master_cipher,
+                (x ^ (u128::from(label) << 48)) << 16,
+                &mut out,
+            );
+            out
+        };
+
+        let mut key = [0u8; 32];
+        key.copy_from_slice(&derive_label(base, 32));
+        let mut auth = [0u8; 20];
+        auth.copy_from_slice(&derive_label(base + 1, 20));
+        let mut salt = [0u8; 16];
+        salt[2..].copy_from_slice(&derive_label(base + 2, 14));
+
+        Self {
+            cipher: Aes256::new(&key.into()),
+            auth,
+            salt: u128::from_be_bytes(salt),
+        }
+    }
+
+    fn iv(&self, ssrc: u32, index: u64) -> u128 {
+        (self.salt << 16) ^ (u128::from(ssrc) << 64) ^ (u128::from(index) << 16)
+    }
+
+    fn tag(&self, parts: &[&[u8]]) -> [u8; AUTH_TAG_LEN] {
+        hmac_sha1_80(&self.auth, parts)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SrtpError {
+    NotRtp,
+    Rtcp,
+    Forged,
+    Stale,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpHeader {
+    pub payload_type: u8,
+    pub marker: bool,
+    pub sequence: u16,
+    pub timestamp: u32,
+    pub ssrc: u32,
+    pub refresh: bool,
+    pub payload: (usize, usize),
+}
+
+fn parse_rtp_header(data: &[u8]) -> Result<RtpHeader, SrtpError> {
+    if data.len() < 12 || (data[0] >> 6) != 2 {
+        return Err(SrtpError::NotRtp);
+    }
+    if (200..=207).contains(&data[1]) {
+        return Err(SrtpError::Rtcp);
+    }
+    let cc = usize::from(data[0] & 0x0f);
+    let mut at = 12 + 4 * cc;
+    let mut refresh = false;
+    if (data[0] & 0x10) != 0 {
+        if data.len() < at + 4 {
+            return Err(SrtpError::NotRtp);
+        }
+        let profile = u16::from_be_bytes([data[at], data[at + 1]]);
+        refresh =
+            (profile & !EXTENSION_VARIES) == EXTENSION_PROFILE && (profile & EXTENSION_REFRESH) != 0;
+        let words = usize::from(u16::from_be_bytes([data[at + 2], data[at + 3]]));
+        at += 4 + 4 * words;
+    }
+    if data.len() < at + AUTH_TAG_LEN {
+        return Err(SrtpError::NotRtp);
+    }
+    let payload_end = data.len() - AUTH_TAG_LEN;
+    Ok(RtpHeader {
+        payload_type: data[1] & 0x7f,
+        marker: (data[1] & 0x80) != 0,
+        sequence: u16::from_be_bytes([data[2], data[3]]),
+        timestamp: u32::from_be_bytes([data[4], data[5], data[6], data[7]]),
+        ssrc: u32::from_be_bytes([data[8], data[9], data[10], data[11]]),
+        refresh,
+        payload: (at, payload_end),
+    })
+}
+
+/// RFC 3711 SRTP receiver (AES-256-CM + HMAC-SHA1-80, monotonic replay protection).
+pub struct SrtpReceiver {
+    keys: SessionKeys,
+    last: Vec<(u32, u16, u32)>,
+}
+
+impl SrtpReceiver {
+    pub fn new(master: &MasterKey) -> Self {
+        Self {
+            keys: SessionKeys::derive(master, 0),
+            last: Vec::with_capacity(4),
+        }
+    }
+
+    fn guess_roc(&self, ssrc: u32, seq: u16) -> u32 {
+        let Some(&(_, last_seq, roc)) = self.last.iter().find(|(s, ..)| *s == ssrc) else {
+            return 0;
+        };
+        if last_seq < 0x8000 {
+            if seq.wrapping_sub(last_seq) > 0x8000 && seq > last_seq {
+                roc.wrapping_sub(1)
+            } else {
+                roc
+            }
+        } else if seq < last_seq.wrapping_sub(0x8000) {
+            roc.wrapping_add(1)
+        } else {
+            roc
+        }
+    }
+
+    pub fn unprotect(&mut self, data: &mut [u8]) -> Result<RtpHeader, SrtpError> {
+        let header = parse_rtp_header(data)?;
+        let roc = self.guess_roc(header.ssrc, header.sequence);
+        let end = header.payload.1;
+        let expected_tag = self.keys.tag(&[&data[..end], &roc.to_be_bytes()]);
+        if !ct_eq(&expected_tag, &data[end..]) {
+            return Err(SrtpError::Forged);
+        }
+        let index = (u64::from(roc) << 16) | u64::from(header.sequence);
+        if let Some(pos) = self.last.iter().position(|(s, ..)| *s == header.ssrc) {
+            let (_, last_seq, last_roc) = self.last[pos];
+            if index <= ((u64::from(last_roc) << 16) | u64::from(last_seq)) {
+                return Err(SrtpError::Stale);
+            }
+            self.last.remove(pos);
+        } else if self.last.len() >= 4 {
+            self.last.remove(0);
+        }
+        let iv = self.keys.iv(header.ssrc, index);
+        aes_ctr_xor(&self.keys.cipher, iv, &mut data[header.payload.0..end]);
+        self.last.push((header.ssrc, header.sequence, roc));
+        Ok(header)
+    }
+}
+
+/// RFC 3711 SRTCP sender (AES-256-CM + HMAC-SHA1-80).
+pub struct SrtcpSender {
+    keys: SessionKeys,
+    index: u32,
+}
+
+impl SrtcpSender {
+    pub fn new(master: &MasterKey) -> Self {
+        Self {
+            keys: SessionKeys::derive(master, 3),
+            index: 0,
+        }
+    }
+
+    pub fn protect(&mut self, report: &[u8]) -> Vec<u8> {
+        let ssrc = u32::from_be_bytes([report[4], report[5], report[6], report[7]]);
+        let mut out = report.to_vec();
+        let iv = self.keys.iv(ssrc, u64::from(self.index));
+        aes_ctr_xor(&self.keys.cipher, iv, &mut out[8..]);
+        out.extend_from_slice(&(0x8000_0000 | self.index).to_be_bytes());
+        let tag = self.keys.tag(&[&out]);
+        out.extend_from_slice(&tag);
+        self.index = (self.index + 1) & 0x7fff_ffff;
+        out
+    }
+}
+
+/// RFC 3711 SRTCP receiver verifying server keepalive reports.
+pub struct SrtcpReceiver {
+    keys: SessionKeys,
+    last: HashMap<u32, u32>,
+}
+
+impl SrtcpReceiver {
+    pub fn new(master: &MasterKey) -> Self {
+        Self {
+            keys: SessionKeys::derive(master, 3),
+            last: HashMap::new(),
+        }
+    }
+
+    pub fn authenticate(&mut self, data: &[u8]) -> Result<(), SrtpError> {
+        if data.len() < 8 + 4 + AUTH_TAG_LEN || (data[0] >> 6) != 2 {
+            return Err(SrtpError::NotRtp);
+        }
+        let end = data.len() - AUTH_TAG_LEN;
+        let expected = self.keys.tag(&[&data[..end]]);
+        if !ct_eq(&expected, &data[end..]) {
+            return Err(SrtpError::Forged);
+        }
+        let ssrc = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+        let idx =
+            u32::from_be_bytes([data[end - 4], data[end - 3], data[end - 2], data[end - 1]])
+                & 0x7fff_ffff;
+        if self.last.get(&ssrc).is_some_and(|&prev| idx <= prev) {
+            return Err(SrtpError::Stale);
+        }
+        self.last.insert(ssrc, idx);
+        Ok(())
+    }
+}
+
+fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+// ---------------------------------------------------------------------------
+// RTCP Feedback Packets
+// ---------------------------------------------------------------------------
+
+pub fn rtcp_receiver_report(ssrc: u32) -> [u8; 8] {
+    let mut r = [0x80, RTCP_RECEIVER_REPORT, 0, 1, 0, 0, 0, 0];
+    r[4..8].copy_from_slice(&ssrc.to_be_bytes());
+    r
+}
+
+pub fn rtcp_reference_ack(ssrc: u32, picture: u32) -> [u8; 16] {
+    let mut r = [0x80, 204, 0, 3, 0, 0, 0, 0, 0, 0, 0, 5, 0, 0, 0, 0];
+    r[4..8].copy_from_slice(&ssrc.to_be_bytes());
+    r[12..16].copy_from_slice(&picture.to_be_bytes());
+    r
+}
+
+pub fn rtcp_refresh(ssrc: u32, media_ssrc: u32, width: u16, height: u16) -> [u8; 16] {
+    let mut r = [0x82, 206, 0, 3, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    r[4..8].copy_from_slice(&ssrc.to_be_bytes());
+    r[8..12].copy_from_slice(&media_ssrc.to_be_bytes());
+    r[12..14].copy_from_slice(&width.to_be_bytes());
+    r[14..16].copy_from_slice(&height.to_be_bytes());
+    r
+}
+
+pub fn rtcp_pli(ssrc: u32, media_ssrc: u32) -> [u8; 12] {
+    let mut r = [0x81, 206, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0];
+    r[4..8].copy_from_slice(&ssrc.to_be_bytes());
+    r[8..12].copy_from_slice(&media_ssrc.to_be_bytes());
+    r
+}
+
+/// 50 ms one-way relative delay estimator producing `RCTL` feedback reports.
+pub struct RateFeedback {
+    epoch: Instant,
+    ssrc: u32,
+    last: Option<(u32, Instant)>,
+    received: u32,
+    first: Option<(u32, Instant)>,
+    previous_ts: u32,
+    ticks: u64,
+    short: f64,
+    long: f64,
+    owrd: f64,
+}
+
+impl RateFeedback {
+    pub fn new(epoch: Instant) -> Self {
+        Self {
+            epoch,
+            ssrc: 0,
+            last: None,
+            received: 0,
+            first: None,
+            previous_ts: 0,
+            ticks: 0,
+            short: 0.0,
+            long: 0.0,
+            owrd: 0.0,
+        }
+    }
+
+    pub fn received(&mut self, ssrc: u32, timestamp: u32, at: Instant) {
+        if ssrc != self.ssrc {
+            *self = Self::new(self.epoch);
+            self.ssrc = ssrc;
+        }
+        self.last = Some((timestamp, at));
+        self.received = self.received.wrapping_add(1);
+        self.sample_delay(timestamp, at);
+    }
+
+    fn sample_delay(&mut self, timestamp: u32, at: Instant) {
+        let Some((_, since)) = self.first else {
+            self.first = Some((timestamp, at));
+            self.previous_ts = timestamp;
+            self.ticks = 0;
+            self.short = 0.0;
+            self.long = 0.0;
+            self.owrd = 0.0;
+            return;
+        };
+        let step = timestamp.wrapping_sub(self.previous_ts) as i32;
+        if step <= 0 {
+            return;
+        }
+        self.previous_ts = timestamp;
+        self.ticks += step as u64;
+        let lag = at.saturating_duration_since(since).as_secs_f64()
+            - (self.ticks as f64) / VIDEO_CLOCK_HZ;
+        if (lag - self.short) > SPURIOUS_LAG_SECS || (self.long - lag) > SPURIOUS_LAG_SECS {
+            self.first = Some((timestamp, at));
+            self.previous_ts = timestamp;
+            self.ticks = 0;
+            self.short = 0.0;
+            self.long = 0.0;
+            self.owrd = 0.0;
+            return;
+        }
+        self.long = 0.9999 * self.long + 0.0001 * lag;
+        self.short = 0.9 * self.short + 0.1 * lag;
+        self.owrd = self.short - self.long;
+        if self.owrd < 0.0 {
+            self.long = self.short;
+            self.owrd = 0.0;
+        }
+    }
+
+    pub fn report(&self, ssrc: u32, now: Instant) -> Option<[u8; 32]> {
+        let (timestamp, at) = self.last?;
+        let elapsed_ms = now.saturating_duration_since(at).as_millis().min(0xffff) as u16;
+        let clock =
+            (now.saturating_duration_since(self.epoch).as_secs_f64() * 1024.0) as u64 as u16;
+        let delay = (self.owrd * 8192.0).min(f64::from(u16::MAX)) as u16;
+        let mut r = [0u8; 32];
+        r[..4].copy_from_slice(&[0x80, 204, 0, 7]);
+        r[4..8].copy_from_slice(&ssrc.to_be_bytes());
+        r[8..12].copy_from_slice(b"RCTL");
+        r[12..16].copy_from_slice(&[0x85, 0, 0, 4]);
+        r[16..18].copy_from_slice(&((timestamp >> 8) as u16).to_be_bytes());
+        r[22..24].copy_from_slice(&elapsed_ms.to_be_bytes());
+        r[24..26].copy_from_slice(&clock.to_be_bytes());
+        r[26..28].copy_from_slice(&delay.to_be_bytes());
+        r[28..30].copy_from_slice(&((self.received & 0xfff) as u16).to_be_bytes());
+        r[30..32].copy_from_slice(&REPORTED_BANDWIDTH_KBPS.to_be_bytes());
+        Some(r)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Whole-Frame HEVC (RFC 7798) & H.264 (RFC 6184) RTP Depacketizer
+// ---------------------------------------------------------------------------
+
+#[inline]
+fn hevc_nal_type(first_byte: u8) -> u8 {
+    (first_byte >> 1) & 0x3f
+}
+
+/// Extract SPS/PPS NAL units from Apple's H.264 NAL type 18 (`avc1` / `avcC` sample description).
+fn extract_h264_avcc_parameter_sets(description: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let pos = description.windows(4).position(|w| w == b"avcC")?;
+    let rec = description.get(pos + 4..)?;
+    let mut sets = Vec::new();
+    let mut at = 5usize;
+    for mask in [0x1fu8, 0xffu8] {
+        let count = (*rec.get(at)? & mask) as usize;
+        at += 1;
+        for _ in 0..count {
+            let len = usize::from(u16::from_be_bytes([*rec.get(at)?, *rec.get(at + 1)?]));
+            let set = rec.get(at + 2..at + 2 + len)?;
+            if set.is_empty() {
+                return None;
+            }
+            sets.push(set.to_vec());
+            at += 2 + len;
+        }
+    }
+    (!sets.is_empty()).then_some(sets)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DepacketizeOutcome {
+    Pending,
+    Unit {
+        nalus: Vec<Vec<u8>>,
+        is_keyframe: bool,
+        timestamp: u32,
+        ack_picture: Option<u32>,
+    },
+    Lost,
+}
+
+/// Whole-frame RTP video depacketizer supporting RFC 7798 HEVC and RFC 6184 H.264.
+pub struct VideoDepacketizer {
+    codec: MediaCodec,
+    ssrc: Option<u32>,
+    next_seq: Option<u16>,
+    cur_ts: Option<u32>,
+    unit: Vec<Vec<u8>>,
+    fragment: Option<Vec<u8>>,
+    damaged: bool,
+    refresh: bool,
+    synced: bool,
+    resumable: bool,
+}
+
+impl VideoDepacketizer {
+    pub fn new(codec: MediaCodec) -> Self {
+        Self {
+            codec,
+            ssrc: None,
+            next_seq: None,
+            cur_ts: None,
+            unit: Vec::new(),
+            fragment: None,
+            damaged: false,
+            refresh: false,
+            synced: false,
+            resumable: false,
+        }
+    }
+
+/// Dynamic codec detection from RTP payload type (`100` = HEVC, `123` = H.264).
+    pub fn codec(&self) -> MediaCodec {
+        self.codec
+    }
+
+    pub fn set_codec(&mut self, codec: MediaCodec) {
+        if self.codec != codec {
+            self.codec = codec;
+            self.ssrc = None;
+            self.next_seq = None;
+            self.cur_ts = None;
+            self.unit.clear();
+            self.fragment = None;
+            self.damaged = false;
+            self.refresh = false;
+            self.synced = false;
+            self.resumable = false;
+        }
+    }
+
+    pub fn resumes_at_refresh(&self) -> bool {
+        self.resumable && self.codec == MediaCodec::Hevc
+    }
+
+    fn reset_stream(&mut self, ssrc: u32) {
+        self.ssrc = Some(ssrc);
+        self.next_seq = None;
+        self.cur_ts = None;
+        self.unit.clear();
+        self.fragment = None;
+        self.damaged = false;
+        self.refresh = false;
+        self.synced = false;
+        self.resumable = false;
+    }
+
+    pub fn push(&mut self, header: &RtpHeader, payload: &[u8]) -> DepacketizeOutcome {
+        if self.ssrc != Some(header.ssrc) {
+            self.reset_stream(header.ssrc);
+        }
+
+        let mut lost = false;
+        if let Some(expected) = self.next_seq {
+            let diff = header.sequence.wrapping_sub(expected);
+            if diff >= 0x8000 {
+                return DepacketizeOutcome::Pending;
+            }
+            if diff > 0 {
+                lost = true;
+                self.unit.clear();
+                self.fragment = None;
+                self.damaged = true;
+                self.resumable |= self.synced && self.codec == MediaCodec::Hevc;
+                self.synced = false;
+            }
+        }
+        self.next_seq = Some(header.sequence.wrapping_add(1));
+
+        if self.cur_ts.is_some_and(|ts| ts != header.timestamp) {
+            // New timestamp started without previous marker -> discard incomplete frame.
+            self.unit.clear();
+            self.fragment = None;
+            self.damaged = false;
+            self.refresh = false;
+        }
+        if self.cur_ts != Some(header.timestamp) {
+            self.cur_ts = Some(header.timestamp);
+            self.damaged = false;
+            self.refresh = header.refresh;
+        } else {
+            self.refresh |= header.refresh;
+        }
+
+        if !self.damaged {
+            match self.codec {
+                MediaCodec::Hevc => self.push_hevc(payload),
+                MediaCodec::H264 => self.push_h264(payload),
+            }
+        }
+
+        if header.marker {
+            let nalus = std::mem::take(&mut self.unit);
+            let damaged = self.damaged || self.fragment.take().is_some();
+            let is_refresh = std::mem::take(&mut self.refresh);
+            self.cur_ts = None;
+            self.damaged = false;
+
+            if !damaged && !nalus.is_empty() {
+                let is_keyframe = nalus.iter().any(|n| self.codec.is_irap_or_idr(n));
+                if is_keyframe || (is_refresh && self.resumable) {
+                    self.synced = true;
+                    self.resumable = false;
+                }
+                if self.synced {
+                    let ack_picture = (self.codec == MediaCodec::Hevc).then_some(header.timestamp);
+                    return DepacketizeOutcome::Unit {
+                        nalus,
+                        is_keyframe,
+                        timestamp: header.timestamp,
+                        ack_picture,
+                    };
+                }
+            }
+            return DepacketizeOutcome::Lost;
+        }
+
+        if lost {
+            DepacketizeOutcome::Lost
+        } else {
+            DepacketizeOutcome::Pending
+        }
+    }
+
+    fn push_hevc(&mut self, payload: &[u8]) {
+        if payload.len() < 2 {
+            self.damaged = true;
+            return;
+        }
+        let kind = hevc_nal_type(payload[0]);
+        match kind {
+            HEVC_NAL_AP => {
+                let mut rest = &payload[2..];
+                while rest.len() >= 2 {
+                    let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                    if size < 2 || rest.len() < 2 + size {
+                        self.damaged = true;
+                        return;
+                    }
+                    self.unit.push(rest[2..2 + size].to_vec());
+                    rest = &rest[2 + size..];
+                }
+            }
+            HEVC_NAL_FU => {
+                if payload.len() < 3 {
+                    self.damaged = true;
+                    return;
+                }
+                let fu = payload[2];
+                let start = (fu & 0x80) != 0;
+                let end = (fu & 0x40) != 0;
+                let inner_kind = fu & 0x3f;
+                let body = &payload[3..];
+                if start {
+                    let mut nal = Vec::with_capacity(2 + body.len());
+                    nal.push((payload[0] & 0x81) | (inner_kind << 1));
+                    nal.push(payload[1]);
+                    nal.extend_from_slice(body);
+                    self.fragment = Some(nal);
+                } else if let Some(nal) = self.fragment.as_mut() {
+                    nal.extend_from_slice(body);
+                } else {
+                    self.damaged = true;
+                    return;
+                }
+                if end && let Some(nal) = self.fragment.take() {
+                    self.unit.push(nal);
+                }
+            }
+            _ => {
+                self.unit.push(payload.to_vec());
+            }
+        }
+    }
+
+    fn push_h264(&mut self, payload: &[u8]) {
+        if payload.is_empty() {
+            self.damaged = true;
+            return;
+        }
+        let kind = payload[0] & 0x1f;
+        match kind {
+            H264_STAP_A => {
+                let mut rest = &payload[1..];
+                while rest.len() >= 2 {
+                    let size = usize::from(u16::from_be_bytes([rest[0], rest[1]]));
+                    if size == 0 || rest.len() < 2 + size {
+                        self.damaged = true;
+                        return;
+                    }
+                    self.push_h264_single(&rest[2..2 + size]);
+                    rest = &rest[2 + size..];
+                }
+            }
+            H264_FU_A => {
+                if payload.len() < 2 {
+                    self.damaged = true;
+                    return;
+                }
+                let fu = payload[1];
+                let start = (fu & 0x80) != 0;
+                let end = (fu & 0x40) != 0;
+                let inner_kind = fu & 0x1f;
+                let body = &payload[2..];
+                if start {
+                    let mut nal = Vec::with_capacity(1 + body.len());
+                    nal.push((payload[0] & 0xe0) | inner_kind);
+                    nal.extend_from_slice(body);
+                    self.fragment = Some(nal);
+                } else if let Some(nal) = self.fragment.as_mut() {
+                    nal.extend_from_slice(body);
+                } else {
+                    self.damaged = true;
+                    return;
+                }
+                if end && let Some(nal) = self.fragment.take() {
+                    self.push_h264_single(&nal);
+                }
+            }
+            _ => self.push_h264_single(payload),
+        }
+    }
+
+    fn push_h264_single(&mut self, nal: &[u8]) {
+        if nal.is_empty() {
+            return;
+        }
+        if (nal[0] & 0x1f) == H264_DESCRIPTION {
+            if let Some(sets) = extract_h264_avcc_parameter_sets(nal) {
+                self.unit.extend(sets);
+            }
+        } else {
+            self.unit.push(nal.to_vec());
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async Tokio UDP Media Runner
+// ---------------------------------------------------------------------------
+
+/// Handle to a running High Performance UDP SRTP/SRTCP media stream.
+pub struct MediaStreamHandle {
+    stop: Arc<AtomicBool>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl MediaStreamHandle {
+    pub fn stop(self) {
+        self.stop.store(true, Ordering::Release);
+        self.task.abort();
+    }
+}
+
+/// Parameters for spawning a High Performance SRTP/SRTCP UDP receiver.
+pub struct MediaStreamParams {
+    pub peer_ip: IpAddr,
+    pub video_port: u16,
+    pub audio_port: u16,
+    pub width: u16,
+    pub height: u16,
+    pub offer: MediaOfferState,
+    pub event_tx: mpsc::UnboundedSender<RfbEvent>,
+    pub on_fallback: Arc<AtomicBool>,
+}
+
+/// Bind UDP sockets matching the negotiated ports and spawn the SRTP video + audio receiver loop.
+pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStreamHandle, RfbError> {
+    let MediaStreamParams {
+        peer_ip,
+        video_port,
+        audio_port,
+        width,
+        height,
+        offer,
+        event_tx,
+        on_fallback,
+    } = params;
+    let bind_ip = match peer_ip {
+        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+    };
+
+    // macOS sends to the same port numbers it advertised in MediaReply::Ports.
+    let video_sock = UdpSocket::bind(SocketAddr::new(bind_ip, video_port))
+        .await
+        .map_err(|e| RfbError::Protocol(format!("UDP bind video port {video_port} failed: {e}")))?;
+    let audio_sock = UdpSocket::bind(SocketAddr::new(bind_ip, audio_port))
+        .await
+        .map_err(|e| RfbError::Protocol(format!("UDP bind audio port {audio_port} failed: {e}")))?;
+
+    let video_peer = SocketAddr::new(peer_ip, video_port);
+    let audio_peer = SocketAddr::new(peer_ip, audio_port);
+    video_sock
+        .connect(video_peer)
+        .await
+        .map_err(|e| RfbError::Protocol(format!("UDP connect video {video_peer} failed: {e}")))?;
+    audio_sock
+        .connect(audio_peer)
+        .await
+        .map_err(|e| RfbError::Protocol(format!("UDP connect audio {audio_peer} failed: {e}")))?;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    let task = tokio::spawn(async move {
+        let mut v_srtp = SrtpReceiver::new(&offer.video_keys.1);
+        let mut v_srtcp_tx = SrtcpSender::new(&offer.video_keys.0);
+        let mut v_srtcp_rx = SrtcpReceiver::new(&offer.video_keys.1);
+
+        let mut a_srtp = SrtpReceiver::new(&offer.audio_keys.1);
+        let mut a_srtcp_tx = SrtcpSender::new(&offer.audio_keys.0);
+        let mut a_srtcp_rx = SrtcpReceiver::new(&offer.audio_keys.1);
+
+        let mut depkt = VideoDepacketizer::new(offer.codec);
+        let started_at = Instant::now();
+        let mut rate_fb = RateFeedback::new(started_at);
+        let mut media_video_ssrc: Option<u32> = None;
+        let mut got_first_video = false;
+        let mut last_recovery_sent = Instant::now() - Duration::from_secs(2);
+        let mut need_recovery = false;
+
+        // Kick off NAT/firewall traversal & receiver reports on both legs immediately.
+        let v_rr = v_srtcp_tx.protect(&rtcp_receiver_report(offer.video_ssrc));
+        let a_rr = a_srtcp_tx.protect(&rtcp_receiver_report(offer.audio_ssrc));
+        let _ = video_sock.send(&v_rr).await;
+        let _ = audio_sock.send(&a_rr).await;
+
+        let mut v_buf = vec![0u8; 65_536];
+        let mut a_buf = vec![0u8; 8_192];
+        let mut tick_50ms = tokio::time::interval(Duration::from_millis(50));
+        let mut tick_1s = tokio::time::interval(Duration::from_secs(1));
+
+        info!(
+            %peer_ip,
+            video_port,
+            audio_port,
+            codec = offer.codec.label(),
+            "High Performance SRTP UDP media stream started"
+        );
+
+        while !stop_bg.load(Ordering::Acquire) {
+            tokio::select! {
+                res = video_sock.recv(&mut v_buf) => {
+                    let Ok(n) = res else { continue };
+                    let pkt = &mut v_buf[..n];
+                    match v_srtp.unprotect(pkt) {
+                        Ok(hdr) => {
+                            let now = Instant::now();
+                            media_video_ssrc = Some(hdr.ssrc);
+                            rate_fb.received(hdr.ssrc, hdr.timestamp, now);
+                            let pkt_codec = match hdr.payload_type {
+                                123 => MediaCodec::H264,
+                                100 => MediaCodec::Hevc,
+                                _ => depkt.codec(),
+                            };
+                            if pkt_codec != depkt.codec() {
+                                info!(
+                                    from = depkt.codec().label(),
+                                    to = pkt_codec.label(),
+                                    pt = hdr.payload_type,
+                                    "Switching video depacketizer to server-selected RTP payload type"
+                                );
+                                depkt.set_codec(pkt_codec);
+                                let _ = event_tx.send(RfbEvent::MediaStreamActive {
+                                    codec: pkt_codec,
+                                });
+                            }
+                            let payload = &pkt[hdr.payload.0..hdr.payload.1];
+                            match depkt.push(&hdr, payload) {
+                                DepacketizeOutcome::Unit { nalus, is_keyframe, timestamp, ack_picture } => {
+                                    got_first_video = true;
+                                    need_recovery = false;
+                                    if let Some(pic) = ack_picture {
+                                        let ack = v_srtcp_tx.protect(&rtcp_reference_ack(offer.video_ssrc, pic));
+                                        let _ = video_sock.send(&ack).await;
+                                    }
+                                    let _ = event_tx.send(RfbEvent::MediaVideoFrame(EncodedVideoFrame {
+                                        codec: depkt.codec(),
+                                        width: u32::from(width),
+                                        height: u32::from(height),
+                                        timestamp,
+                                        is_keyframe,
+                                        nalus,
+                                    }));
+                                }
+                                DepacketizeOutcome::Lost => {
+                                    need_recovery = true;
+                                }
+                                DepacketizeOutcome::Pending => {}
+                            }
+                        }
+                        Err(SrtpError::Rtcp) => {
+                            let _ = v_srtcp_rx.authenticate(pkt);
+                        }
+                        Err(SrtpError::Forged | SrtpError::NotRtp | SrtpError::Stale) => {}
+                    }
+                }
+                res = audio_sock.recv(&mut a_buf) => {
+                    let Ok(n) = res else { continue };
+                    let pkt = &mut a_buf[..n];
+                    match a_srtp.unprotect(pkt) {
+                        Ok(hdr) => {
+                            let payload = pkt[hdr.payload.0..hdr.payload.1].to_vec();
+                            if !payload.is_empty() {
+                                let _ = event_tx.send(RfbEvent::MediaAudioFrame(EncodedAudioFrame {
+                                    timestamp: hdr.timestamp,
+                                    payload,
+                                }));
+                            }
+                        }
+                        Err(SrtpError::Rtcp) => {
+                            let _ = a_srtcp_rx.authenticate(pkt);
+                        }
+                        Err(_) => {}
+                    }
+                }
+                _ = tick_50ms.tick() => {
+                    let now = Instant::now();
+                    if let Some(rctl) = rate_fb.report(offer.video_ssrc, now) {
+                        let enc = v_srtcp_tx.protect(&rctl);
+                        let _ = video_sock.send(&enc).await;
+                    }
+                    if need_recovery
+                        && now.duration_since(last_recovery_sent) >= Duration::from_millis(500)
+                        && let Some(m_ssrc) = media_video_ssrc
+                    {
+                        last_recovery_sent = now;
+                        let req = if depkt.resumes_at_refresh() {
+                            v_srtcp_tx.protect(&rtcp_refresh(offer.video_ssrc, m_ssrc, width, height))
+                        } else {
+                            v_srtcp_tx.protect(&rtcp_pli(offer.video_ssrc, m_ssrc))
+                        };
+                        let _ = video_sock.send(&req).await;
+                    }
+                }
+                _ = tick_1s.tick() => {
+                    let v_rr = v_srtcp_tx.protect(&rtcp_receiver_report(offer.video_ssrc));
+                    let a_rr = a_srtcp_tx.protect(&rtcp_receiver_report(offer.audio_ssrc));
+                    let _ = video_sock.send(&v_rr).await;
+                    let _ = audio_sock.send(&a_rr).await;
+
+                    if !got_first_video && started_at.elapsed() >= Duration::from_secs(4) {
+                        warn!("High Performance UDP video stream timed out after 4s; triggering fallback");
+                        on_fallback.store(true, Ordering::Release);
+                        let _ = event_tx.send(RfbEvent::MediaStreamFallback(
+                            "UDP media stream timed out — switched to Adaptive DCT".to_string(),
+                        ));
+                        break;
+                    }
+                    debug!(got_first_video, "High Performance SRTCP keepalive sent");
+                }
+            }
+        }
+    });
+
+    Ok(MediaStreamHandle { stop, task })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn offer_config_message_has_valid_header_and_lengths() {
+        let state = MediaOfferState::generate(MediaCodec::Hevc).unwrap();
+        let msg = state.build_config_message(1920, 1080);
+        assert_eq!(msg[0], MSG_MEDIA_STREAM_CONFIG);
+        assert_eq!(u16::from_be_bytes([msg[2], msg[3]]) as usize, msg.len() - 4);
+        assert_eq!(u16::from_be_bytes([msg[4], msg[5]]), 3);
+        assert_eq!(
+            u32::from_be_bytes([msg[6], msg[7], msg[8], msg[9]]),
+            DEFAULT_MEDIA_FLAGS
+        );
+        let audio_len = u16::from_be_bytes([msg[0x0a], msg[0x0b]]) as usize;
+        let video_len = u16::from_be_bytes([msg[0x0c], msg[0x0d]]) as usize;
+        assert_eq!(msg.len(), 0x80 + audio_len + 92 + video_len);
+        assert_eq!(&msg[0x80..0x88], b"bplist00");
+    }
+
+    #[test]
+    fn parses_media_reply_ports_answer_and_error() {
+        let mut ports = vec![0u8; 36];
+        ports[0..2].copy_from_slice(&1u16.to_be_bytes());
+        ports[8..10].copy_from_slice(&50000u16.to_be_bytes());
+        ports[10..14].copy_from_slice(&1u32.to_be_bytes());
+        ports[14..16].copy_from_slice(&50002u16.to_be_bytes());
+        ports[16..20].copy_from_slice(&1u32.to_be_bytes());
+        assert_eq!(
+            parse_media_reply(&ports).unwrap(),
+            MediaReply::Ports {
+                audio_port: 50000,
+                video_port: 50002,
+                video2_port: None,
+            }
+        );
+
+        let mut err = vec![0u8; 16];
+        err[0..2].copy_from_slice(&3u16.to_be_bytes());
+        err[8..12].copy_from_slice(&7u32.to_be_bytes());
+        err[12..16].copy_from_slice(&99u32.to_be_bytes());
+        assert_eq!(
+            parse_media_reply(&err).unwrap(),
+            MediaReply::Error {
+                kind: 7,
+                sub_code: 99
+            }
+        );
+    }
+
+    #[test]
+    fn srtp_and_srtcp_authenticate_decrypt_and_reject_tamper_and_replay() {
+        let master: MasterKey = [0x42u8; 46];
+        let mut rx = SrtpReceiver::new(&master);
+        let keys = SessionKeys::derive(&master, 0);
+
+        let mut pkt = vec![
+            0x80, 100 | 0x80, 0x00, 0x05, 0x00, 0x00, 0x01, 0x00, 0x11, 0x22, 0x33, 0x44,
+        ];
+        let plain = b"hello-hevc-nal";
+        let mut cipher = plain.to_vec();
+        let iv = keys.iv(0x1122_3344, 5);
+        aes_ctr_xor(&keys.cipher, iv, &mut cipher);
+        pkt.extend_from_slice(&cipher);
+        let tag = keys.tag(&[&pkt, &0u32.to_be_bytes()]);
+        pkt.extend_from_slice(&tag);
+
+        let mut copy = pkt.clone();
+        let hdr = rx.unprotect(&mut copy).unwrap();
+        assert_eq!(hdr.sequence, 5);
+        assert_eq!(&copy[hdr.payload.0..hdr.payload.1], plain);
+
+        // Replay must be rejected as Stale.
+        let mut replay = pkt.clone();
+        assert_eq!(rx.unprotect(&mut replay), Err(SrtpError::Stale));
+
+        // Tampered payload must be rejected as Forged.
+        let mut forged = pkt.clone();
+        forged[3] = 6;
+        assert_eq!(rx.unprotect(&mut forged), Err(SrtpError::Forged));
+
+        // SRTCP roundtrip.
+        let mut tx_rtcp = SrtcpSender::new(&master);
+        let mut rx_rtcp = SrtcpReceiver::new(&master);
+        let protected = tx_rtcp.protect(&rtcp_receiver_report(0x1234_5678));
+        assert!(rx_rtcp.authenticate(&protected).is_ok());
+        assert_eq!(rx_rtcp.authenticate(&protected), Err(SrtpError::Stale));
+    }
+
+    #[test]
+    fn hevc_fu_and_h264_fua_depacketizers_reassemble_keyframes() {
+        // HEVC FU reassembly of an IDR NAL (type 19 -> header bytes [19<<1, 1]).
+        let mut depkt = VideoDepacketizer::new(MediaCodec::Hevc);
+        let h1 = RtpHeader {
+            payload_type: 100,
+            marker: false,
+            sequence: 1,
+            timestamp: 9000,
+            ssrc: 1,
+            refresh: false,
+            payload: (0, 0),
+        };
+        let h2 = RtpHeader {
+            marker: true,
+            sequence: 2,
+            ..h1
+        };
+        // FU header: type 49 = 0x62, 0x01; FU indicator: S=1, kind=19 -> 0x93
+        assert_eq!(depkt.push(&h1, &[0x62, 0x01, 0x93, 0xaa, 0xbb]), DepacketizeOutcome::Pending);
+        let out = depkt.push(&h2, &[0x62, 0x01, 0x53, 0xcc, 0xdd]);
+        match out {
+            DepacketizeOutcome::Unit {
+                nalus, is_keyframe, ..
+            } => {
+                assert!(is_keyframe);
+                assert_eq!(nalus, vec![vec![19 << 1, 0x01, 0xaa, 0xbb, 0xcc, 0xdd]]);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+
+        // H.264 FU-A reassembly of an IDR NAL (type 5).
+        let mut h264 = VideoDepacketizer::new(MediaCodec::H264);
+        assert_eq!(h264.push(&h1, &[0x7c, 0x85, 0x11, 0x22]), DepacketizeOutcome::Pending);
+        match h264.push(&h2, &[0x7c, 0x45, 0x33, 0x44]) {
+            DepacketizeOutcome::Unit {
+                nalus, is_keyframe, ..
+            } => {
+                assert!(is_keyframe);
+                assert_eq!(nalus, vec![vec![0x65, 0x11, 0x22, 0x33, 0x44]]);
+            }
+            other => panic!("unexpected outcome: {other:?}"),
+        }
+    }
+}

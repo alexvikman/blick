@@ -68,7 +68,7 @@ pub fn compute_virtual_display_mode(
     height_points: u16,
     scale_factor: f32,
 ) -> VirtualDisplayMode {
-    let density: u32 = if scale_factor >= 1.5 { 2 } else { 1 };
+    let density: u32 = if scale_factor >= 1.2 { 2 } else { 1 };
     let req_w = u32::from(width_points.max(DYNAMIC_MIN_POINTS_W));
     let req_h = u32::from(height_points.max(DYNAMIC_MIN_POINTS_H));
 
