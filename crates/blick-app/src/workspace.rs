@@ -273,6 +273,7 @@ impl Workspace {
                             use_vpn,
                             false,
                             self.config.default_display_mode,
+                            self.config.video_codec,
                         );
                         crate::open_session_window(cx, conn, ssh);
                     } else {
@@ -425,6 +426,7 @@ impl Workspace {
                                     false,
                                     false,
                                     this.config.default_display_mode,
+                                    this.config.video_codec,
                                 );
                                 crate::open_session_window(cx, conn, ssh);
                             } else {
@@ -958,6 +960,7 @@ impl Workspace {
             use_vpn,
             observe_only,
             self.config.default_display_mode,
+            self.config.video_codec,
         );
         self.config
             .record_recent(&conn.host, conn.port, conn.username.as_deref());
@@ -1011,6 +1014,11 @@ impl Workspace {
                     config,
                     open_in_new_window,
                 } => {
+                    let mut config = config.clone();
+                    config.preferred_media_codec = crate::media_worker::resolve_preferred_codec(
+                        this.config.video_codec,
+                        crate::media_worker::host_supports_hevc_decode(),
+                    );
                     this.modal = None;
                     this.config.record_recent(
                         &config.host,
@@ -2854,6 +2862,7 @@ fn build_host_connection(
     use_vpn: bool,
     observe_only: bool,
     default_display_mode: DisplayMode,
+    video_codec: blick_vault::VideoCodecPreference,
 ) -> (ConnectionConfig, Option<SshConnectConfig>) {
     let addr = host.display_address(use_vpn).to_string();
     let mut conn = ConnectionConfig::new(
@@ -2871,6 +2880,10 @@ fn build_host_connection(
     let virtual_hp = host.resolved_display_mode(default_display_mode).is_virtual_hp();
     conn.virtual_display = virtual_hp;
     conn.high_performance = virtual_hp;
+    conn.preferred_media_codec = crate::media_worker::resolve_preferred_codec(
+        video_codec,
+        crate::media_worker::host_supports_hevc_decode(),
+    );
 
     let ssh = if host.use_ssh_tunnel {
         let ssh_host = host

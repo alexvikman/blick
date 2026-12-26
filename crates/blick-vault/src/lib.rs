@@ -12,7 +12,7 @@ use thiserror::Error;
 pub use crypto::VaultKey;
 pub use model::{
     DisplayMode, HostGroup, LocalAppConfig, MacHost, QualityPreset, RecentHost, ScalingMode,
-    VaultSnapshot, WindowsModifierMap, current_os_id, now_millis,
+    VaultSnapshot, VideoCodecPreference, WindowsModifierMap, current_os_id, now_millis,
 };
 pub use store::{VaultStore, start_vault_watcher};
 

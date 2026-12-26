@@ -71,6 +71,18 @@ impl DisplayMode {
     }
 }
 
+/// Preferred video codec for High Performance (`1010` / `0x1c`) hardware video streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VideoCodecPreference {
+    /// Automatically choose HEVC when supported by the local decoder, falling back to H.264.
+    #[default]
+    Auto,
+    /// Prefer HEVC (H.265) when available on this OS (falls back to H.264 if unavailable).
+    Hevc,
+    /// Always negotiate H.264 (AVC) for maximum compatibility.
+    H264,
+}
+
 /// Quality preset trading off bandwidth vs sharpness for LAN and VPN connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum QualityPreset {
@@ -315,6 +327,7 @@ pub struct RecentHost {
 pub struct OsSettings {
     pub windows_modifier_map: Option<WindowsModifierMap>,
     pub default_scaling: Option<ScalingMode>,
+    pub video_codec: Option<VideoCodecPreference>,
 }
 
 /// Plaintext local application configuration (`settings.json`).
@@ -326,6 +339,7 @@ pub struct LocalAppConfig {
     pub default_scaling: ScalingMode,
     pub default_quality: QualityPreset,
     pub default_display_mode: DisplayMode,
+    pub video_codec: VideoCodecPreference,
     pub windows_modifier_map: WindowsModifierMap,
     pub sync_clipboard: bool,
     pub sidebar_open: bool,
@@ -342,6 +356,7 @@ impl Default for LocalAppConfig {
             default_scaling: ScalingMode::Fit,
             default_quality: QualityPreset::Auto,
             default_display_mode: DisplayMode::Physical,
+            video_codec: VideoCodecPreference::Auto,
             windows_modifier_map: WindowsModifierMap::SuperToCommand,
             sync_clipboard: true,
             sidebar_open: true,
@@ -387,6 +402,9 @@ impl LocalAppConfig {
             if let Some(sc) = os_cfg.default_scaling {
                 cfg.default_scaling = sc;
             }
+            if let Some(vc) = os_cfg.video_codec {
+                cfg.video_codec = vc;
+            }
         }
         cfg
     }
@@ -405,6 +423,7 @@ impl LocalAppConfig {
                 let os_cfg = OsSettings {
                     windows_modifier_map: Some(self.windows_modifier_map),
                     default_scaling: Some(self.default_scaling),
+                    video_codec: Some(self.video_codec),
                 };
                 if let Ok(os_raw) = serde_json::to_string_pretty(&os_cfg) {
                     let _ = write_atomic(

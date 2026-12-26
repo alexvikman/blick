@@ -2,7 +2,10 @@
 
 use std::path::PathBuf;
 
-use blick_vault::{DisplayMode, LocalAppConfig, QualityPreset, ScalingMode, WindowsModifierMap};
+use blick_vault::{
+    DisplayMode, LocalAppConfig, QualityPreset, ScalingMode, VideoCodecPreference,
+    WindowsModifierMap,
+};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
     prelude::*, px,
@@ -651,6 +654,75 @@ impl Render for SettingsView {
                                             .child(
                                                 "Physical connects fastest and never locks the Mac on disconnect. Virtual Retina + 60 fps matches your window size with hardware video & audio.",
                                             ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("High Performance Video Codec"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(6.0))
+                                                    .child(choice_chip(
+                                                        "codec-auto",
+                                                        "Auto",
+                                                        self.config.video_codec
+                                                            == VideoCodecPreference::Auto,
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.config.video_codec =
+                                                                VideoCodecPreference::Auto;
+                                                            this.emit_save(cx);
+                                                        }),
+                                                    ))
+                                                    .child(choice_chip(
+                                                        "codec-hevc",
+                                                        "HEVC (H.265)",
+                                                        self.config.video_codec
+                                                            == VideoCodecPreference::Hevc,
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.config.video_codec =
+                                                                VideoCodecPreference::Hevc;
+                                                            this.emit_save(cx);
+                                                        }),
+                                                    ))
+                                                    .child(choice_chip(
+                                                        "codec-h264",
+                                                        "H.264",
+                                                        self.config.video_codec
+                                                            == VideoCodecPreference::H264,
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.config.video_codec =
+                                                                VideoCodecPreference::H264;
+                                                            this.emit_save(cx);
+                                                        }),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(if crate::media_worker::host_supports_hevc_decode() {
+                                                "HEVC hardware decoder detected on this machine (auto uses HEVC)."
+                                            } else {
+                                                "No HEVC decoder detected on this machine (automatically falls back to H.264)."
+                                            }),
                                     ),
                             )
                             .child(

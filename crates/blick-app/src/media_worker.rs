@@ -16,7 +16,8 @@ use std::thread::JoinHandle;
 
 #[cfg(target_os = "windows")]
 use blick_rfb::RfbSession;
-use blick_rfb::{EncodedAudioFrame, EncodedVideoFrame};
+use blick_rfb::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
+use blick_vault::VideoCodecPreference;
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
 #[cfg(target_os = "macos")]
@@ -181,8 +182,15 @@ impl MediaDecodeWorker {
                                 continue;
                             }
                             let idx = usize::from(frame.display_index.min(1));
-                            if decoders[idx].is_none() {
-                                match WindowsVideoDecoder::new(frame.width, frame.height) {
+                            let need_recreate = decoders[idx]
+                                .as_ref()
+                                .is_none_or(|d| d.codec() != frame.codec);
+                            if need_recreate {
+                                match WindowsVideoDecoder::new(
+                                    frame.codec,
+                                    frame.width,
+                                    frame.height,
+                                ) {
                                     Ok(dec) => decoders[idx] = Some(dec),
                                     Err(err) => {
                                         failed = true;
@@ -333,4 +341,129 @@ impl Drop for MediaDecodeWorker {
 #[cfg(target_os = "windows")]
 pub fn windows_fb_sink(session: &RfbSession) -> impl Fn(u32, u32, &[u8]) + Send + 'static {
     session.bgra_diff_writer()
+}
+
+/// Returns true if this host has a working HEVC (H.265) decoder (VideoToolbox on macOS,
+/// or an installed synchronous Media Foundation HEVC decoder MFT on Windows).
+pub fn host_supports_hevc_decode() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(target_os = "windows")]
+    {
+        static HEVC_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *HEVC_AVAILABLE.get_or_init(crate::windows_video_decoder::probe_hevc_mft_available)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        false
+    }
+}
+
+/// Resolve the negotiated High Performance [`MediaCodec`] from the user's preference and
+/// local HEVC decoder availability.
+pub fn resolve_preferred_codec(pref: VideoCodecPreference, hevc_available: bool) -> MediaCodec {
+    match pref {
+        VideoCodecPreference::Auto | VideoCodecPreference::Hevc => {
+            if hevc_available {
+                MediaCodec::Hevc
+            } else {
+                MediaCodec::H264
+            }
+        }
+        VideoCodecPreference::H264 => MediaCodec::H264,
+    }
+}
+
+/// Assemble an Annex-B byte stream (`0x00 0x00 0x00 0x01` start codes) with canonical
+/// parameter-set ordering (`VPS -> SPS -> PPS -> slices` for HEVC, `SPS -> PPS -> slices` for H.264).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn build_annex_b_access_unit(codec: MediaCodec, nalus: &[Vec<u8>], out: &mut Vec<u8>) {
+    out.clear();
+    let priority = |nal: &[u8]| -> u8 {
+        match codec {
+            MediaCodec::Hevc => match (nal[0] >> 1) & 0x3f {
+                32 => 0, // VPS
+                33 => 1, // SPS
+                34 => 2, // PPS
+                _ => 3,
+            },
+            MediaCodec::H264 => match nal[0] & 0x1f {
+                7 => 0, // SPS
+                8 => 1, // PPS
+                _ => 3,
+            },
+        }
+    };
+    for tier in 0u8..=3 {
+        for nal in nalus {
+            if nal.is_empty() {
+                continue;
+            }
+            if priority(nal) == tier {
+                out.extend_from_slice(&[0, 0, 0, 1]);
+                out.extend_from_slice(nal);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_codec_falls_back_to_h264_when_hevc_missing() {
+        assert_eq!(
+            resolve_preferred_codec(VideoCodecPreference::Auto, true),
+            MediaCodec::Hevc
+        );
+        assert_eq!(
+            resolve_preferred_codec(VideoCodecPreference::Auto, false),
+            MediaCodec::H264
+        );
+        assert_eq!(
+            resolve_preferred_codec(VideoCodecPreference::Hevc, false),
+            MediaCodec::H264
+        );
+        assert_eq!(
+            resolve_preferred_codec(VideoCodecPreference::H264, true),
+            MediaCodec::H264
+        );
+    }
+
+    #[test]
+    fn annex_b_orders_hevc_vps_sps_pps_and_h264_sps_pps_first() {
+        // HEVC NAL types: IDR=19 (0x26), PPS=34 (0x44), VPS=32 (0x40), SPS=33 (0x42)
+        let hevc_nalus = vec![
+            vec![0x26, 0x01, 0xaa],
+            vec![0x44, 0x01, 0xcc],
+            vec![0x40, 0x01, 0x11],
+            vec![0x42, 0x01, 0x22],
+        ];
+        let mut out = Vec::new();
+        build_annex_b_access_unit(MediaCodec::Hevc, &hevc_nalus, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                0, 0, 0, 1, 0x40, 0x01, 0x11, // VPS
+                0, 0, 0, 1, 0x42, 0x01, 0x22, // SPS
+                0, 0, 0, 1, 0x44, 0x01, 0xcc, // PPS
+                0, 0, 0, 1, 0x26, 0x01, 0xaa, // IDR
+            ]
+        );
+
+        // H.264 NAL types: IDR=5 (0x65), PPS=8 (0x68), SPS=7 (0x67)
+        let h264_nalus = vec![vec![0x65, 0xbb], vec![0x68, 0xee], vec![0x67, 0xdd]];
+        build_annex_b_access_unit(MediaCodec::H264, &h264_nalus, &mut out);
+        assert_eq!(
+            out,
+            vec![
+                0, 0, 0, 1, 0x67, 0xdd, // SPS
+                0, 0, 0, 1, 0x68, 0xee, // PPS
+                0, 0, 0, 1, 0x65, 0xbb, // IDR
+            ]
+        );
+    }
 }

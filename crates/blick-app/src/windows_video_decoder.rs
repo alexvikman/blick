@@ -1,32 +1,104 @@
-//! Hardware-accelerated Windows Media Foundation H.264 decoder (`CLSID_CMSH264DecoderMFT`)
-//! decoding High Performance SRTP video frames into NV12 and converting to BGRA8888.
+//! Hardware-accelerated Windows Media Foundation H.264 (`CLSID_CMSH264DecoderMFT`) and
+//! optional HEVC/H.265 (`MFTEnumEx` -> `MFVideoFormat_HEVC`) decoder decoding High Performance
+//! SRTP video frames into NV12 and converting to BGRA8888.
 
 #![allow(unsafe_code)]
 
 use std::mem::ManuallyDrop;
 
 use blick_rfb::{EncodedVideoFrame, MediaCodec};
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVLowLatencyMode, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
-    MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFVideoFormat_H264, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    CODECAPI_AVLowLatencyMode, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
+    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
+    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
+    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive,
 };
 use windows::Win32::System::Com::{
-    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+    CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::core::GUID;
+
+use crate::media_worker::build_annex_b_access_unit;
 
 /// Built-in Windows Microsoft H.264 Video Decoder MFT (`{62CE7E72-4C71-4D20-B15D-452831A87D9D}`).
 const CLSID_CMS_H264_DECODER_MFT: GUID =
     GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
 
-/// Stateful Media Foundation H.264 decoder for Windows High Performance remote sessions.
+/// Probe Windows Media Foundation via `MFTEnumEx` for a synchronous HEVC (H.265) video decoder MFT.
+pub fn probe_hevc_mft_available() -> bool {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+            return false;
+        }
+        let available = activate_hevc_mft().is_ok();
+        let _ = MFShutdown();
+        info!(
+            hevc_mft_available = available,
+            "Probed Windows Media Foundation HEVC decoder availability"
+        );
+        available
+    }
+}
+
+unsafe fn activate_hevc_mft() -> Result<IMFTransform, String> {
+    let input_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    let flags = MFT_ENUM_FLAG(
+        MFT_ENUM_FLAG_SYNCMFT.0 | MFT_ENUM_FLAG_LOCALMFT.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+    );
+    let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count: u32 = 0;
+
+    unsafe {
+        MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            flags,
+            Some(&input_info),
+            None,
+            &mut activates_ptr,
+            &mut count,
+        )
+        .map_err(|e| format!("MFTEnumEx(HEVC) failed: {e}"))?;
+    }
+
+    if activates_ptr.is_null() || count == 0 {
+        return Err("No synchronous Windows HEVC decoder MFT installed".to_string());
+    }
+
+    let mut activated: Result<IMFTransform, String> =
+        Err("Failed to activate enumerated HEVC decoder MFT".to_string());
+    unsafe {
+        let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+        for slot in slice.iter_mut() {
+            if activated.is_err()
+                && let Some(act) = slot.as_ref()
+            {
+                match act.ActivateObject::<IMFTransform>() {
+                    Ok(t) => activated = Ok(t),
+                    Err(e) => activated = Err(format!("HEVC MFT ActivateObject failed: {e}")),
+                }
+            }
+            // Drop each COM pointer before freeing the CoTaskMem array.
+            let _ = slot.take();
+        }
+        CoTaskMemFree(Some(activates_ptr.cast()));
+    }
+    activated
+}
+
+/// Stateful Media Foundation H.264 / HEVC decoder for Windows High Performance remote sessions.
 pub struct WindowsVideoDecoder {
+    codec: MediaCodec,
     transform: IMFTransform,
     mf_started: bool,
     width: u32,
@@ -38,24 +110,25 @@ pub struct WindowsVideoDecoder {
 }
 
 impl WindowsVideoDecoder {
-    pub fn new(initial_width: u32, initial_height: u32) -> Result<Self, String> {
+    pub fn new(codec: MediaCodec, initial_width: u32, initial_height: u32) -> Result<Self, String> {
         unsafe {
             // COM may already be initialized as STA by GPUI; RPC_E_CHANGED_MODE is fine.
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
                 .map_err(|e| format!("MFStartup failed: {e}"))?;
 
-            let transform: IMFTransform = match CoCreateInstance(
-                &CLSID_CMS_H264_DECODER_MFT,
-                None,
-                CLSCTX_INPROC_SERVER,
-            ) {
-                Ok(t) => t,
-                Err(e) => {
-                    let _ = MFShutdown();
-                    return Err(format!("Failed to create H.264 MFT: {e}"));
-                }
-            };
+            let transform: IMFTransform = match codec {
+                MediaCodec::H264 => CoCreateInstance(
+                    &CLSID_CMS_H264_DECODER_MFT,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                )
+                .map_err(|e| format!("Failed to create H.264 MFT: {e}")),
+                MediaCodec::Hevc => activate_hevc_mft(),
+            }
+            .inspect_err(|_| {
+                let _ = MFShutdown();
+            })?;
 
             if let Ok(attrs) = transform.GetAttributes() {
                 let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
@@ -63,6 +136,10 @@ impl WindowsVideoDecoder {
 
             let w = initial_width.max(64);
             let h = initial_height.max(64);
+            let subtype = match codec {
+                MediaCodec::H264 => MFVideoFormat_H264,
+                MediaCodec::Hevc => MFVideoFormat_HEVC,
+            };
 
             let input_type = MFCreateMediaType().map_err(|e| {
                 let _ = MFShutdown();
@@ -72,8 +149,8 @@ impl WindowsVideoDecoder {
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| format!("SetGUID major failed: {e}"))?;
             input_type
-                .SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
-                .map_err(|e| format!("SetGUID H264 failed: {e}"))?;
+                .SetGUID(&MF_MT_SUBTYPE, &subtype)
+                .map_err(|e| format!("SetGUID video subtype failed: {e}"))?;
             input_type
                 .SetUINT64(&MF_MT_FRAME_SIZE, ((u64::from(w)) << 32) | u64::from(h))
                 .map_err(|e| format!("SetUINT64 frame size failed: {e}"))?;
@@ -82,9 +159,10 @@ impl WindowsVideoDecoder {
                 .map_err(|e| format!("SetUINT32 interlace failed: {e}"))?;
             transform
                 .SetInputType(0, &input_type, 0)
-                .map_err(|e| format!("MFT SetInputType failed: {e}"))?;
+                .map_err(|e| format!("MFT SetInputType({codec:?}) failed: {e}"))?;
 
             let mut decoder = Self {
+                codec,
                 transform,
                 mf_started: true,
                 width: w,
@@ -101,9 +179,16 @@ impl WindowsVideoDecoder {
             let _ = decoder
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
-            debug!(w, h, "Windows Media Foundation H.264 decoder initialized");
+            debug!(
+                ?codec,
+                w, h, "Windows Media Foundation video decoder initialized"
+            );
             Ok(decoder)
         }
+    }
+
+    pub fn codec(&self) -> MediaCodec {
+        self.codec
     }
 
     fn select_nv12_output(&mut self) -> Result<(), String> {
@@ -120,7 +205,9 @@ impl WindowsVideoDecoder {
                     break;
                 }
             }
-            let out_type = chosen.ok_or_else(|| "H.264 MFT does not expose NV12 output".to_string())?;
+            let out_type = chosen.ok_or_else(|| {
+                format!("{:?} MFT does not expose NV12 output", self.codec)
+            })?;
             self.transform
                 .SetOutputType(0, &out_type, 0)
                 .map_err(|e| format!("MFT SetOutputType(NV12) failed: {e}"))?;
@@ -156,25 +243,17 @@ impl WindowsVideoDecoder {
         }
     }
 
-    /// Decode an H.264 access unit and write BGRA8888 pixels into `bgra_out`, returning `(w, h)`.
+    /// Decode an H.264 or HEVC access unit and write BGRA8888 pixels into `bgra_out`, returning `(w, h)`.
     pub fn decode(
         &mut self,
         frame: &EncodedVideoFrame,
         bgra_out: &mut Vec<u8>,
     ) -> Option<(u32, u32)> {
-        if frame.codec != MediaCodec::H264 || frame.nalus.is_empty() {
+        if frame.codec != self.codec || frame.nalus.is_empty() {
             return None;
         }
 
-        // Assemble Annex-B byte stream (0x00 0x00 0x00 0x01 prefix before every NALU).
-        self.annex_b.clear();
-        for nal in &frame.nalus {
-            if nal.is_empty() {
-                continue;
-            }
-            self.annex_b.extend_from_slice(&[0, 0, 0, 1]);
-            self.annex_b.extend_from_slice(nal);
-        }
+        build_annex_b_access_unit(frame.codec, &frame.nalus, &mut self.annex_b);
         if self.annex_b.is_empty() {
             return None;
         }
@@ -190,7 +269,7 @@ impl WindowsVideoDecoder {
             let in_sample = MFCreateSample().ok()?;
             in_sample.AddBuffer(&in_buf).ok()?;
             if let Err(err) = self.transform.ProcessInput(0, &in_sample, 0) {
-                debug!(error = %err, "H.264 MFT ProcessInput error");
+                debug!(codec = ?self.codec, error = %err, "MFT ProcessInput error");
                 return None;
             }
 
@@ -249,7 +328,7 @@ impl WindowsVideoDecoder {
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
                         if let Err(err) = self.select_nv12_output() {
-                            warn!(error = %err, "Failed to renegotiate NV12 output after stream change");
+                            warn!(codec = ?self.codec, error = %err, "Failed to renegotiate NV12 output after stream change");
                             break;
                         }
                     }
@@ -257,7 +336,7 @@ impl WindowsVideoDecoder {
                         break;
                     }
                     Err(e) => {
-                        debug!(error = %e, "H.264 MFT ProcessOutput error");
+                        debug!(codec = ?self.codec, error = %e, "MFT ProcessOutput error");
                         break;
                     }
                 }
