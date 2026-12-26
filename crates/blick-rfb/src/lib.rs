@@ -25,6 +25,7 @@ use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
 pub use apple_media::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
+pub use apple_proto::{ClipboardContent, ClipboardImageFormat};
 pub use framebuffer::{
     DirtyRect, DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE,
 };
@@ -172,6 +173,7 @@ pub enum RfbCommand {
         down: bool,
     },
     Clipboard(String),
+    ClipboardImagePng(Vec<u8>),
     RequestFullRefresh,
     SetQuality(QualityProfile),
     SetObserveOnly(bool),
@@ -231,6 +233,7 @@ pub enum RfbEvent {
     ScreensChanged(Vec<RemoteScreen>),
     FrameUpdated,
     ClipboardText(String),
+    ClipboardImagePng(Vec<u8>),
     Bell,
     Stats(SessionStats),
     MediaStreamActive {
@@ -459,6 +462,11 @@ impl RfbSession {
     /// Send UTF-8/Latin-1 clipboard text to the remote Mac.
     pub fn send_clipboard(&self, text: String) {
         let _ = self.cmd_tx.send(RfbCommand::Clipboard(text));
+    }
+
+    /// Send a PNG image to the remote Mac over Apple `0x1f` `PasteboardData`.
+    pub fn send_clipboard_image_png(&self, png: Vec<u8>) {
+        let _ = self.cmd_tx.send(RfbCommand::ClipboardImagePng(png));
     }
 
     /// Request a full non-incremental framebuffer refresh.

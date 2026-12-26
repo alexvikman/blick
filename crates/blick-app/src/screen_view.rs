@@ -8,18 +8,18 @@ use std::time::{Duration, Instant};
 
 use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
-    ConnectionConfig, MediaCodec, ModifierState, QualityProfile, RemoteScreen, RfbEvent,
-    RfbSession, SessionStats, gpui_key_to_keysym_for_mode, x11,
+    ClipboardImageFormat, ConnectionConfig, MediaCodec, ModifierState, QualityProfile,
+    RemoteScreen, RfbEvent, RfbSession, SessionStats, gpui_key_to_keysym_for_mode, x11,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
 #[cfg(not(target_os = "macos"))]
 use gpui::{Corners, RenderImage};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, KeyDownEvent, KeyUpEvent,
-    LayoutId, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, Task, Window, div, fill, point,
-    prelude::*, px, relative, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity,
+    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Image,
+    ImageFormat, KeyDownEvent, KeyUpEvent, LayoutId, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
+    SharedString, Style, Task, Window, div, fill, point, prelude::*, px, relative, size,
 };
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
@@ -69,6 +69,33 @@ pub struct SessionToolbarSnapshot {
     pub high_performance_active: bool,
     pub audio_muted: bool,
     pub session_menu_open: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ClipboardFingerprint {
+    Text(u64),
+    Image(u64),
+}
+
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn gpui_image_format_to_rfb(fmt: ImageFormat) -> Option<ClipboardImageFormat> {
+    match fmt {
+        ImageFormat::Png => Some(ClipboardImageFormat::Png),
+        ImageFormat::Jpeg => Some(ClipboardImageFormat::Jpeg),
+        ImageFormat::Tiff => Some(ClipboardImageFormat::Tiff),
+        ImageFormat::Bmp => Some(ClipboardImageFormat::Bmp),
+        ImageFormat::Gif => Some(ClipboardImageFormat::Gif),
+        ImageFormat::Webp => Some(ClipboardImageFormat::Webp),
+        _ => None,
+    }
 }
 
 /// Active remote Mac screen session view.
@@ -137,7 +164,8 @@ pub struct ScreenView {
     /// always release the matching keysym (preventing stuck keys on Shift release or macOS
     /// withheld keyup during Command chords).
     pressed_keys: HashMap<String, u32>,
-    last_remote_clipboard: Option<String>,
+    last_synced_clipboard: Option<ClipboardFingerprint>,
+    last_sent_png_fp: Option<u64>,
     macos_hotkey_owner_id: u64,
     win_hook_owner_id: u64,
     win_hook_tx: tokio::sync::mpsc::UnboundedSender<bool>,
@@ -206,15 +234,21 @@ impl ScreenView {
         });
         _blur_sub.detach();
 
-        let _focus_sub = cx.on_focus(&focus_handle, window, |this, window, _cx| {
+        let _focus_sub = cx.on_focus(&focus_handle, window, |this, window, cx| {
             this.sync_system_key_capture(window);
+            if this.sync_clipboard && !this.observe_only {
+                this.sync_local_clipboard_to_remote(cx, false);
+            }
         });
         _focus_sub.detach();
 
-        // Keep OS-level hotkey capture & remote modifiers in sync across Alt+Tab / Cmd+Tab.
-        let _win_act_sub = cx.observe_window_activation(window, |this, window, _cx| {
+        // Keep OS-level hotkey capture, clipboard, & remote modifiers in sync across Alt+Tab / Cmd+Tab.
+        let _win_act_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.sync_system_key_capture(window);
+                if this.sync_clipboard && !this.observe_only {
+                    this.sync_local_clipboard_to_remote(cx, false);
+                }
             } else {
                 crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
                 crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
@@ -304,7 +338,8 @@ impl ScreenView {
             last_local_modifiers: ModifierState::default(),
             remote_modifiers: ModifierState::default(),
             pressed_keys: HashMap::new(),
-            last_remote_clipboard: None,
+            last_synced_clipboard: None,
+            last_sent_png_fp: None,
             macos_hotkey_owner_id,
             win_hook_owner_id,
             win_hook_tx,
@@ -863,9 +898,24 @@ impl ScreenView {
                 cx.notify();
             }
             RfbEvent::ClipboardText(text) => {
-                if self.sync_clipboard && self.last_remote_clipboard.as_deref() != Some(&text) {
-                    self.last_remote_clipboard = Some(text.clone());
+                let fp = ClipboardFingerprint::Text(fnv1a_64(text.as_bytes()));
+                if self.sync_clipboard && self.last_synced_clipboard != Some(fp) {
+                    self.last_synced_clipboard = Some(fp);
+                    self.last_sent_png_fp = None;
                     cx.write_to_clipboard(ClipboardItem::new_string(text));
+                }
+            }
+            RfbEvent::ClipboardImagePng(png) => {
+                let png_hash = fnv1a_64(&png);
+                let fp = ClipboardFingerprint::Image(png_hash);
+                if self.sync_clipboard
+                    && self.last_synced_clipboard != Some(fp)
+                    && self.last_sent_png_fp != Some(png_hash)
+                {
+                    self.last_synced_clipboard = Some(fp);
+                    self.last_sent_png_fp = Some(png_hash);
+                    let img = Image::from_bytes(ImageFormat::Png, png);
+                    cx.write_to_clipboard(ClipboardItem::new_image(&img));
                 }
             }
             RfbEvent::Bell => {}
@@ -918,13 +968,58 @@ impl ScreenView {
         }
     }
 
-    fn sync_local_clipboard_to_remote(&mut self, cx: &mut App) {
-        if let Some(ref session) = self.session
-            && let Some(item) = cx.read_from_clipboard()
-            && let Some(text) = item.text()
+    fn sync_local_clipboard_to_remote(&mut self, cx: &mut App, force: bool) {
+        let Some(ref session) = self.session else {
+            return;
+        };
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+
+        let mut has_paths = false;
+        let mut image_entry: Option<&Image> = None;
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::ExternalPaths(_) => has_paths = true,
+                ClipboardEntry::Image(img) if image_entry.is_none() => image_entry = Some(img),
+                _ => {}
+            }
+        }
+
+        if !has_paths
+            && let Some(img) = image_entry
+            && self.apple_889
+            && let Some(rfb_fmt) = gpui_image_format_to_rfb(img.format)
         {
-            self.last_remote_clipboard = Some(text.clone());
-            session.send_clipboard(text);
+            let raw_fp = fnv1a_64(img.bytes());
+            let raw_key = ClipboardFingerprint::Image(raw_fp);
+            if !force
+                && (self.last_synced_clipboard == Some(raw_key)
+                    || self.last_sent_png_fp == Some(raw_fp))
+            {
+                return;
+            }
+            if let Some(png) = blick_rfb::apple_proto::transcode_image_to_png(img.bytes(), rfb_fmt)
+            {
+                let png_fp = fnv1a_64(&png);
+                if !force && self.last_sent_png_fp == Some(png_fp) {
+                    self.last_synced_clipboard = Some(raw_key);
+                    return;
+                }
+                self.last_synced_clipboard = Some(raw_key);
+                self.last_sent_png_fp = Some(png_fp);
+                session.send_clipboard_image_png(png);
+                return;
+            }
+        }
+
+        if let Some(text) = item.text() {
+            let fp = ClipboardFingerprint::Text(fnv1a_64(text.as_bytes()));
+            if force || self.last_synced_clipboard != Some(fp) {
+                self.last_synced_clipboard = Some(fp);
+                self.last_sent_png_fp = None;
+                session.send_clipboard(text);
+            }
         }
     }
 
@@ -1215,7 +1310,7 @@ impl ScreenView {
             effective_platform && key == "v"
         };
         if self.sync_clipboard && is_paste {
-            self.sync_local_clipboard_to_remote(cx);
+            self.sync_local_clipboard_to_remote(cx, false);
         }
 
         // On Windows international layouts (e.g. Swedish), AltGr reports `Ctrl+Alt` while producing
@@ -1883,7 +1978,7 @@ impl ScreenView {
                                         false,
                                         theme,
                                         cx.listener(|this, _, _, cx| {
-                                            this.sync_local_clipboard_to_remote(cx);
+                                            this.sync_local_clipboard_to_remote(cx, true);
                                             this.special_keys_open = false;
                                             cx.emit(ScreenViewEvent::ToolbarStateChanged);
                                             cx.notify();

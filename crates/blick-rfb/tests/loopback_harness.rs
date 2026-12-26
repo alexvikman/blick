@@ -263,10 +263,19 @@ async fn read_one_client_msg(
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
         }
-        cli_msg::AUTO_PASTEBOARD => {
+        cli_msg::AUTO_PASTEBOARD | cli_msg::PASTEBOARD_FETCH => {
             let mut b = vec![0u8; 7];
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
+        }
+        cli_msg::PASTEBOARD_DATA => {
+            let mut hdr = vec![0u8; 15];
+            reader.read_exact(&mut hdr).await.unwrap();
+            let comp_len = u32::from_be_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]) as usize;
+            let mut comp = vec![0u8; comp_len];
+            reader.read_exact(&mut comp).await.unwrap();
+            hdr.extend_from_slice(&comp);
+            (kind, hdr)
         }
         cli_msg::SET_DISPLAY_CONFIGURATION | MSG_MEDIA_STREAM_CONFIG => {
             let _pad = reader.read_u8().await.unwrap();
@@ -580,4 +589,99 @@ async fn loopback_udp_srtp_video_and_srtcp_feedback_roundtrip() {
     assert!(srv_srtcp_rx.authenticate(&buf[..rn1]).is_ok());
     let rn2 = srv_sock.recv(&mut buf).await.unwrap();
     assert!(srv_srtcp_rx.authenticate(&buf[..rn2]).is_ok());
+}
+
+#[tokio::test]
+async fn loopback_889_two_way_png_clipboard_roundtrip() {
+    use blick_rfb::apple_proto::{
+        ClipboardContent, build_pasteboard_content, parse_pasteboard_content, srv_msg,
+    };
+
+    const ONE_BY_ONE_PNG: &[u8] = &[
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+        0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78,
+        0x9c, 0x63, 0x60, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89,
+        0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60,
+        0x82,
+    ];
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        // Drain initial setup messages (SetPixelFormat, SetEncodings, AutoFBUpdate, FBUReq).
+        for _ in 0..4 {
+            let _ = read_one_client_msg(&mut reader).await;
+        }
+
+        // Notify client that the remote Mac pasteboard changed (MiscStatus cmd = 2).
+        let misc_status = [srv_msg::MISC_STATUS, 0, 0, 0, 0, 0, 0, 2];
+        writer.write_all(&misc_status).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // Wait for client's PASTEBOARD_FETCH (0x0b), then send an encrypted 0x1f PNG archive.
+        let mut saw_fetch = false;
+        for _ in 0..6 {
+            let (kind, _) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::PASTEBOARD_FETCH {
+                saw_fetch = true;
+                break;
+            }
+        }
+        assert!(saw_fetch, "client must send 0x0b PASTEBOARD_FETCH on MiscStatus(2)");
+
+        let srv_msg_bytes =
+            build_pasteboard_content(1, &ClipboardContent::ImagePng(ONE_BY_ONE_PNG.to_vec()))
+                .unwrap();
+        writer.write_all(&srv_msg_bytes).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // Wait for client's outbound 0x1f PNG archive and verify exact bytes.
+        let mut received_png = None;
+        for _ in 0..8 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::PASTEBOARD_DATA {
+                let uncomp = u32::from_be_bytes([body[7], body[8], body[9], body[10]]);
+                if let Some(ClipboardContent::ImagePng(png)) =
+                    parse_pasteboard_content(uncomp, &body[15..])
+                {
+                    received_png = Some(png);
+                    break;
+                }
+            }
+        }
+        assert_eq!(received_png.as_deref(), Some(ONE_BY_ONE_PNG));
+    });
+
+    let cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    let (session, mut rx) = RfbSession::connect(cfg);
+
+    let mut got_remote_png = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !got_remote_png {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::ClipboardImagePng(png) => {
+                    assert_eq!(png, ONE_BY_ONE_PNG);
+                    got_remote_png = true;
+                    // Echo the PNG back to the server over encrypted 0x1f.
+                    session.send_clipboard_image_png(png);
+                }
+                RfbEvent::Error(e) => panic!("unexpected error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_remote_png, "client must emit RfbEvent::ClipboardImagePng");
+    server.await.unwrap();
+    session.disconnect();
 }

@@ -182,30 +182,98 @@ pub fn pasteboard_fetch(request_id: u32) -> [u8; 8] {
 }
 
 const UTF8_FLAVOR: &[u8] = b"public.utf8-plain-text";
+const PNG_FLAVOR: &[u8] = b"public.png";
+const TIFF_FLAVOR: &[u8] = b"public.tiff";
+const JPEG_FLAVOR: &[u8] = b"public.jpeg";
+const FILE_URL_FLAVOR: &[u8] = b"public.file-url";
+const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum raw or encoded image size synced across Apple `0x1f` pasteboard messages.
+pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_PASTEBOARD_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
 
-/// Pack UTF-8 text into a zlib-compressed Apple `0x1f` pasteboard message.
-pub fn build_pasteboard_text(session_id: u32, text: &str) -> Result<Vec<u8>, RfbError> {
-    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
-        return Err(RfbError::Protocol("clipboard text exceeds 2 MiB limit".to_string()));
+/// Clipboard payload exchanged over Apple `RFB 003.889` (`0x1f` `PasteboardData`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ClipboardContent {
+    Text(String),
+    /// PNG-encoded image bytes (universal interchange format across macOS & Windows).
+    ImagePng(Vec<u8>),
+}
+
+/// Raster image formats supported for clipboard-to-PNG transcoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardImageFormat {
+    Png,
+    Jpeg,
+    Tiff,
+    Bmp,
+    Gif,
+    Webp,
+}
+
+fn is_valid_png(bytes: &[u8]) -> bool {
+    bytes.len() >= PNG_SIGNATURE.len() && &bytes[..PNG_SIGNATURE.len()] == PNG_SIGNATURE
+}
+
+/// Transcode a raster clipboard image (`PNG`, `JPEG`, `TIFF`, `BMP`, `GIF`, `WebP`) into
+/// standard PNG bytes suitable for Apple `0x1f` (`public.png`) and cross-platform paste.
+///
+/// Valid PNG inputs are returned verbatim without re-encoding.
+pub fn transcode_image_to_png(bytes: &[u8], format: ClipboardImageFormat) -> Option<Vec<u8>> {
+    if bytes.is_empty() || bytes.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
     }
-    let archive = if text.is_empty() {
-        0u32.to_be_bytes().to_vec()
-    } else {
-        let bytes = text.as_bytes();
-        let mut out = Vec::with_capacity(24 + UTF8_FLAVOR.len() + bytes.len());
-        out.extend_from_slice(&1u32.to_be_bytes()); // flavor_count
-        out.extend_from_slice(&(UTF8_FLAVOR.len() as u32).to_be_bytes());
-        out.extend_from_slice(UTF8_FLAVOR);
-        out.extend_from_slice(&0u32.to_be_bytes()); // reserved
-        out.extend_from_slice(&0u32.to_be_bytes()); // tag_count
-        out.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-        out.extend_from_slice(bytes);
-        out
+    if format == ClipboardImageFormat::Png && is_valid_png(bytes) {
+        return Some(bytes.to_vec());
+    }
+    let img_fmt = match format {
+        ClipboardImageFormat::Png => image::ImageFormat::Png,
+        ClipboardImageFormat::Jpeg => image::ImageFormat::Jpeg,
+        ClipboardImageFormat::Tiff => image::ImageFormat::Tiff,
+        ClipboardImageFormat::Bmp => image::ImageFormat::Bmp,
+        ClipboardImageFormat::Gif => image::ImageFormat::Gif,
+        ClipboardImageFormat::Webp => image::ImageFormat::WebP,
     };
+    let decoded = image::load_from_memory_with_format(bytes, img_fmt).ok()?;
+    if decoded.width() == 0
+        || decoded.height() == 0
+        || decoded.width() > MAX_CLIPBOARD_IMAGE_DIM
+        || decoded.height() > MAX_CLIPBOARD_IMAGE_DIM
+    {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() / 2).clamp(1024, 512 * 1024));
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut out,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::Adaptive,
+    );
+    decoded.write_with_encoder(encoder).ok()?;
+    if out.is_empty() || out.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+        return None;
+    }
+    Some(out)
+}
 
-    let mut comp = Compress::new(Compression::best(), true);
+fn build_single_flavor_archive(flavor: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(24 + flavor.len() + data.len());
+    out.extend_from_slice(&1u32.to_be_bytes()); // flavor_count
+    out.extend_from_slice(&(flavor.len() as u32).to_be_bytes());
+    out.extend_from_slice(flavor);
+    out.extend_from_slice(&0u32.to_be_bytes()); // reserved
+    out.extend_from_slice(&0u32.to_be_bytes()); // tag_count
+    out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+    out.extend_from_slice(data);
+    out
+}
+
+fn pack_pasteboard_archive(
+    session_id: u32,
+    archive: &[u8],
+    level: Compression,
+) -> Result<Vec<u8>, RfbError> {
+    let mut comp = Compress::new(level, true);
     let mut compressed = Vec::with_capacity(archive.len().min(64 * 1024) + 64);
     let mut chunk = [0u8; 8192];
     let mut in_pos = 0usize;
@@ -238,9 +306,57 @@ pub fn build_pasteboard_text(session_id: u32, text: &str) -> Result<Vec<u8>, Rfb
     Ok(msg)
 }
 
-/// Inflate an inbound Apple `0x1f` pasteboard archive and extract the first
-/// `public.utf8-plain-text` flavor, if present.
-pub fn parse_pasteboard_text(declared_uncompressed: u32, compressed: &[u8]) -> Option<String> {
+/// Pack UTF-8 text or a PNG image into a zlib-compressed Apple `0x1f` pasteboard message.
+pub fn build_pasteboard_content(
+    session_id: u32,
+    content: &ClipboardContent,
+) -> Result<Vec<u8>, RfbError> {
+    match content {
+        ClipboardContent::Text(text) => build_pasteboard_text(session_id, text),
+        ClipboardContent::ImagePng(png) => {
+            if png.is_empty() || !is_valid_png(png) {
+                return Err(RfbError::Protocol(
+                    "clipboard image is not a valid PNG".to_string(),
+                ));
+            }
+            if png.len() > MAX_CLIPBOARD_IMAGE_BYTES {
+                return Err(RfbError::Protocol(
+                    "clipboard image exceeds 20 MiB limit".to_string(),
+                ));
+            }
+            let archive = build_single_flavor_archive(PNG_FLAVOR, png);
+            // PNG data is already deflate-compressed; fast zlib framing avoids wasting CPU.
+            pack_pasteboard_archive(session_id, &archive, Compression::fast())
+        }
+    }
+}
+
+/// Pack UTF-8 text into a zlib-compressed Apple `0x1f` pasteboard message.
+pub fn build_pasteboard_text(session_id: u32, text: &str) -> Result<Vec<u8>, RfbError> {
+    if text.len() > MAX_CLIPBOARD_TEXT_BYTES {
+        return Err(RfbError::Protocol(
+            "clipboard text exceeds 2 MiB limit".to_string(),
+        ));
+    }
+    let archive = if text.is_empty() {
+        0u32.to_be_bytes().to_vec()
+    } else {
+        build_single_flavor_archive(UTF8_FLAVOR, text.as_bytes())
+    };
+    let level = if archive.len() > 64 * 1024 {
+        Compression::fast()
+    } else {
+        Compression::best()
+    };
+    pack_pasteboard_archive(session_id, &archive, level)
+}
+
+/// Inflate an inbound Apple `0x1f` pasteboard archive and extract the richest supported payload
+/// (raster image as PNG when no `public.file-url` is present, otherwise `public.utf8-plain-text`).
+pub fn parse_pasteboard_content(
+    declared_uncompressed: u32,
+    compressed: &[u8],
+) -> Option<ClipboardContent> {
     let cap = (declared_uncompressed as usize).min(MAX_PASTEBOARD_ARCHIVE_BYTES);
     if cap == 0 {
         return None;
@@ -277,6 +393,12 @@ pub fn parse_pasteboard_text(declared_uncompressed: u32, compressed: &[u8]) -> O
         Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
     };
 
+    let mut has_file_url = false;
+    let mut png_bytes: Option<&[u8]> = None;
+    let mut jpeg_bytes: Option<&[u8]> = None;
+    let mut tiff_bytes: Option<&[u8]> = None;
+    let mut text_bytes: Option<&[u8]> = None;
+
     while idx < raw.len() {
         let flavor_count = read_u32(&raw, &mut idx)? as usize;
         for _ in 0..flavor_count {
@@ -297,12 +419,68 @@ pub fn parse_pasteboard_text(declared_uncompressed: u32, compressed: &[u8]) -> O
             let data_len = read_u32(&raw, &mut idx)? as usize;
             let data = raw.get(idx..idx + data_len)?;
             idx += data_len;
-            if name == UTF8_FLAVOR && data_len <= MAX_CLIPBOARD_TEXT_BYTES {
-                return String::from_utf8(data.to_vec()).ok();
+
+            if name == FILE_URL_FLAVOR {
+                has_file_url = true;
+            } else if name == PNG_FLAVOR
+                && png_bytes.is_none()
+                && !data.is_empty()
+                && data_len <= MAX_CLIPBOARD_IMAGE_BYTES
+            {
+                png_bytes = Some(data);
+            } else if name == JPEG_FLAVOR
+                && jpeg_bytes.is_none()
+                && !data.is_empty()
+                && data_len <= MAX_CLIPBOARD_IMAGE_BYTES
+            {
+                jpeg_bytes = Some(data);
+            } else if name == TIFF_FLAVOR
+                && tiff_bytes.is_none()
+                && !data.is_empty()
+                && data_len <= MAX_CLIPBOARD_IMAGE_BYTES
+            {
+                tiff_bytes = Some(data);
+            } else if name == UTF8_FLAVOR
+                && text_bytes.is_none()
+                && data_len <= MAX_CLIPBOARD_TEXT_BYTES
+            {
+                text_bytes = Some(data);
             }
         }
     }
-    None
+
+    // When Finder copies a file it includes a small icon image alongside `public.file-url`
+    // and the filename text. Skip icon images in that case so pasting keeps the text.
+    if !has_file_url {
+        if let Some(png) = png_bytes
+            && let Some(valid) = transcode_image_to_png(png, ClipboardImageFormat::Png)
+        {
+            return Some(ClipboardContent::ImagePng(valid));
+        }
+        if let Some(jpeg) = jpeg_bytes
+            && let Some(valid) = transcode_image_to_png(jpeg, ClipboardImageFormat::Jpeg)
+        {
+            return Some(ClipboardContent::ImagePng(valid));
+        }
+        if let Some(tiff) = tiff_bytes
+            && let Some(valid) = transcode_image_to_png(tiff, ClipboardImageFormat::Tiff)
+        {
+            return Some(ClipboardContent::ImagePng(valid));
+        }
+    }
+
+    text_bytes
+        .and_then(|b| String::from_utf8(b.to_vec()).ok())
+        .map(ClipboardContent::Text)
+}
+
+/// Inflate an inbound Apple `0x1f` pasteboard archive and extract the first
+/// `public.utf8-plain-text` flavor, if present.
+pub fn parse_pasteboard_text(declared_uncompressed: u32, compressed: &[u8]) -> Option<String> {
+    match parse_pasteboard_content(declared_uncompressed, compressed) {
+        Some(ClipboardContent::Text(s)) => Some(s),
+        _ => None,
+    }
 }
 
 /// Parsed fields of Apple's extended `ServerInit` name block (requested via ClientInit `0x81`).
@@ -712,6 +890,96 @@ mod tests {
         assert_eq!(msg.len(), 16 + comp);
         let decoded = parse_pasteboard_text(uncomp, &msg[16..]).unwrap();
         assert_eq!(decoded, "Hej från Blick 🚀");
+    }
+
+    fn sample_encoded_image(fmt: image::ImageFormat) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(4, 4, |x, y| {
+            image::Rgba([(x * 60) as u8, (y * 60) as u8, 200, 255])
+        });
+        let dyn_img = if matches!(fmt, image::ImageFormat::Jpeg) {
+            image::DynamicImage::ImageRgb8(image::DynamicImage::ImageRgba8(img).to_rgb8())
+        } else {
+            image::DynamicImage::ImageRgba8(img)
+        };
+        let mut buf = Vec::new();
+        dyn_img
+            .write_to(&mut std::io::Cursor::new(&mut buf), fmt)
+            .unwrap();
+        buf
+    }
+
+    fn build_multi_flavor_pasteboard(flavors: &[(&[u8], &[u8])]) -> (u32, Vec<u8>) {
+        let mut archive = Vec::new();
+        archive.extend_from_slice(&(flavors.len() as u32).to_be_bytes());
+        for (name, data) in flavors {
+            archive.extend_from_slice(&(name.len() as u32).to_be_bytes());
+            archive.extend_from_slice(name);
+            archive.extend_from_slice(&0u32.to_be_bytes());
+            archive.extend_from_slice(&0u32.to_be_bytes());
+            archive.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            archive.extend_from_slice(data);
+        }
+        let msg = pack_pasteboard_archive(1, &archive, Compression::fast()).unwrap();
+        let uncomp = u32::from_be_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        (uncomp, msg[16..].to_vec())
+    }
+
+    #[test]
+    fn pasteboard_png_roundtrips_without_reencoding() {
+        let png = sample_encoded_image(image::ImageFormat::Png);
+        let msg = build_pasteboard_content(3, &ClipboardContent::ImagePng(png.clone())).unwrap();
+        assert_eq!(msg[0], cli_msg::PASTEBOARD_DATA);
+        let uncomp = u32::from_be_bytes([msg[8], msg[9], msg[10], msg[11]]);
+        let decoded = parse_pasteboard_content(uncomp, &msg[16..]).unwrap();
+        assert_eq!(decoded, ClipboardContent::ImagePng(png));
+    }
+
+    #[test]
+    fn pasteboard_tiff_jpeg_and_bmp_transcode_to_valid_png() {
+        let tiff = sample_encoded_image(image::ImageFormat::Tiff);
+        let (uncomp, comp) = build_multi_flavor_pasteboard(&[(TIFF_FLAVOR, &tiff)]);
+        match parse_pasteboard_content(uncomp, &comp) {
+            Some(ClipboardContent::ImagePng(png)) => {
+                assert!(is_valid_png(&png));
+                let decoded = image::load_from_memory_with_format(&png, image::ImageFormat::Png)
+                    .unwrap();
+                assert_eq!((decoded.width(), decoded.height()), (4, 4));
+            }
+            other => panic!("expected ImagePng from TIFF, got {other:?}"),
+        }
+
+        let jpeg = sample_encoded_image(image::ImageFormat::Jpeg);
+        let (uncomp, comp) = build_multi_flavor_pasteboard(&[(JPEG_FLAVOR, &jpeg)]);
+        assert!(matches!(
+            parse_pasteboard_content(uncomp, &comp),
+            Some(ClipboardContent::ImagePng(ref p)) if is_valid_png(p)
+        ));
+
+        let bmp = sample_encoded_image(image::ImageFormat::Bmp);
+        let png = transcode_image_to_png(&bmp, ClipboardImageFormat::Bmp).unwrap();
+        assert!(is_valid_png(&png));
+    }
+
+    #[test]
+    fn pasteboard_finder_file_url_prefers_text_over_icon_image() {
+        let tiff = sample_encoded_image(image::ImageFormat::Tiff);
+        let (uncomp, comp) = build_multi_flavor_pasteboard(&[
+            (FILE_URL_FLAVOR, b"file:///Users/alex/report.pdf"),
+            (TIFF_FLAVOR, &tiff),
+            (UTF8_FLAVOR, b"report.pdf"),
+        ]);
+        assert_eq!(
+            parse_pasteboard_content(uncomp, &comp),
+            Some(ClipboardContent::Text("report.pdf".to_string()))
+        );
+    }
+
+    #[test]
+    fn pasteboard_rejects_invalid_and_oversized_images() {
+        assert!(build_pasteboard_content(0, &ClipboardContent::ImagePng(b"not-a-png".to_vec())).is_err());
+        assert!(transcode_image_to_png(&[], ClipboardImageFormat::Png).is_none());
+        let oversized = vec![0u8; MAX_CLIPBOARD_IMAGE_BYTES + 1];
+        assert!(transcode_image_to_png(&oversized, ClipboardImageFormat::Png).is_none());
     }
 
     #[test]

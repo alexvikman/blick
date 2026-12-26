@@ -38,6 +38,7 @@ struct ProbeOptions {
     codec: MediaCodec,
     virtual_display: bool,
     resize_test: bool,
+    clipboard_test: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -72,6 +73,8 @@ struct PhaseReport {
     hp_hw_decode_max_us: u64,
     hp_audio_packets: u64,
     hp_fallback: Option<String>,
+    clipboard_png_sent: bool,
+    clipboard_events_rx: u64,
     last_encoding: String,
     peak_fps: u32,
     error: Option<String>,
@@ -230,6 +233,8 @@ async fn run_phase(
     let mut resize_sent_at: Option<Instant> = None;
     let mut resize_saw_layout = false;
     let mut resize_turnaround_ms: Option<u64> = None;
+    let mut clipboard_png_sent = false;
+    let mut clipboard_events_rx = 0u64;
 
     let deadline = Instant::now() + Duration::from_secs(opts.duration_secs.max(3));
     let resize_at = Instant::now() + Duration::from_secs((opts.duration_secs / 2).max(2));
@@ -250,10 +255,27 @@ async fn run_phase(
             session.resize_virtual_display(1280, 800, 2.0);
         }
 
+        if opts.clipboard_test && !clipboard_png_sent && apple_889 && first_frame_ms.is_some() {
+            // Send a tiny valid 1x1 PNG over Apple 0x1f to verify live server acceptance.
+            const ONE_BY_ONE_PNG: &[u8] = &[
+                0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49,
+                0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06,
+                0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44,
+                0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0xf8, 0xcf, 0xc0, 0xf0, 0x1f, 0x00, 0x05,
+                0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+                0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+            ];
+            session.send_clipboard_image_png(ONE_BY_ONE_PNG.to_vec());
+            clipboard_png_sent = true;
+        }
+
         let remaining = deadline.saturating_duration_since(now).min(Duration::from_millis(250));
         match tokio::time::timeout(remaining, event_rx.recv()).await {
             Ok(Some(ev)) => match ev {
-                RfbEvent::Status(_) | RfbEvent::ScreensChanged(_) | RfbEvent::ClipboardText(_) | RfbEvent::Bell => {}
+                RfbEvent::Status(_) | RfbEvent::ScreensChanged(_) | RfbEvent::Bell => {}
+                RfbEvent::ClipboardText(_) | RfbEvent::ClipboardImagePng(_) => {
+                    clipboard_events_rx += 1;
+                }
                 RfbEvent::Connected {
                     width,
                     height,
@@ -464,6 +486,8 @@ async fn run_phase(
         hp_hw_decode_max_us: hp_max,
         hp_audio_packets,
         hp_fallback,
+        clipboard_png_sent,
+        clipboard_events_rx,
         last_encoding,
         peak_fps,
         error,
@@ -514,6 +538,12 @@ fn print_phase_report(rep: &PhaseReport) {
         if let Some(ref fb) = rep.hp_fallback {
             println!("  HP Fallback: {fb}");
         }
+    }
+    if rep.clipboard_png_sent || rep.clipboard_events_rx > 0 {
+        println!(
+            "  Clipboard:  png_sent={} events_rx={}",
+            rep.clipboard_png_sent, rep.clipboard_events_rx
+        );
     }
     println!("  Profiler:   {}", rep.profiler_summary_path);
     for d in &rep.diagnostics {
@@ -571,6 +601,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
     };
     let mut virtual_display = true;
     let mut resize_test = false;
+    let mut clipboard_test = false;
 
     for arg in args {
         if let Some(v) = arg.strip_prefix("--host=") {
@@ -603,6 +634,8 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
             virtual_display = false;
         } else if arg == "--resize-test" {
             resize_test = true;
+        } else if arg == "--clipboard-test" {
+            clipboard_test = true;
         }
     }
 
@@ -629,6 +662,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
         codec,
         virtual_display,
         resize_test,
+        clipboard_test,
     })
 }
 

@@ -24,7 +24,7 @@ flate2 = "1.1"
 getrandom = "0.3"
 gpui = "0.3.0"
 gpui_platform = "0.3.0"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "tiff", "bmp", "gif", "webp"] }
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 md-5 = "0.10"
 mdns-sd = "0.13"

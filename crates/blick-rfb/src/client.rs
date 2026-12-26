@@ -24,8 +24,9 @@ use crate::apple_media::{
     MediaOfferState, MediaReply, MediaStreamHandle, MediaStreamParams, start_media_stream,
 };
 use crate::apple_proto::{
-    self, VIRTUAL_OPENING_MODE, VirtualDisplayMode, cli_msg, compute_virtual_display_mode,
-    map_buttons_for_889, parse_extended_server_init, parse_pasteboard_text, srv_msg,
+    self, ClipboardContent, VIRTUAL_OPENING_MODE, VirtualDisplayMode, cli_msg,
+    compute_virtual_display_mode, map_buttons_for_889, parse_extended_server_init,
+    parse_pasteboard_content, srv_msg,
 };
 use crate::auth::{compute_ard_auth, compute_vnc_des_response};
 use crate::decoder::{DecoderState, PixelFormatMode, RectHeader, RectOutcome, enc};
@@ -615,6 +616,22 @@ async fn run_session_inner(
                                     }
                                 } else {
                                     send_client_cut_text(&mut writer, &text).await
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::ClipboardImagePng(png) => {
+                            if !obs_w.load(Ordering::Relaxed) && apple_889 {
+                                match apple_proto::build_pasteboard_content(
+                                    0,
+                                    &ClipboardContent::ImagePng(png),
+                                ) {
+                                    Ok(msg) => writer.write_all(&msg).await,
+                                    Err(err) => {
+                                        warn!(%err, "Skipping outbound clipboard image");
+                                        Ok(())
+                                    }
                                 }
                             } else {
                                 Ok(())
@@ -1262,8 +1279,14 @@ async fn run_session_inner(
                         if comp_len <= 32 * 1024 * 1024 && uncomp_len <= 32 * 1024 * 1024 {
                             let mut comp_buf = vec![0u8; comp_len];
                             reader.read_exact(&mut comp_buf).await?;
-                            if let Some(text) = parse_pasteboard_text(uncomp_len, &comp_buf) {
-                                let _ = event_tx.send(RfbEvent::ClipboardText(text));
+                            match parse_pasteboard_content(uncomp_len, &comp_buf) {
+                                Some(ClipboardContent::Text(text)) => {
+                                    let _ = event_tx.send(RfbEvent::ClipboardText(text));
+                                }
+                                Some(ClipboardContent::ImagePng(png)) => {
+                                    let _ = event_tx.send(RfbEvent::ClipboardImagePng(png));
+                                }
+                                None => {}
                             }
                         } else {
                             skip_exact(&mut reader, comp_len).await?;
