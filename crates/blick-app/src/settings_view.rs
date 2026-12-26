@@ -726,26 +726,26 @@ impl Render for SettingsView {
                                 .flex()
                                 .gap(px(8.0))
                                 .child(choice_chip(
-                                    "winmap-ctrl",
-                                    "Ctrl -> Command (Natural Copy/Paste)",
-                                    self.config.windows_modifier_map
-                                        == WindowsModifierMap::CtrlToCommand,
-                                    theme,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.config.windows_modifier_map =
-                                            WindowsModifierMap::CtrlToCommand;
-                                        this.emit_save(cx);
-                                    }),
-                                ))
-                                .child(choice_chip(
                                     "winmap-super",
-                                    "Win -> Command (1:1 Physical Keys)",
+                                    "Win -> Command (1:1 Mac Keys, Recommended)",
                                     self.config.windows_modifier_map
                                         == WindowsModifierMap::SuperToCommand,
                                     theme,
                                     cx.listener(|this, _, _, cx| {
                                         this.config.windows_modifier_map =
                                             WindowsModifierMap::SuperToCommand;
+                                        this.emit_save(cx);
+                                    }),
+                                ))
+                                .child(choice_chip(
+                                    "winmap-ctrl",
+                                    "Ctrl -> Command (Swap Ctrl & Win)",
+                                    self.config.windows_modifier_map
+                                        == WindowsModifierMap::CtrlToCommand,
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.config.windows_modifier_map =
+                                            WindowsModifierMap::CtrlToCommand;
                                         this.emit_save(cx);
                                     }),
                                 )),

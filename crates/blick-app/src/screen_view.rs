@@ -217,6 +217,17 @@ impl ScreenView {
         });
         _focus_sub.detach();
 
+        // Keep Windows Win-key hook & remote modifiers in sync across Alt+Tab / OS window activation.
+        let _win_act_sub = cx.observe_window_activation(window, |this, window, _cx| {
+            if window.is_window_active() {
+                this.sync_windows_key_hook(window);
+            } else {
+                crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
+                this.release_all_modifiers();
+            }
+        });
+        _win_act_sub.detach();
+
         let win_hook_owner_id = crate::windows_keyboard_hook::next_owner_id();
         let (win_hook_tx, mut win_hook_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
         let win_hook_task = if cfg!(target_os = "windows") {
@@ -414,6 +425,20 @@ impl ScreenView {
 
     pub fn set_theme(&mut self, theme: Theme, cx: &mut Context<Self>) {
         self.theme = theme;
+        cx.notify();
+    }
+
+    pub fn set_input_preferences(
+        &mut self,
+        sync_clipboard: bool,
+        windows_modifier_map: WindowsModifierMap,
+        cx: &mut Context<Self>,
+    ) {
+        self.sync_clipboard = sync_clipboard;
+        if self.windows_modifier_map != windows_modifier_map {
+            self.release_all_modifiers();
+            self.windows_modifier_map = windows_modifier_map;
+        }
         cx.notify();
     }
 
@@ -784,6 +809,7 @@ impl ScreenView {
             && self.session.is_some()
             && self.state == ConnectionState::Connected
             && (self.keyboard_capture || window.is_fullscreen())
+            && window.is_window_active()
             && self.focus_handle.is_focused(window);
         if should_capture {
             crate::windows_keyboard_hook::activate(self.win_hook_owner_id, self.win_hook_tx.clone());
@@ -1616,9 +1642,20 @@ fn mouse_button_bit(btn: MouseButton) -> u8 {
 
 fn is_local_app_shortcut(mods: gpui::Modifiers, key: &str) -> bool {
     if cfg!(target_os = "macos") {
-        mods.platform && matches!(key, "k" | "t" | "n" | "w" | "q" | "0" | "[" | "]")
+        (mods.platform
+            && matches!(
+                key,
+                "k" | "g" | "t" | "n" | "w" | "q" | "0" | "," | "\\" | "b" | "[" | "]" | "c" | "a" | "l" | "p" | "o"
+            ))
+            || (mods.control && !mods.platform && key == "tab")
     } else {
-        mods.control && mods.shift && matches!(key, "t" | "n" | "w" | "p" | "o")
+        (mods.control && !mods.alt && matches!(key, "k" | "," | "b" | "0" | "tab"))
+            || (mods.control
+                && mods.shift
+                && !mods.alt
+                && matches!(key, "g" | "t" | "c" | "a" | "l" | "n" | "w" | "p" | "o"))
+            || (mods.alt && key == "f4")
+            || key == "f11"
     }
 }
 

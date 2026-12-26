@@ -18,6 +18,7 @@ mod theme;
 mod updater;
 mod url_handler;
 mod vault_modal;
+mod window_state;
 mod windows_keyboard_hook;
 mod workspace;
 
@@ -136,9 +137,10 @@ fn main() {
 
 /// Open the primary tabbed Blick workspace window.
 pub fn open_main_window(cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1260.0), px(800.0)), cx);
+    let placement = window_state::resolve_startup_placement(cx);
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(placement.window_bounds),
+        display_id: placement.display_id,
         window_min_size: Some(size(px(680.0), px(440.0))),
         titlebar: Some(TitlebarOptions {
             title: Some("Blick".into()),

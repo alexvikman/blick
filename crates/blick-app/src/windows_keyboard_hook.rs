@@ -5,7 +5,7 @@
 //! chords (`Win+Space`, `Win+W`, `Win+Q`, `Win+E`, `Win+D`, `Win+Tab`) before `WndProc`
 //! ever receives them. Swallowing `VK_LWIN`/`VK_RWIN` only while Blick is the foreground
 //! window and actively capturing keeps the Windows Start Menu closed and delivers the physical
-//! Win modifier + subsequent keys cleanly to the remote Mac.
+//! Win modifier (`Cmd` on the remote Mac) + subsequent keys reliably.
 
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
@@ -88,6 +88,7 @@ mod imp {
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn GetCurrentProcessId() -> Dword;
+        fn GetModuleHandleW(lp_module_name: *const u16) -> Hinstance;
     }
 
     static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
@@ -133,8 +134,10 @@ mod imp {
             let _ = std::thread::Builder::new()
                 .name("blick-win-kbd-hook".to_string())
                 .spawn(|| unsafe {
-                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, ptr::null_mut(), 0);
+                    let hmod = GetModuleHandleW(ptr::null());
+                    let hook = SetWindowsHookExW(WH_KEYBOARD_LL, ll_keyboard_proc, hmod, 0);
                     if hook.is_null() {
+                        tracing::warn!("Failed to install Windows WH_KEYBOARD_LL hook");
                         return;
                     }
                     let mut msg = Msg {

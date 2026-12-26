@@ -14,8 +14,9 @@ use blick_vault::{
     start_vault_watcher,
 };
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, MouseButton, SharedString, Subscription, Task,
-    Window, WindowControlArea, div, prelude::*, px,
+    App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, PathBuilder,
+    Pixels, SharedString, Subscription, Task, Window, WindowControlArea, canvas, div, point,
+    prelude::*, px, rgba,
 };
 use tracing::warn;
 use uuid::Uuid;
@@ -160,6 +161,30 @@ impl Workspace {
         ws.start_bonjour_discovery(cx);
         ws.restart_vault_watcher(cx);
         ws.schedule_startup_update_check(cx);
+
+        // Persist window size, position, monitor, and maximized state across restarts.
+        cx.observe_window_bounds(window, |_this, window, cx| {
+            let display_uuid = window
+                .display(cx)
+                .and_then(|d| d.uuid().ok())
+                .map(|u| u.to_string());
+            let placement = crate::window_state::SavedWindowPlacement::from_window_bounds(
+                display_uuid,
+                window.window_bounds(),
+            );
+            crate::window_state::save_window_placement(&placement);
+        })
+        .detach();
+
+        // Restore focus to the active view when the OS window regains focus (Alt+Tab / click),
+        // keeping Workspace shortcuts and Windows Win-key capture responsive.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.modal.is_none() {
+                this.focus_active_view(window, cx);
+            }
+        })
+        .detach();
+
         ws
     }
 
@@ -198,6 +223,12 @@ impl Workspace {
             toast: None,
         };
         ws.open_session_tab(initial_conn, ssh_tunnel, window, cx);
+        cx.observe_window_activation(window, |this, window, cx| {
+            if window.is_window_active() && this.modal.is_none() {
+                this.focus_active_view(window, cx);
+            }
+        })
+        .detach();
         ws
     }
 
@@ -585,7 +616,12 @@ impl Workspace {
                         this.theme = Theme::by_id(&this.config.theme_id);
                         for tab in &this.tabs {
                             let t = this.theme.clone();
-                            tab.view.update(cx, |v, cx| v.set_theme(t, cx));
+                            let sync_clip = this.config.sync_clipboard;
+                            let win_map = this.config.windows_modifier_map;
+                            tab.view.update(cx, |v, cx| {
+                                v.set_theme(t, cx);
+                                v.set_input_preferences(sync_clip, win_map, cx);
+                            });
                         }
                         this.sync_settings_view(cx);
                         cx.notify();
@@ -812,6 +848,12 @@ impl Workspace {
     }
 
     fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Some(ActiveModal::CommandPalette { .. })) {
+            self.modal = None;
+            self.focus_active_view(window, cx);
+            cx.notify();
+            return;
+        }
         let modal = cx.new(|cx| {
             CommandPalette::new(
                 &self.vault_snapshot.hosts,
@@ -1159,7 +1201,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn render_titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = &self.theme;
         let mac_inset = if cfg!(target_os = "macos") {
             px(76.0)
@@ -1257,6 +1299,10 @@ impl Workspace {
             px(12.0)
         };
 
+        // Do NOT attach `WindowControlArea::Drag` to the outer `#titlebar` container.
+        // GPUI checks `window_control_hitboxes` in paint order (parent before children), so a
+        // parent `Drag` hitbox masks child `Min`/`Max`/`Close` areas on Windows (`HTCAPTION`
+        // swallows `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE`) and interferes with titlebar buttons.
         div()
             .id("titlebar")
             .w_full()
@@ -1269,19 +1315,6 @@ impl Workspace {
             .flex()
             .items_center()
             .gap(px(6.0))
-            .window_control_area(WindowControlArea::Drag)
-            // On macOS, drive native window drag & double-click zoom explicitly.
-            // On Windows, omit `on_mouse_down` so `WM_NCHITTEST` (`HTCAPTION`) falls through
-            // to `DefWindowProcW` for native drag, Aero Snap, and double-click maximize/restore.
-            .when(cfg!(target_os = "macos"), |el| {
-                el.on_mouse_down(MouseButton::Left, |event, window, _| {
-                    if event.click_count >= 2 {
-                        window.titlebar_double_click();
-                    } else {
-                        window.start_window_move();
-                    }
-                })
-            })
             .when(!self.is_standalone_window, |el| {
                 el.child(
                     div()
@@ -1473,6 +1506,7 @@ impl Workspace {
                 div()
                     .id("titlebar-drag-spacer")
                     .flex_1()
+                    .min_w(px(28.0))
                     .h_full()
                     .window_control_area(WindowControlArea::Drag)
                     .when(cfg!(target_os = "macos"), |el| {
@@ -1679,7 +1713,7 @@ impl Workspace {
             // Native Windows caption controls (Min / Max+Snap / Close) routed via WM_NCHITTEST
             // so GPUI's Windows backend handles minimize, maximize/restore, Snap Layouts, and close.
             .when(cfg!(target_os = "windows"), |el| {
-                el.child(render_windows_caption_controls(theme))
+                el.child(render_windows_caption_controls(theme, window))
             })
     }
 
@@ -2540,14 +2574,35 @@ impl Render for Workspace {
             ActiveModal::FileTransfer { view, .. } => view.clone().into_any_element(),
         });
 
+        let draw_manual_border =
+            !cfg!(target_os = "macos") && !window.is_fullscreen() && !window.is_maximized();
+        let border_color = self.theme.border;
+
         div()
             .id("workspace-root")
+            .key_context("Workspace")
             .relative()
             .size_full()
             .flex()
             .flex_col()
             .bg(self.theme.surface_bg)
+            .when(draw_manual_border, |el| {
+                el.border_1().border_color(border_color).overflow_hidden()
+            })
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.session_drawer_open {
+                        this.session_drawer_open = false;
+                        this.focus_active_view(window, cx);
+                        cx.notify();
+                        cx.stop_propagation();
+                    } else if this.toast.take().is_some() {
+                        cx.notify();
+                        cx.stop_propagation();
+                    }
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 this.open_command_palette(window, cx);
             }))
@@ -2619,7 +2674,7 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
             }))
-            .when(!hide_titlebar, |el| el.child(self.render_titlebar(cx)))
+            .when(!hide_titlebar, |el| el.child(self.render_titlebar(window, cx)))
             .child(
                 div()
                     .relative()
@@ -2713,55 +2768,120 @@ where
         .child(label.into())
 }
 
-fn render_windows_caption_controls(theme: &Theme) -> impl IntoElement {
-    let close_hover_bg = gpui::rgb(0xe81123);
-    let close_hover_fg = gpui::rgb(0xffffff);
+fn render_windows_caption_controls(theme: &Theme, window: &Window) -> impl IntoElement {
+    #[derive(Clone, Copy)]
+    enum CaptionGlyph {
+        Minimize,
+        Maximize,
+        Restore,
+        Close,
+    }
+
+    fn caption_glyph_canvas(glyph: CaptionGlyph) -> impl IntoElement {
+        canvas(
+            move |_bounds, _window, _cx| {},
+            move |bounds: Bounds<Pixels>, _, window, _cx| {
+                let color = window.text_style().color;
+                let x0 = f32::from(bounds.origin.x);
+                let y0 = f32::from(bounds.origin.y);
+                let mut pb = PathBuilder::stroke(px(match glyph {
+                    CaptionGlyph::Close => 1.15,
+                    _ => 1.0,
+                }));
+                match glyph {
+                    CaptionGlyph::Minimize => {
+                        pb.move_to(point(px(x0), px(y0 + 5.0)));
+                        pb.line_to(point(px(x0 + 10.0), px(y0 + 5.0)));
+                    }
+                    CaptionGlyph::Maximize => {
+                        pb.move_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                    }
+                    CaptionGlyph::Restore => {
+                        pb.move_to(point(px(x0 + 2.5), px(y0 + 2.5)));
+                        pb.line_to(point(px(x0 + 2.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 7.5)));
+                        pb.line_to(point(px(x0 + 7.5), px(y0 + 7.5)));
+                        pb.move_to(point(px(x0 + 0.5), px(y0 + 2.5)));
+                        pb.line_to(point(px(x0 + 7.5), px(y0 + 2.5)));
+                        pb.line_to(point(px(x0 + 7.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 2.5)));
+                    }
+                    CaptionGlyph::Close => {
+                        pb.move_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 9.5)));
+                        pb.move_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                    }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .w(px(10.0))
+        .h(px(10.0))
+    }
+
+    let is_maximized = window.is_maximized();
+    let hover_bg: gpui::Hsla = if theme.is_dark {
+        rgba(0xffffff1a).into()
+    } else {
+        rgba(0x00000014).into()
+    };
+
     div()
-        .flex_shrink_0()
+        .flex_none()
         .h_full()
         .flex()
         .items_center()
         .child(
             div()
                 .id("win-btn-min")
-                .w(px(44.0))
+                .w(px(46.0))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
-                .text_color(theme.text_secondary)
-                .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                .text_color(theme.text_primary)
+                .hover(move |s| s.bg(hover_bg))
                 .window_control_area(WindowControlArea::Min)
-                .child("─"),
+                .child(caption_glyph_canvas(CaptionGlyph::Minimize)),
         )
         .child(
             div()
                 .id("win-btn-max")
-                .w(px(44.0))
+                .w(px(46.0))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(12.0))
-                .text_color(theme.text_secondary)
-                .hover(|s| s.bg(theme.tab_hover_bg).text_color(theme.text_primary))
+                .text_color(theme.text_primary)
+                .hover(move |s| s.bg(hover_bg))
                 .window_control_area(WindowControlArea::Max)
-                .child("□"),
+                .child(caption_glyph_canvas(if is_maximized {
+                    CaptionGlyph::Restore
+                } else {
+                    CaptionGlyph::Maximize
+                })),
         )
         .child(
             div()
                 .id("win-btn-close")
-                .w(px(44.0))
+                .w(px(46.0))
                 .h_full()
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(14.0))
-                .text_color(theme.text_secondary)
-                .hover(move |s| s.bg(close_hover_bg).text_color(close_hover_fg))
+                .text_color(theme.text_primary)
+                .hover(|s| s.bg(gpui::rgb(0xc42b1c)).text_color(gpui::white()))
                 .window_control_area(WindowControlArea::Close)
-                .child("×"),
+                .child(caption_glyph_canvas(CaptionGlyph::Close)),
         )
 }
 

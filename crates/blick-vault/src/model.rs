@@ -31,11 +31,11 @@ pub fn now_millis() -> u64 {
 /// Preferred modifier remapping when controlling a remote Mac from Windows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum WindowsModifierMap {
-    /// Map Windows Ctrl -> macOS Command, and Windows Alt -> macOS Option (natural copy/paste).
+    /// Map Windows Super/Win -> macOS Command, Windows Ctrl -> macOS Control, Alt -> Option (1:1 keys).
     #[default]
-    CtrlToCommand,
-    /// Map Windows Super/Win -> macOS Command, and Windows Ctrl -> macOS Control (1:1 keys).
     SuperToCommand,
+    /// Map Windows Ctrl -> macOS Command, and Windows Win -> macOS Control.
+    CtrlToCommand,
 }
 
 /// Default remote display scaling behavior.
