@@ -10,7 +10,8 @@ Blick is a fast, 100% native GPU-rendered **Apple Remote Desktop (ARD)** and **m
   - **Modern Authentication & Record Encryption**: Pure-Rust **RSA-Protected SRP (`Type 33`)** with **TOFU SHA-256 host-key pinning** and pre-credential key-change warnings, **SRP-6a (`Type 36`)**, **ARD Diffie-Hellman (`Type 30`)**, interactive **Ask-for-Permission (`Type 31`/`32`)**, classic VNC DES (`Type 2`) fallback, and **AES-128-CBC + SHA-1** record-layer encryption (`0x44f`).
   - **High Performance 60 fps Video + Audio (`1010` / `0x1c` UDP SRTP)**:
     - **macOS**: Hardware VideoToolbox HEVC & H.264 decoding with zero-copy `IOSurface` Metal surfaces (`420f`), native **10-bit EDR (`P010` / `x420` via `AVSampleBufferDisplayLayer`)** on Apple XDR/EDR displays, and CoreAudio AAC-ELD stereo audio playback.
-    - **Windows**: Media Foundation H.264 and optional hardware HEVC decoding with full-range BT.709/BT.601 **AVX2 NV12→BGRA** conversion, SPS display-aperture cropping, 256×256 dirty-tile Direct3D 11 uploads, and WASAPI AAC-ELD audio with automatic device-change recovery.
+    - **Windows**: Zero-reorder low-latency Media Foundation H.264 (SPS VUI patching + `ICodecAPI` low-latency mode) and optional hardware HEVC decoding with **16-wide AVX2** full-range BT.709/BT.601 NV12→BGRA conversion, lock-free adaptive tile diffing, queue coalescing, SPS display-aperture cropping, 256×256 dirty-tile Direct3D 11 uploads, and WASAPI AAC-ELD audio with automatic device-change recovery.
+    - **SRTP Transport**: 8-block batched AES-256-CTR + pre-hashed HMAC-SHA1-80, 64-packet RFC 3711 sliding replay window, UDP burst draining, out-of-order RTP reassembly, and fast PLI recovery.
   - **Standard RFB Fast Path**: Apple **`0x3f3` Adaptive DCT** + rolling tile cache, `0x3ea` RGB555 zlib, `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `ZRLE`, and `Tight` (with JPEG), presented via **ARM64 NEON zero-copy Metal NV12** on macOS and dirty-tile D3D11 quads on Windows.
   - **Window-Matched Retina Virtual Displays (`0x1d`)**: Share the Mac's physical screen or spin up **1 or 2 virtual Retina displays** matched to your window size, including a **dedicated pop-out window** for Virtual Display #2 (`video2_port`).
   - **Native Port-5900 File Transfer & Window-Aware Drag-and-Drop (`0x22`, `0x20`, `0x1e`)**: Drag files directly from macOS Finder or Windows Explorer into remote Mac windows/folders (and back) over port `5900` without SSH enabled, with 32 KiB encrypted chunking.
@@ -24,6 +25,9 @@ Blick is a fast, 100% native GPU-rendered **Apple Remote Desktop (ARD)** and **m
   - **Live Observe Grid** (`Cmd+G` / `Ctrl+Shift+G`): monitor multiple pinned Macs simultaneously in low-bandwidth read-only thumbnails with 1-click **Take Control** or **Pop Out Window**.
   - **Built-in Encrypted SSH Tunnel (`russh`) & SFTP Browser**: optional RFB-over-SSH tunneling (`known_hosts` TOFU) and SFTP v3 directory browsing alongside native port-5900 RFB File Copy.
   - **Wake-on-LAN & `blick://` URLs**: UDP magic packets plus `blick://connect/<host>[:port]?user=<u>`, `blick://host/<name>?vpn=1`, and `blick://observe`.
+- **Clean Native Workspace, Overlay Controls & Diagnostics**:
+  - Seamless titlebar + collapsible hardware-icon sidebar rail with **System Default / Light / Dark** appearance tracking, persistent scaling preferences, and pixel-exact mouse drag text selection.
+  - Non-resizing **Controls & Diagnostics** overlay drawer with live SRTP/RFB pipeline telemetry, one-click profiler recording (`latest.jsonl` / `latest-summary.txt`), and Diagnostic Snapshot copy.
 - **In-App Self-Updater**:
   - Built-in **Stable** and **Nightly** update channels with SHA-256 checksum & Ed25519 signature verification for macOS `.app` bundles and Windows `.msi` / portable installs.
 
@@ -36,8 +40,9 @@ cargo run -p blick-app --features blick-app/runtime-shaders
 # Run with built-in debug logging (`debug.log`) and flight-recorder profiler (`profiles/latest*.{jsonl,txt}`)
 cargo run --release -p blick-app -- --debug --profile
 
-# Run headless live benchmark / protocol probe against a Mac configured in `.env`
+# Run headless live benchmark / protocol probe or self-check invariants against a Mac configured in `.env`
 cargo run --release -p blick-app -- --probe --mode=both --duration=8
+cargo run --release -p blick-app -- --probe --self-check
 
 # Run full lint, test, and script verification suite
 ./ci/check.sh

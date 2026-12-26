@@ -56,18 +56,26 @@ Inspection of `TCPServer.m` (`DecryptNextMessage`) and `ViewerMessages.m` (`Hand
 
 ---
 
-## 5. Windows High Performance Media & Input Pipeline Notes
+## 5. High Performance Media, SRTP & Input Pipeline Notes
 
-- **Full-Range YUV, Lock-Free NV12 Tile-Diff, & Aperture Cropping (`windows_video_decoder.rs`, `media_worker.rs`, `framebuffer.rs`):**
+- **Zero-Reorder Windows H.264 MFT Low-Latency Decoding (`windows_video_decoder.rs`, `media_worker.rs`):**
+  - macOS `screensharingd` emits H.264 `pic_order_cnt_type == 0` bitstreams without VUI `bitstream_restriction_flag` / `max_num_reorder_frames`, causing Windows Media Foundation's H.264 MFT to buffer up to 9 frames in its DPB before outputting frames. Blick patches H.264 SPS RBSPs to inject `bitstream_restriction_flag = 1`, `max_num_reorder_frames = 0`, and `max_dec_frame_buffering = max_num_ref_frames`, enables `ICodecAPI` `CODECAPI_AVLowLatencyMode`, and latches initial keyframe startup so decoded frames emerge with zero reorder delay.
+  - Media Foundation input/output buffers are reused across frames, `MF_E_TRANSFORM_NEED_MORE_INPUT` during initial DPB warmup is distinguished from decode errors, `MFT_MESSAGE_COMMAND_FLUSH` is issued on resolution changes (cutting MFT renegotiation from ~618 ms to ~172 ms), and `MFShutdown` is guaranteed via an RAII guard on init failures.
+  - When multiple video frames for the same display are already queued, `MediaDecodeWorker` coalesces superseded frames by decoding them through the MFT (keeping the H.264/HEVC DPB intact) while skipping NV12 diffing, BGRA conversion, and `Framebuffer` locking on stale frames.
+- **Full-Range YUV, 16-Wide AVX2 NV12→BGRA, Adaptive Tile-Diff & Contiguous Pull (`windows_video_decoder.rs`, `media_worker.rs`, `framebuffer.rs`):**
   - macOS `screensharingd` encodes High Performance H.264/HEVC streams in **full-range (`0..255`) BT.709** (`MF_MT_VIDEO_NOMINAL_RANGE = MFNominalRange_0_255`). Decoding as limited-range (`16..235`) clips light grays (`Y = 236..255`, such as Finder's alternating `#F4F5F5` stripes) to pure white and crushes dark tones. Blick queries `MF_MT_VIDEO_NOMINAL_RANGE` and `MF_MT_YUV_MATRIX` from Media Foundation's negotiated NV12 output type (defaulting to full-range BT.709).
   - Coded H.264/HEVC heights are macroblock-aligned (e.g. `1168` for `1156` or `1808` for `1800`). Blick indexes the NV12 UV plane at `stride * coded_height` while cropping output pixels to `MF_MT_MINIMUM_DISPLAY_APERTURE` (or `frame.height`) so bottom padding rows never render as green bars.
-  - Rather than converting the entire 20.7 MB BGRA frame and diffing 41.4 MB under the `Framebuffer` mutex, `Nv12TileDiffCache` diffs the compact NV12 planes (`~7.8 MB`) **lock-free** with 256-row `memcmp` band skips, then converts only changed 256×256 tiles via runtime-detected **AVX2** `nv12_to_bgra_subrect` directly into `Framebuffer::pixels` (cutting `Framebuffer` mutex hold time by ~25× to ~57 µs and overall HP pipeline p50 from ~12.95 ms to ~5.02 ms on 2880×1800).
-  - `Framebuffer::pull_delta` allocates with `Vec::with_capacity` + `extend_from_slice` (100% safe Rust under `#![forbid(unsafe_code)]`), eliminating ~22 MB of redundant zero-`memset` per full-screen update.
-  - Media Foundation input/output buffers are reused across frames, `MF_E_TRANSFORM_NEED_MORE_INPUT` during initial DPB warmup is distinguished from decode errors, `MFT_MESSAGE_COMMAND_FLUSH` is issued on resolution changes (cutting MFT renegotiation from ~618 ms to ~172 ms), and `MFShutdown` is guaranteed via an RAII guard on init failures.
-- **SRTP Packet Reordering & RFC 3711 Replay Window (`apple_media.rs`):**
+  - Rather than converting the entire 20.7 MB BGRA frame and diffing 41.4 MB under the `Framebuffer` mutex, `Nv12TileDiffCache` diffs the compact NV12 planes (`~7.8 MB`) **lock-free** using row-major adaptive band/tile scanning, then converts only changed 256×256 tiles via runtime-detected **16-wide AVX2** `nv12_to_bgra_subrect` directly into `Framebuffer::pixels` (cutting `Framebuffer` mutex hold time by ~25× to ~57 µs).
+  - `Framebuffer::pull_delta` allocates with `Vec::with_capacity` + single contiguous row slices for interior tiles (`extend_from_slice`, 100% safe Rust under `#![forbid(unsafe_code)]`), eliminating ~22 MB of redundant zero-`memset` per full-screen update.
+- **Accelerated SRTP Crypto, UDP Burst Draining & Reordering (`apple_media.rs`):**
+  - `aes_ctr_xor` processes 8 × 16-byte AES-256-CTR blocks in parallel (`encrypt_blocks`) and `SessionKeys` pre-hashes the SHA-1 inner/outer HMAC pad states once at key derivation (saving 2 SHA-1 compressions per SRTP packet).
   - `SrtpReceiver` maintains a 64-packet RFC 3711 sliding replay bitmap so out-of-order UDP datagrams on Wi-Fi/VPN are decrypted cleanly instead of rejected as stale.
-  - `VideoDepacketizer` buffers up to 16 out-of-order RTP packets with zero added latency for in-order packets, preventing single reordered datagrams from discarding entire video frames and triggering 500 ms PLI stalls.
+  - `VideoDepacketizer` drains UDP socket bursts cleanly, buffers up to 16 out-of-order RTP packets with zero added latency for in-order packets, and issues faster PLI recovery when genuine packet loss occurs.
+- **Live Telemetry & Headless Self-Check (`profiler.rs`, `screen_drawer.rs`, `probe.rs`):**
+  - `SessionProfiler` records live High Performance SRTP decode, NV12-diff, tile-write, present, dirty-tile, and audio timings (surfaced in the **Diagnostics** drawer and Diagnostic Snapshot as well as `profiles/latest*.{jsonl,txt}`).
+  - `--probe --self-check` validates zero-reorder decode invariants and runs an automated `3840×1350` stress check against live macOS Screen Sharing hosts.
 - **WASAPI Audio Recovery (`windows_audio.rs`):** Pre-buffers before `Start()`, trims stale overflow latency, and automatically reinitializes the default audio render endpoint on `AUDCLNT_E_DEVICE_INVALIDATED` (headphone / Bluetooth output switches).
-- **Fractional DPI & Input Capture (`apple_proto.rs`, `windows_keyboard_hook.rs`, `screen_view.rs`):**
-  - `2×` Retina virtual display density engages at `scale_factor >= 1.5` so `125%` Windows scaling avoids 2.56× pixel oversampling.
+- **Fractional DPI, Pointer Coalescing & Input Capture (`apple_proto.rs`, `windows_keyboard_hook.rs`, `screen_view.rs`, `workspace.rs`):**
+  - `2×` Retina virtual display density engages at `scale_factor >= 1.5` so `125%` Windows scaling avoids 2.56× pixel oversampling, and `initial_viewport` subtracts the active sidebar rail width so the initial virtual display matches the canvas accurately.
+  - `PointerCoalescer` flushes the final resting hover position (so macOS Dock magnification and hover menus settle accurately), cancels pending moves on viewport exit/click, and ignores out-of-canvas cursor motion so moving outside the viewport never clamps into macOS Hot Corners.
   - The low-level Windows keyboard hook tracks `VK_LWIN` and `VK_RWIN` independently, keeps `Win`-key capture active across both primary and Virtual Display #2 windows, and suppresses transient `Ctrl+Alt` re-assertion during Swedish `AltGr` key releases.

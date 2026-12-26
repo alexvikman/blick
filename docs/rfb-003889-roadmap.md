@@ -176,7 +176,7 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 
 ### Scope
 - Reverse-engineer `HandleAssistCursorMessage` client message opcode, coordinates, and show/hide flags from `screensharingd`.
-- Send `AssistCursor` messages on click/drag while `observe_only` is active on `RFB 003.889` sessions, with a clean toggle in **Session ▾**.
+- Send `AssistCursor` messages on click/drag while `observe_only` is active on `RFB 003.889` sessions, with a clean toggle in the **Controls** drawer.
 
 ### Verification
 - Wire-encoding unit tests and encrypted loopback test verifying Observe-mode `AssistCursor` delivery.
@@ -231,7 +231,7 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 - Verify `ConnectionConfig::expected_rsa_fingerprint` immediately after receiving the Type `33` Step 0 RSA public key and **before** encrypting or transmitting SRP Step 1 credentials.
 - Emit `RfbEvent::HostKeyMismatch { expected, actual }` on mismatch and include `host_rsa_fingerprint` in `RfbEvent::Connected`.
 - Persist `rsa_host_fingerprint` inside encrypted `MacHost` records (`blick-vault`), auto-pinning on first RSA-SRP connect for saved hosts.
-- Render a clear key-change security warning overlay in `ScreenView` showing pinned vs presented SHA-256 fingerprints with **Cancel & Close** and **Trust New Key & Reconnect**, plus a verified RSA badge in **Session ▾** and a **Reset Pin** button in `HostEditorModal`.
+- Render a clear key-change security warning overlay in `ScreenView` showing pinned vs presented SHA-256 fingerprints with **Cancel & Close** and **Trust New Key & Reconnect**, plus pinned RSA details in the **Diagnostics** drawer and a **Reset Pin** button in `HostEditorModal`.
 
 ### Verification
 - Unit tests for fingerprint normalization and compact formatting.
