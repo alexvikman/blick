@@ -10,25 +10,27 @@ use std::time::Instant;
 use blick_rfb::{EncodedVideoFrame, MediaCodec};
 use tracing::{debug, info, warn};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVLowLatencyMode, IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
-    MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_VERSION, MFCreateMediaType,
+    CODECAPI_AVDecNumWorkerThreads, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
+    IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE,
+    MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_VERSION, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
-    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
-    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoTransferMatrix_BT601,
+    MFSTARTUP_NOSOCKET, MFSampleExtension_CleanPoint, MFShutdown, MFStartup,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE,
+    MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_COMMAND_FLUSH, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
     CoUninitialize,
 };
-use windows::core::GUID;
+use windows::Win32::System::Variant::VARIANT;
+use windows::core::{GUID, Interface};
 
 use crate::media_worker::{
     Nv12ColorSpace, Nv12TileDiff, Nv12TileDiffCache, build_annex_b_access_unit,
@@ -217,6 +219,10 @@ pub struct WindowsVideoDecoder {
     stream_dims: (u32, u32),
     /// Latched keyframe flag across `NeedMoreInput` warmup frames so emitted frames preserve keyframe status.
     pending_keyframe: bool,
+    /// Monotonic 100ns sample timestamp counter fed to Media Foundation.
+    sample_index: i64,
+    /// Number of consecutive `NeedMoreInput` calls before the next decoded output frame.
+    warmup_need_more: u32,
     /// Coded (macroblock-padded) NV12 buffer width & height from `MF_MT_FRAME_SIZE` (determines UV plane offset).
     coded_width: u32,
     coded_height: u32,
@@ -244,8 +250,22 @@ impl WindowsVideoDecoder {
                 MediaCodec::Hevc => activate_hevc_mft(),
             }?;
 
+            let mut attr_low_latency = false;
             if let Ok(attrs) = transform.GetAttributes() {
-                let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
+                attr_low_latency = attrs.SetUINT32(&MF_LOW_LATENCY, 1).is_ok();
+            }
+            let mut codec_api_low_latency = false;
+            let mut codec_api_threads: Option<u32> = None;
+            if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
+                let v_bool = VARIANT::from(true);
+                let v_u32 = VARIANT::from(1u32);
+                codec_api_low_latency = codec_api
+                    .SetValue(&CODECAPI_AVLowLatencyMode, &v_bool)
+                    .or_else(|_| codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &v_u32))
+                    .is_ok();
+                if let Ok(val) = codec_api.GetValue(&CODECAPI_AVDecNumWorkerThreads) {
+                    codec_api_threads = u32::try_from(&val).ok();
+                }
             }
 
             let w = initial_width.max(64);
@@ -284,6 +304,8 @@ impl WindowsVideoDecoder {
                 _guard: guard,
                 stream_dims: (w, h),
                 pending_keyframe: false,
+                sample_index: 0,
+                warmup_need_more: 0,
                 coded_width: w,
                 coded_height: h,
                 display_aperture: None,
@@ -294,6 +316,7 @@ impl WindowsVideoDecoder {
                 annex_b: Vec::with_capacity(256 * 1024),
             };
             decoder.select_nv12_output()?;
+            decoder.apply_low_latency_settings();
             let _ = decoder
                 .transform
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, 0);
@@ -302,9 +325,29 @@ impl WindowsVideoDecoder {
                 .ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
             debug!(
                 ?codec,
-                w, h, "Windows Media Foundation video decoder initialized"
+                w,
+                h,
+                attr_low_latency,
+                codec_api_low_latency,
+                ?codec_api_threads,
+                "Windows Media Foundation video decoder initialized"
             );
             Ok(decoder)
+        }
+    }
+
+    unsafe fn apply_low_latency_settings(&self) {
+        unsafe {
+            if let Ok(attrs) = self.transform.GetAttributes() {
+                let _ = attrs.SetUINT32(&MF_LOW_LATENCY, 1);
+            }
+            if let Ok(codec_api) = self.transform.cast::<ICodecAPI>() {
+                let v_u32 = VARIANT::from(1u32);
+                let v_bool = VARIANT::from(true);
+                let _ = codec_api
+                    .SetValue(&CODECAPI_AVLowLatencyMode, &v_u32)
+                    .or_else(|_| codec_api.SetValue(&CODECAPI_AVLowLatencyMode, &v_bool));
+            }
         }
     }
 
@@ -432,7 +475,7 @@ impl WindowsVideoDecoder {
         }
     }
 
-    unsafe fn prepare_input_sample(&mut self, len: usize) -> Option<IMFSample> {
+    unsafe fn prepare_input_sample(&mut self, len: usize, is_keyframe: bool) -> Option<IMFSample> {
         unsafe {
             if self.reusable_in_buf.is_none() || self.reusable_in_cap < len {
                 let alloc_cap = len.next_power_of_two().max(256 * 1024);
@@ -449,7 +492,13 @@ impl WindowsVideoDecoder {
             std::ptr::copy_nonoverlapping(self.annex_b.as_ptr(), ptr_raw, len);
             let _ = buf.Unlock();
             buf.SetCurrentLength(len as u32).ok()?;
-            self.reusable_in_sample.clone()
+            let sample = self.reusable_in_sample.as_ref()?;
+            let pts_100ns = self.sample_index.saturating_mul(166_667); // ~60 fps tick in 100ns units
+            self.sample_index = self.sample_index.saturating_add(1);
+            let _ = sample.SetSampleTime(pts_100ns);
+            let _ = sample.SetSampleDuration(166_667);
+            let _ = sample.SetUINT32(&MFSampleExtension_CleanPoint, u32::from(is_keyframe));
+            Some(sample.clone())
         }
     }
 
@@ -494,7 +543,8 @@ impl WindowsVideoDecoder {
                     .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
                 self.stream_dims = (frame.width, frame.height);
             }
-            let Some(in_sample) = self.prepare_input_sample(self.annex_b.len()) else {
+            let Some(in_sample) = self.prepare_input_sample(self.annex_b.len(), frame.is_keyframe)
+            else {
                 return WindowsDecodeOutcome::Error;
             };
             if let Err(err) = self.transform.ProcessInput(0, &in_sample, 0) {
@@ -604,7 +654,8 @@ impl WindowsVideoDecoder {
                 self.stream_dims = (frame.width, frame.height);
             }
 
-            let Some(in_sample) = self.prepare_input_sample(self.annex_b.len()) else {
+            let Some(in_sample) = self.prepare_input_sample(self.annex_b.len(), frame.is_keyframe)
+            else {
                 return WindowsDecodeOutcome::Error;
             };
             if let Err(err) = self.transform.ProcessInput(0, &in_sample, 0) {
@@ -681,9 +732,18 @@ impl WindowsVideoDecoder {
                 return if saw_error {
                     WindowsDecodeOutcome::Error
                 } else {
+                    self.warmup_need_more = self.warmup_need_more.saturating_add(1);
                     WindowsDecodeOutcome::NeedMoreInput
                 };
             };
+            if self.warmup_need_more > 0 {
+                debug!(
+                    codec = ?self.codec,
+                    warmup_need_more = self.warmup_need_more,
+                    "Media Foundation decoder emitted frame after DPB warmup"
+                );
+                self.warmup_need_more = 0;
+            }
 
             let t_nv12 = Instant::now();
             let mut decoded: Option<(u32, u32)> = None;

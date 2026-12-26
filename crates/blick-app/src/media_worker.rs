@@ -560,6 +560,11 @@ pub fn resolve_preferred_codec(pref: VideoCodecPreference, hevc_available: bool)
 
 /// Assemble an Annex-B byte stream (`0x00 0x00 0x00 0x01` start codes) with canonical
 /// parameter-set ordering (`VPS -> SPS -> PPS -> slices` for HEVC, `SPS -> PPS -> slices` for H.264).
+///
+/// For H.264 SPS NALs (type 7) with `pic_order_cnt_type == 0` and no `bitstream_restriction_flag`
+/// (as emitted by Apple Screen Sharing's real-time IPPP encoder with `max_num_ref_frames = 9`),
+/// injects `bitstream_restriction_flag = 1, max_num_reorder_frames = 0, max_dec_frame_buffering = max_num_ref_frames`
+/// so Windows Media Foundation outputs every frame immediately (0-frame reorder lag instead of 9 frames).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 pub fn build_annex_b_access_unit(codec: MediaCodec, nalus: &[Vec<u8>], out: &mut Vec<u8>) {
     out.clear();
@@ -585,10 +590,366 @@ pub fn build_annex_b_access_unit(codec: MediaCodec, nalus: &[Vec<u8>], out: &mut
             }
             if priority(nal) == tier {
                 out.extend_from_slice(&[0, 0, 0, 1]);
+                if codec == MediaCodec::H264
+                    && (nal[0] & 0x1f) == 7
+                    && let Some(patched) = patch_h264_sps_zero_reorder(nal)
+                {
+                    out.extend_from_slice(&patched);
+                    continue;
+                }
                 out.extend_from_slice(nal);
             }
         }
     }
+}
+
+/// Bitstream reader over unescaped H.264 RBSP bytes.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct BitReader<'a> {
+    data: &'a [u8],
+    bit_pos: usize,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl<'a> BitReader<'a> {
+    fn new(data: &'a [u8]) -> Self {
+        Self { data, bit_pos: 0 }
+    }
+
+    fn read_bit(&mut self) -> Option<u32> {
+        let byte_idx = self.bit_pos >> 3;
+        let bit_idx = 7 - (self.bit_pos & 7);
+        let b = *self.data.get(byte_idx)?;
+        self.bit_pos += 1;
+        Some(u32::from((b >> bit_idx) & 1))
+    }
+
+    fn read_bits(&mut self, n: usize) -> Option<u32> {
+        if n > 32 {
+            return None;
+        }
+        let mut val = 0u32;
+        for _ in 0..n {
+            val = (val << 1) | self.read_bit()?;
+        }
+        Some(val)
+    }
+
+    fn read_ue(&mut self) -> Option<u32> {
+        let mut zeros = 0usize;
+        while self.read_bit()? == 0 {
+            zeros += 1;
+            if zeros > 31 {
+                return None;
+            }
+        }
+        if zeros == 0 {
+            return Some(0);
+        }
+        let suffix = self.read_bits(zeros)?;
+        ((1u32 << zeros) - 1).checked_add(suffix)
+    }
+
+    fn read_se(&mut self) -> Option<i32> {
+        let code = self.read_ue()?;
+        let mag = ((code + 1) >> 1) as i32;
+        Some(if (code & 1) != 0 { mag } else { -mag })
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+struct BitWriter {
+    bytes: Vec<u8>,
+    cur: u8,
+    bits_in_cur: u8,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl BitWriter {
+    fn new(cap: usize) -> Self {
+        Self {
+            bytes: Vec::with_capacity(cap),
+            cur: 0,
+            bits_in_cur: 0,
+        }
+    }
+
+    fn write_bit(&mut self, bit: u32) {
+        self.cur = (self.cur << 1) | ((bit & 1) as u8);
+        self.bits_in_cur += 1;
+        if self.bits_in_cur == 8 {
+            self.bytes.push(self.cur);
+            self.cur = 0;
+            self.bits_in_cur = 0;
+        }
+    }
+
+    fn write_ue(&mut self, val: u32) {
+        let code_num = u64::from(val) + 1;
+        let bits = 64 - code_num.leading_zeros() as usize;
+        let zeros = bits - 1;
+        for _ in 0..zeros {
+            self.write_bit(0);
+        }
+        for shift in (0..bits).rev() {
+            self.write_bit(((code_num >> shift) & 1) as u32);
+        }
+    }
+
+    fn copy_prefix_bits(&mut self, rbsp: &[u8], bit_count: usize) {
+        let full_bytes = bit_count >> 3;
+        let rem_bits = bit_count & 7;
+        for &b in &rbsp[..full_bytes] {
+            if self.bits_in_cur == 0 {
+                self.bytes.push(b);
+            } else {
+                for shift in (0..8).rev() {
+                    self.write_bit(u32::from((b >> shift) & 1));
+                }
+            }
+        }
+        if rem_bits > 0 {
+            let last = rbsp[full_bytes];
+            for shift in (8 - rem_bits..8).rev() {
+                self.write_bit(u32::from((last >> shift) & 1));
+            }
+        }
+    }
+
+    fn finish_rbsp(mut self) -> Vec<u8> {
+        // RBSP trailing stop bit `1` followed by zero-padding to byte alignment.
+        self.write_bit(1);
+        if self.bits_in_cur > 0 {
+            self.cur <<= 8 - self.bits_in_cur;
+            self.bytes.push(self.cur);
+        }
+        self.bytes
+    }
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn rbsp_unescape(nal_payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(nal_payload.len());
+    let mut zeros = 0u8;
+    for &b in nal_payload {
+        if zeros == 2 && b == 0x03 {
+            zeros = 0;
+            continue;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn rbsp_escape(nal_header: u8, rbsp: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(rbsp.len() + 8);
+    out.push(nal_header);
+    let mut zeros = 0u8;
+    for &b in rbsp {
+        if zeros == 2 && b <= 0x03 {
+            out.push(0x03);
+            zeros = 0;
+        }
+        out.push(b);
+        zeros = if b == 0 { zeros.saturating_add(1) } else { 0 };
+    }
+    out
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn skip_scaling_list(br: &mut BitReader<'_>, size: usize) -> Option<()> {
+    let mut last_scale = 8i32;
+    let mut next_scale = 8i32;
+    for _ in 0..size {
+        if next_scale != 0 {
+            let delta = br.read_se()?;
+            next_scale = (last_scale + delta + 256) & 255;
+        }
+        last_scale = if next_scale == 0 {
+            last_scale
+        } else {
+            next_scale
+        };
+    }
+    Some(())
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn skip_hrd_parameters(br: &mut BitReader<'_>) -> Option<()> {
+    let cpb_cnt_minus1 = br.read_ue()? as usize;
+    if cpb_cnt_minus1 > 31 {
+        return None;
+    }
+    let _ = br.read_bits(8)?; // bit_rate_scale (4) + cpb_size_scale (4)
+    for _ in 0..=cpb_cnt_minus1 {
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_bit()?;
+    }
+    let _ = br.read_bits(20)?; // 4 × 5-bit delay/offset lengths
+    Some(())
+}
+
+/// Patch an H.264 SPS NAL unit (without Annex-B start code) to declare
+/// `bitstream_restriction_flag = 1, max_num_reorder_frames = 0, max_dec_frame_buffering = max_num_ref_frames`
+/// whenever `pic_order_cnt_type == 0` and `bitstream_restriction_flag` was absent (`0`).
+///
+/// Returns `None` if the SPS already has `bitstream_restriction_flag == 1`, uses `poc_type != 0`,
+/// or is malformed, leaving the original NAL untouched.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub fn patch_h264_sps_zero_reorder(nal: &[u8]) -> Option<Vec<u8>> {
+    if nal.len() < 4 || (nal[0] & 0x1f) != 7 {
+        return None;
+    }
+    let rbsp = rbsp_unescape(&nal[1..]);
+    let mut br = BitReader::new(&rbsp);
+
+    let profile_idc = br.read_bits(8)?;
+    let _constraint_flags = br.read_bits(8)?;
+    let _level_idc = br.read_bits(8)?;
+    let _sps_id = br.read_ue()?;
+
+    if matches!(
+        profile_idc,
+        100 | 110 | 122 | 244 | 44 | 83 | 86 | 118 | 128 | 138 | 139 | 134 | 135
+    ) {
+        let chroma_format_idc = br.read_ue()?;
+        if chroma_format_idc == 3 {
+            let _ = br.read_bit()?; // separate_colour_plane_flag
+        }
+        let _ = br.read_ue()?; // bit_depth_luma_minus8
+        let _ = br.read_ue()?; // bit_depth_chroma_minus8
+        let _ = br.read_bit()?; // qpprime_y_zero_transform_bypass_flag
+        if br.read_bit()? != 0 {
+            let count = if chroma_format_idc != 3 { 8 } else { 12 };
+            for i in 0..count {
+                if br.read_bit()? != 0 {
+                    skip_scaling_list(&mut br, if i < 6 { 16 } else { 64 })?;
+                }
+            }
+        }
+    }
+
+    let _log2_max_frame_num_m4 = br.read_ue()?;
+    let poc_type = br.read_ue()?;
+    match poc_type {
+        0 => {
+            let _ = br.read_ue()?; // log2_max_pic_order_cnt_lsb_minus4
+        }
+        1 => {
+            // Only patch poc_type == 0 where decoders default max_num_reorder_frames to MaxDpbFrames.
+            return None;
+        }
+        2 => {
+            // poc_type == 2 already implies zero reordering.
+            return None;
+        }
+        _ => return None,
+    }
+
+    let max_num_ref_frames = br.read_ue()?;
+    let _gaps = br.read_bit()?;
+    let _pic_w_m1 = br.read_ue()?;
+    let _pic_h_m1 = br.read_ue()?;
+    let frame_mbs_only = br.read_bit()?;
+    if frame_mbs_only == 0 {
+        let _ = br.read_bit()?; // mb_adaptive_frame_field_flag
+    }
+    let _direct_8x8 = br.read_bit()?;
+    if br.read_bit()? != 0 {
+        // frame_cropping_flag
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+    }
+
+    let vui_flag_pos = br.bit_pos;
+    let vui_present = br.read_bit()?;
+    let max_dec_buf = max_num_ref_frames.clamp(1, 16);
+
+    if vui_present == 0 {
+        // Append minimal VUI with bitstream_restriction_flag = 1 and max_num_reorder_frames = 0.
+        let mut bw = BitWriter::new(rbsp.len() + 8);
+        bw.copy_prefix_bits(&rbsp, vui_flag_pos);
+        bw.write_bit(1); // vui_parameters_present_flag = 1
+        bw.write_bit(0); // aspect_ratio_info_present_flag
+        bw.write_bit(0); // overscan_info_present_flag
+        bw.write_bit(0); // video_signal_type_present_flag
+        bw.write_bit(0); // chroma_loc_info_present_flag
+        bw.write_bit(0); // timing_info_present_flag
+        bw.write_bit(0); // nal_hrd_parameters_present_flag
+        bw.write_bit(0); // vcl_hrd_parameters_present_flag
+        bw.write_bit(0); // pic_struct_present_flag
+        bw.write_bit(1); // bitstream_restriction_flag = 1
+        bw.write_bit(1); // motion_vectors_over_pic_boundaries_flag
+        bw.write_ue(0); // max_bytes_per_pic_denom
+        bw.write_ue(0); // max_bits_per_mb_denom
+        bw.write_ue(16); // log2_max_mv_length_horizontal
+        bw.write_ue(16); // log2_max_mv_length_vertical
+        bw.write_ue(0); // max_num_reorder_frames = 0 (zero reorder delay!)
+        bw.write_ue(max_dec_buf); // max_dec_frame_buffering
+        return Some(rbsp_escape(nal[0], &bw.finish_rbsp()));
+    }
+
+    // Parse existing VUI fields to locate `bitstream_restriction_flag`.
+    if br.read_bit()? != 0 {
+        let ar_idc = br.read_bits(8)?;
+        if ar_idc == 255 {
+            let _ = br.read_bits(32)?; // sar_width + sar_height
+        }
+    }
+    if br.read_bit()? != 0 {
+        let _ = br.read_bit()?; // overscan_appropriate_flag
+    }
+    if br.read_bit()? != 0 {
+        let _ = br.read_bits(4)?; // video_format (3) + video_full_range_flag (1)
+        if br.read_bit()? != 0 {
+            let _ = br.read_bits(24)?; // primaries + transfer + matrix
+        }
+    }
+    if br.read_bit()? != 0 {
+        let _ = br.read_ue()?;
+        let _ = br.read_ue()?;
+    }
+    if br.read_bit()? != 0 {
+        let _ = br.read_bits(32)?; // num_units_in_tick
+        let _ = br.read_bits(32)?; // time_scale
+        let _ = br.read_bit()?; // fixed_frame_rate_flag
+    }
+    let nal_hrd = br.read_bit()?;
+    if nal_hrd != 0 {
+        skip_hrd_parameters(&mut br)?;
+    }
+    let vcl_hrd = br.read_bit()?;
+    if vcl_hrd != 0 {
+        skip_hrd_parameters(&mut br)?;
+    }
+    if nal_hrd != 0 || vcl_hrd != 0 {
+        let _ = br.read_bit()?; // low_delay_hrd_flag
+    }
+    let _pic_struct = br.read_bit()?;
+
+    let br_flag_pos = br.bit_pos;
+    let br_flag = br.read_bit()?;
+    if br_flag != 0 {
+        // Bitstream restriction already present; leave untouched.
+        return None;
+    }
+
+    let mut bw = BitWriter::new(rbsp.len() + 8);
+    bw.copy_prefix_bits(&rbsp, br_flag_pos);
+    bw.write_bit(1); // bitstream_restriction_flag = 1
+    bw.write_bit(1); // motion_vectors_over_pic_boundaries_flag
+    bw.write_ue(0); // max_bytes_per_pic_denom
+    bw.write_ue(0); // max_bits_per_mb_denom
+    bw.write_ue(16); // log2_max_mv_length_horizontal
+    bw.write_ue(16); // log2_max_mv_length_vertical
+    bw.write_ue(0); // max_num_reorder_frames = 0
+    bw.write_ue(max_dec_buf); // max_dec_frame_buffering
+    Some(rbsp_escape(nal[0], &bw.finish_rbsp()))
 }
 
 /// Color matrix & nominal range parameters for NV12 -> BGRA8888 conversion.
@@ -1507,11 +1868,77 @@ mod tests {
         assert_eq!(
             out,
             vec![
-                0, 0, 0, 1, 0x67, 0xdd, // SPS
+                0, 0, 0, 1, 0x67, 0xdd, // SPS (short dummy -> untouched)
                 0, 0, 0, 1, 0x68, 0xee, // PPS
                 0, 0, 0, 1, 0x65, 0xbb, // IDR
             ]
         );
+    }
+
+    #[test]
+    fn h264_sps_zero_reorder_patch_preserves_vui_and_sets_zero_reorder() {
+        // Real captured Apple Screen Sharing 3840x1350 H.264 High Level 5.2 SPS
+        // (poc_type=0, max_num_ref_frames=9, full-range BT.709 VUI, bitstream_restriction_flag=0).
+        let apple_sps: Vec<u8> = [
+            0x27, 0x64, 0x00, 0x34, 0xac, 0x13, 0x14, 0x28, 0x03, 0xc0, 0x0a, 0xbf, 0x9a, 0x6e,
+            0x18, 0x1a, 0x02, 0x04,
+        ]
+        .to_vec();
+        let patched = patch_h264_sps_zero_reorder(&apple_sps)
+            .expect("Apple SPS with bitstream_restriction=0 must be patched");
+        assert_eq!(patched[0], 0x27);
+        // Re-running on the patched SPS must be a no-op because bitstream_restriction_flag is now 1.
+        assert!(patch_h264_sps_zero_reorder(&patched).is_none());
+
+        // Verify the patched RBSP parses cleanly and ends with max_num_reorder_frames=0, max_dec_frame_buffering=9.
+        let rbsp = rbsp_unescape(&patched[1..]);
+        let mut br = BitReader::new(&rbsp);
+        assert_eq!(br.read_bits(8), Some(100)); // High profile
+        assert_eq!(br.read_bits(8), Some(0));
+        assert_eq!(br.read_bits(8), Some(52)); // Level 5.2
+        assert_eq!(br.read_ue(), Some(0)); // sps_id
+        assert_eq!(br.read_ue(), Some(1)); // chroma_format_idc
+        assert_eq!(br.read_ue(), Some(0)); // bit_depth_luma_minus8
+        assert_eq!(br.read_ue(), Some(0)); // bit_depth_chroma_minus8
+        assert_eq!(br.read_bit(), Some(0)); // qpprime
+        assert_eq!(br.read_bit(), Some(0)); // scaling_matrix
+        assert_eq!(br.read_ue(), Some(8)); // log2_max_frame_num_minus4
+        assert_eq!(br.read_ue(), Some(0)); // poc_type
+        assert_eq!(br.read_ue(), Some(9)); // log2_max_poc_lsb_minus4
+        assert_eq!(br.read_ue(), Some(9)); // max_num_ref_frames
+        assert_eq!(br.read_bit(), Some(0)); // gaps
+        assert_eq!(br.read_ue(), Some(239)); // 3840/16 - 1
+        assert_eq!(br.read_ue(), Some(84)); // 1360/16 - 1
+        assert_eq!(br.read_bit(), Some(1)); // frame_mbs_only
+        assert_eq!(br.read_bit(), Some(1)); // direct_8x8
+        assert_eq!(br.read_bit(), Some(1)); // crop
+        assert_eq!(
+            (br.read_ue(), br.read_ue(), br.read_ue(), br.read_ue()),
+            (Some(0), Some(0), Some(0), Some(5))
+        );
+        assert_eq!(br.read_bit(), Some(1)); // vui_present
+        assert_eq!(br.read_bit(), Some(0)); // ar
+        assert_eq!(br.read_bit(), Some(0)); // overscan
+        assert_eq!(br.read_bit(), Some(1)); // video_signal
+        assert_eq!(br.read_bits(3), Some(5)); // video_format
+        assert_eq!(br.read_bit(), Some(1)); // full_range preserved!
+        assert_eq!(br.read_bit(), Some(1)); // colour_desc
+        assert_eq!(br.read_bits(8), Some(12)); // primaries
+        assert_eq!(br.read_bits(8), Some(13)); // transfer
+        assert_eq!(br.read_bits(8), Some(1)); // matrix BT.709 preserved!
+        assert_eq!(br.read_bit(), Some(0)); // chroma_loc
+        assert_eq!(br.read_bit(), Some(0)); // timing
+        assert_eq!(br.read_bit(), Some(0)); // nal_hrd
+        assert_eq!(br.read_bit(), Some(0)); // vcl_hrd
+        assert_eq!(br.read_bit(), Some(0)); // pic_struct
+        assert_eq!(br.read_bit(), Some(1)); // bitstream_restriction_flag = 1!
+        assert_eq!(br.read_bit(), Some(1)); // motion_vectors_over_pic_boundaries
+        assert_eq!(br.read_ue(), Some(0)); // max_bytes_per_pic_denom
+        assert_eq!(br.read_ue(), Some(0)); // max_bits_per_mb_denom
+        assert_eq!(br.read_ue(), Some(16)); // log2_max_mv_length_h
+        assert_eq!(br.read_ue(), Some(16)); // log2_max_mv_length_v
+        assert_eq!(br.read_ue(), Some(0)); // max_num_reorder_frames = 0!
+        assert_eq!(br.read_ue(), Some(9)); // max_dec_frame_buffering = 9!
     }
 
     #[test]
