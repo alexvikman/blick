@@ -8,8 +8,8 @@ use blick_vault::{
     WindowsModifierMap,
 };
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
-    prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
+    SharedString, Task, Window, div, prelude::*, px,
 };
 
 use crate::text_input::TextField;
@@ -41,6 +41,7 @@ pub struct SettingsView {
     editing_vault_dir: bool,
     update_state: UpdateState,
     status_note: Option<String>,
+    _browse_task: Option<Task<()>>,
 }
 
 impl EventEmitter<SettingsEvent> for SettingsView {}
@@ -71,7 +72,33 @@ impl SettingsView {
             editing_vault_dir: false,
             update_state,
             status_note: None,
+            _browse_task: None,
         }
+    }
+
+    fn browse_vault_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose folder for Blick encrypted vault".into()),
+        });
+        let task = cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.vault_dir_field =
+                                TextField::with_text(dir.display().to_string(), false);
+                            this.apply_vault_dir(cx);
+                        });
+                    }
+                });
+            }
+        });
+        self._browse_task = Some(task);
     }
 
     pub fn sync_state(
@@ -83,6 +110,10 @@ impl SettingsView {
         theme: Theme,
         cx: &mut Context<Self>,
     ) {
+        if !self.editing_vault_dir && self.config.vault_dir != config.vault_dir {
+            self.vault_dir_field =
+                TextField::with_text(config.vault_dir.display().to_string(), false);
+        }
         self.config = config;
         self.vault_exists = vault_exists;
         self.vault_unlocked = vault_unlocked;
@@ -829,6 +860,15 @@ impl Render for SettingsView {
                                                         theme,
                                                     )),
                                             )
+                                            .child(action_btn(
+                                                "settings-vault-browse",
+                                                "Browse…",
+                                                false,
+                                                theme,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.browse_vault_dir(cx);
+                                                }),
+                                            ))
                                             .child(action_btn(
                                                 "settings-vault-apply",
                                                 "Apply",

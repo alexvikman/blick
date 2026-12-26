@@ -53,6 +53,7 @@ pub struct FileTransferModal {
     active_tab: TransferTab,
     // Native RFB 003.889 (port 5900) transfer state
     rfb_dest_dir: String,
+    local_download_dir: PathBuf,
     download_path_input: TextField,
     download_input_focused: bool,
     // Optional SFTP browser state (lazily connected)
@@ -102,6 +103,7 @@ impl FileTransferModal {
             focus_handle,
             active_tab,
             rfb_dest_dir: "~/Desktop".to_string(),
+            local_download_dir: dirs::download_dir().unwrap_or_else(|| PathBuf::from(".")),
             download_path_input: TextField::new(false),
             download_input_focused: false,
             sftp_started: false,
@@ -164,12 +166,36 @@ impl FileTransferModal {
         self._op_task = Some(task);
     }
 
+    fn prompt_local_download_dir(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose local folder for downloaded files".into()),
+        });
+        let task = cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.local_download_dir = dir;
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        });
+        self._op_task = Some(task);
+    }
+
     fn start_rfb_download(&mut self, cx: &mut Context<Self>) {
         let remote = self.download_path_input.text().trim().to_string();
         if remote.is_empty() {
             return;
         }
-        let local_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+        let local_dir = self.local_download_dir.clone();
         self.screen_view.update(cx, |sv, cx| {
             sv.download_remote_path(remote, local_dir, cx);
         });
@@ -252,7 +278,7 @@ impl FileTransferModal {
     }
 
     fn download_entry_sftp(&mut self, entry: &SftpEntry, cx: &mut Context<Self>) {
-        let local_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+        let local_dir = self.local_download_dir.clone();
         let local_path = local_dir.join(&entry.name);
         let remote_path = entry.full_path.clone();
 
@@ -531,6 +557,7 @@ impl FileTransferModal {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(8.0))
                             .child(
                                 div()
                                     .text_size(px(12.5))
@@ -539,9 +566,42 @@ impl FileTransferModal {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_muted)
-                                    .child("Saves to your local Downloads folder"),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .max_w(px(230.0))
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .truncate()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(SharedString::from(format!(
+                                                "Save to: {}",
+                                                self.local_download_dir.display()
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("rfb-dl-browse-local")
+                                            .flex_shrink_0()
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(5.0))
+                                            .bg(theme.card_bg)
+                                            .border_1()
+                                            .border_color(theme.border_subtle)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.card_hover_bg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.prompt_local_download_dir(cx);
+                                            }))
+                                            .child("Browse…"),
+                                    ),
                             ),
                     )
                     .child(
@@ -566,15 +626,33 @@ impl FileTransferModal {
                             )
                             .child(
                                 div()
-                                    .id("rfb-dl-go")
-                                    .px(px(12.0))
+                                    .id("rfb-dl-browse-mac")
+                                    .px(px(10.0))
                                     .py(px(7.0))
                                     .rounded(px(6.0))
                                     .bg(theme.card_bg)
                                     .border_1()
                                     .border_color(theme.border_subtle)
                                     .text_size(px(12.0))
-                                    .text_color(theme.text_primary)
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme.card_hover_bg).text_color(theme.text_primary)
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.switch_tab(TransferTab::SftpBrowse, cx);
+                                    }))
+                                    .child("Browse Mac…"),
+                            )
+                            .child(
+                                div()
+                                    .id("rfb-dl-go")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.accent)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.accent_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.start_rfb_download(cx);

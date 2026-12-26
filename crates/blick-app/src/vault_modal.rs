@@ -2,9 +2,10 @@
 
 use std::path::PathBuf;
 
+use blick_vault::VaultStore;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
-    prelude::*, px,
+    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
+    SharedString, Task, Window, div, prelude::*, px,
 };
 use zeroize::Zeroizing;
 
@@ -27,6 +28,7 @@ pub enum VaultModalEvent {
         save_to_keychain: bool,
     },
     Unlock {
+        vault_dir: PathBuf,
         passphrase: Zeroizing<String>,
         save_to_keychain: bool,
     },
@@ -52,6 +54,7 @@ pub struct VaultModal {
     save_to_keychain: bool,
     has_keychain_key: bool,
     error: Option<String>,
+    _browse_task: Option<Task<()>>,
 }
 
 impl EventEmitter<VaultModalEvent> for VaultModal {}
@@ -86,7 +89,43 @@ impl VaultModal {
             save_to_keychain,
             has_keychain_key,
             error: None,
+            _browse_task: None,
         }
+    }
+
+    fn browse_vault_folder(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose folder for Blick encrypted vault".into()),
+        });
+        let task = cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            this.vault_dir =
+                                TextField::with_text(dir.display().to_string(), false);
+                            // Automatically switch between Create and Unlock based on whether the
+                            // chosen synced folder already contains a Blick vault.
+                            let already_exists = VaultStore::open(&dir).exists();
+                            this.mode = if already_exists {
+                                VaultModalMode::Unlock
+                            } else {
+                                VaultModalMode::Setup
+                            };
+                            this.active_field = ActiveField::Passphrase;
+                            this.error = None;
+                            cx.notify();
+                        });
+                    }
+                });
+            }
+        });
+        self._browse_task = Some(task);
     }
 
     pub fn set_error(&mut self, msg: String, cx: &mut Context<Self>) {
@@ -109,7 +148,7 @@ impl VaultModal {
                 ActiveField::Passphrase,
                 ActiveField::Confirm,
             ],
-            VaultModalMode::Unlock => &[ActiveField::Passphrase],
+            VaultModalMode::Unlock => &[ActiveField::VaultDir, ActiveField::Passphrase],
         };
         let cur = order
             .iter()
@@ -153,7 +192,15 @@ impl VaultModal {
                 });
             }
             VaultModalMode::Unlock => {
+                let raw_dir = self.vault_dir.text().trim();
+                if raw_dir.is_empty() {
+                    self.error = Some("Choose a folder path for the encrypted vault.".to_string());
+                    self.active_field = ActiveField::VaultDir;
+                    cx.notify();
+                    return;
+                }
                 cx.emit(VaultModalEvent::Unlock {
+                    vault_dir: PathBuf::from(raw_dir),
                     passphrase: Zeroizing::new(pass.to_string()),
                     save_to_keychain: self.save_to_keychain,
                 });
@@ -247,30 +294,60 @@ impl Render for VaultModal {
                                     }),
                             ),
                     )
-                    .when(is_setup, |el| {
-                        el.child(
-                            div()
-                                .id("vault-dir-field")
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.active_field = ActiveField::VaultDir;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.text_secondary)
-                                        .child("Vault Sync Folder"),
-                                )
-                                .child(self.vault_dir.render(
-                                    "~/Library/Mobile Documents/.../BlickVault",
-                                    self.active_field == ActiveField::VaultDir,
-                                    theme,
-                                )),
-                        )
-                    })
+                    .child(
+                        div()
+                            .id("vault-dir-field")
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_secondary)
+                                    .child("Vault Sync Folder"),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .id("vault-dir-input-wrap")
+                                            .flex_1()
+                                            .min_w_0()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.active_field = ActiveField::VaultDir;
+                                                cx.notify();
+                                            }))
+                                            .child(self.vault_dir.render(
+                                                "Choose folder (iCloud, OneDrive, Dropbox, Git…)",
+                                                self.active_field == ActiveField::VaultDir,
+                                                theme,
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("vault-dir-browse")
+                                            .flex_shrink_0()
+                                            .px(px(11.0))
+                                            .py(px(6.5))
+                                            .rounded(px(8.0))
+                                            .bg(theme.surface_bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(theme.card_hover_bg))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.browse_vault_folder(cx);
+                                            }))
+                                            .child("Browse…"),
+                                    ),
+                            ),
+                    )
                     .child(
                         div()
                             .id("vault-pass-field")

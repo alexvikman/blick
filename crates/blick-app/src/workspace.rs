@@ -766,11 +766,14 @@ impl Workspace {
                     }
                 }
                 VaultModalEvent::Unlock {
+                    vault_dir,
                     passphrase,
                     save_to_keychain,
                 } => {
+                    this.config.vault_dir = vault_dir.clone();
                     this.config.use_keychain_unlock = *save_to_keychain;
                     let _ = this.config.save();
+                    this.vault = VaultStore::open(vault_dir);
                     match this.vault.unlock_with_passphrase(passphrase) {
                         Ok(key) => {
                             if *save_to_keychain {
