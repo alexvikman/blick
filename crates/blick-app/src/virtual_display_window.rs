@@ -20,9 +20,9 @@ use gpui::{
     App, Bounds, Context, CursorStyle, Element, ElementId, Entity, FocusHandle, Focusable,
     GlobalElementId, Hitbox, HitboxBehavior, KeyDownEvent, KeyUpEvent, LayoutId,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent,
-    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, TouchPhase, WeakEntity, Window,
-    WindowBounds, WindowControlArea, WindowOptions, div, fill, point, prelude::*, px, relative,
-    size,
+    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, Task, TouchPhase, WeakEntity,
+    Window, WindowBounds, WindowControlArea, WindowOptions, div, fill, point, prelude::*, px,
+    relative, size,
 };
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
@@ -121,6 +121,8 @@ pub struct VirtualDisplayWindow {
     viewport_bounds: Bounds<Pixels>,
     mouse_buttons: u8,
     last_pointer_sent: Instant,
+    pending_pointer: Option<(u16, u16)>,
+    _pointer_flush_task: Option<Task<()>>,
     macos_hotkey_owner_id: u64,
     win_hook_owner_id: u64,
     #[cfg(target_os = "macos")]
@@ -218,6 +220,8 @@ impl VirtualDisplayWindow {
                     viewport_bounds: Bounds::default(),
                     mouse_buttons: 0,
                     last_pointer_sent: Instant::now() - Duration::from_secs(1),
+                    pending_pointer: None,
+                    _pointer_flush_task: None,
                     macos_hotkey_owner_id,
                     win_hook_owner_id,
                     #[cfg(target_os = "macos")]
@@ -306,7 +310,10 @@ impl VirtualDisplayWindow {
         cx.notify();
     }
 
-    fn map_point(&self, pos: Point<Pixels>, cx: &App) -> Option<(u16, u16)> {
+    fn map_point(&self, pos: Point<Pixels>, allow_outside: bool, cx: &App) -> Option<(u16, u16)> {
+        if !allow_outside && !self.viewport_bounds.contains(&pos) {
+            return None;
+        }
         let primary = self.primary.upgrade()?;
         let (fb_w, fb_h, screens, _, _) = primary.read(cx).secondary_display_info();
         let rect = resolve_secondary_display_rect(&screens, fb_w, fb_h);
@@ -319,19 +326,48 @@ impl VirtualDisplayWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let now = Instant::now();
-        if now.duration_since(self.last_pointer_sent) < Duration::from_millis(16) {
-            return;
-        }
-        let Some((rx, ry)) = self.map_point(event.position, cx) else {
+        const POINTER_INTERVAL: Duration = Duration::from_millis(8);
+        let Some((rx, ry)) = self.map_point(event.position, self.mouse_buttons != 0, cx) else {
+            self.pending_pointer = None;
+            self._pointer_flush_task = None;
             return;
         };
-        if let Some(primary) = self.primary.upgrade() {
-            self.last_pointer_sent = now;
-            let buttons = self.mouse_buttons;
-            primary.update(cx, |screen, _cx| {
-                screen.forward_secondary_pointer(rx, ry, buttons);
-            });
+        let now = Instant::now();
+        let elapsed = now.duration_since(self.last_pointer_sent);
+        if elapsed >= POINTER_INTERVAL {
+            self.pending_pointer = None;
+            self._pointer_flush_task = None;
+            if let Some(primary) = self.primary.upgrade() {
+                self.last_pointer_sent = now;
+                let buttons = self.mouse_buttons;
+                primary.update(cx, |screen, _cx| {
+                    screen.forward_secondary_pointer(rx, ry, buttons);
+                });
+            }
+        } else {
+            self.pending_pointer = Some((rx, ry));
+            if self._pointer_flush_task.is_none() {
+                let remaining = POINTER_INTERVAL - elapsed;
+                self._pointer_flush_task = Some(cx.spawn(async move |weak, cx| {
+                    cx.background_executor().timer(remaining).await;
+                    cx.update(|cx| {
+                        if let Some(entity) = weak.upgrade() {
+                            entity.update(cx, |this, cx| {
+                                this._pointer_flush_task = None;
+                                if let Some((fx, fy)) = this.pending_pointer.take()
+                                    && let Some(primary) = this.primary.upgrade()
+                                {
+                                    this.last_pointer_sent = Instant::now();
+                                    let buttons = this.mouse_buttons;
+                                    primary.update(cx, |screen, _cx| {
+                                        screen.forward_secondary_pointer(fx, fy, buttons);
+                                    });
+                                }
+                            });
+                        }
+                    });
+                }));
+            }
         }
     }
 
@@ -342,12 +378,15 @@ impl VirtualDisplayWindow {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
-        let bit = mouse_button_bit(event.button);
-        self.mouse_buttons |= bit;
-        let Some((rx, ry)) = self.map_point(event.position, cx) else {
+        let Some((rx, ry)) = self.map_point(event.position, false, cx) else {
             return;
         };
+        self.pending_pointer = None;
+        self._pointer_flush_task = None;
+        let bit = mouse_button_bit(event.button);
+        self.mouse_buttons |= bit;
         if let Some(primary) = self.primary.upgrade() {
+            self.last_pointer_sent = Instant::now();
             let buttons = self.mouse_buttons;
             primary.update(cx, |screen, _cx| {
                 screen.forward_secondary_pointer(rx, ry, buttons);
@@ -361,15 +400,18 @@ impl VirtualDisplayWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.pending_pointer = None;
+        self._pointer_flush_task = None;
         let bit = mouse_button_bit(event.button);
         if (self.mouse_buttons & bit) == 0 {
             return;
         }
         self.mouse_buttons &= !bit;
-        let Some((rx, ry)) = self.map_point(event.position, cx) else {
+        let Some((rx, ry)) = self.map_point(event.position, true, cx) else {
             return;
         };
         if let Some(primary) = self.primary.upgrade() {
+            self.last_pointer_sent = Instant::now();
             let buttons = self.mouse_buttons;
             primary.update(cx, |screen, _cx| {
                 screen.forward_secondary_pointer(rx, ry, buttons);
@@ -383,7 +425,7 @@ impl VirtualDisplayWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((rx, ry)) = self.map_point(event.position, cx) else {
+        let Some((rx, ry)) = self.map_point(event.position, false, cx) else {
             return;
         };
         let (dx_pts, dy_pts, continuous) = match event.delta {
@@ -423,7 +465,7 @@ impl VirtualDisplayWindow {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((rx, ry)) = self.map_point(event.position, cx) else {
+        let Some((rx, ry)) = self.map_point(event.position, false, cx) else {
             return;
         };
         let phase = match event.phase {

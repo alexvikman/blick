@@ -1171,6 +1171,31 @@ impl Workspace {
         let standalone = self.is_standalone_window;
         let theme = self.theme.clone();
 
+        // Pre-compute the exact stage canvas dimensions (subtracting the left rail and titlebar)
+        // so macOS creates the virtual display at the final size on first connect without an
+        // immediate second resize.
+        let mut conn = conn;
+        if conn.initial_viewport.is_none() {
+            let vp = window.viewport_size();
+            let titlebar_h = if window.is_fullscreen() {
+                0.0
+            } else {
+                theme.titlebar_height
+            };
+            let rail_w = if !standalone && self.sidebar_open && !window.is_fullscreen() {
+                theme.rail_width
+            } else {
+                0.0
+            };
+            let w_pts = (f32::from(vp.width) - rail_w)
+                .round()
+                .clamp(800.0, 3840.0) as u16;
+            let h_pts = (f32::from(vp.height) - titlebar_h)
+                .round()
+                .clamp(600.0, 2160.0) as u16;
+            conn.initial_viewport = Some((w_pts, h_pts, window.scale_factor()));
+        }
+
         let view = cx.new(|cx| {
             let mut v = ScreenView::new(
                 conn,

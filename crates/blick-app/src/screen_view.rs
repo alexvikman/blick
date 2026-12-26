@@ -250,6 +250,9 @@ pub struct ScreenView {
     mouse_buttons: u8,
     hover_pos: Option<Point<Pixels>>,
     last_pointer_sent: Instant,
+    last_sent_pointer: Option<(u16, u16, u8)>,
+    pending_pointer: Option<(u16, u16)>,
+    _pointer_flush_task: Option<Task<()>>,
     last_local_modifiers: ModifierState,
     remote_modifiers: ModifierState,
     /// Set while a Windows `AltGr` (`Ctrl+Alt`) chord just produced a printable glyph so
@@ -464,6 +467,9 @@ impl ScreenView {
             mouse_buttons: 0,
             hover_pos: None,
             last_pointer_sent: Instant::now() - Duration::from_secs(1),
+            last_sent_pointer: None,
+            pending_pointer: None,
+            _pointer_flush_task: None,
             last_local_modifiers: ModifierState::default(),
             remote_modifiers: ModifierState::default(),
             windows_altgr_suppressed: false,
@@ -1469,6 +1475,9 @@ impl ScreenView {
         self._ssh_tunnel = None;
         self._event_task = None;
         self._reconnect_delay_task = None;
+        self.pending_pointer = None;
+        self._pointer_flush_task = None;
+        self.last_sent_pointer = None;
         self.state = ConnectionState::Disconnected;
         cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
@@ -2009,25 +2018,64 @@ impl ScreenView {
     }
 
     fn map_window_point_to_remote(&self, pos: Point<Pixels>) -> Option<(u16, u16)> {
-        if self.fb_width == 0 || self.fb_height == 0 {
-            return None;
+        self.map_window_point_to_remote_opt(pos, true)
+    }
+
+    fn map_window_point_to_remote_opt(
+        &self,
+        pos: Point<Pixels>,
+        allow_outside: bool,
+    ) -> Option<(u16, u16)> {
+        map_viewport_point_to_remote(
+            pos,
+            self.viewport_bounds,
+            self.active_source_rect(),
+            self.fb_width,
+            self.fb_height,
+            allow_outside,
+        )
+    }
+
+    fn send_pointer_dedup(&mut self, rx: u16, ry: u16, buttons: u8) {
+        if self.last_sent_pointer == Some((rx, ry, buttons)) {
+            return;
         }
-        let vb = self.viewport_bounds;
-        let vw = f32::from(vb.size.width);
-        let vh = f32::from(vb.size.height);
-        if vw <= 1.0 || vh <= 1.0 {
-            return None;
+        if let Some(ref session) = self.session {
+            self.last_pointer_sent = Instant::now();
+            self.last_sent_pointer = Some((rx, ry, buttons));
+            session.send_pointer(rx, ry, buttons);
         }
-        let rel_x = ((f32::from(pos.x) - f32::from(vb.origin.x)) / vw).clamp(0.0, 1.0);
-        let rel_y = ((f32::from(pos.y) - f32::from(vb.origin.y)) / vh).clamp(0.0, 1.0);
-        let (sx, sy, sw, sh) = self.active_source_rect();
-        let rx = (sx + rel_x * (sw - 1.0).max(0.0))
-            .clamp(0.0, self.fb_width.saturating_sub(1) as f32)
-            .round() as u16;
-        let ry = (sy + rel_y * (sh - 1.0).max(0.0))
-            .clamp(0.0, self.fb_height.saturating_sub(1) as f32)
-            .round() as u16;
-        Some((rx, ry))
+    }
+
+    fn schedule_pointer_flush(&mut self, remaining: Duration, cx: &mut Context<Self>) {
+        if self._pointer_flush_task.is_some() {
+            return;
+        }
+        self._pointer_flush_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(remaining).await;
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, _cx| {
+                        this._pointer_flush_task = None;
+                        if let Some((rx, ry)) = this.pending_pointer.take() {
+                            if this.observe_only {
+                                if this.assist_cursor_active
+                                    && this.apple_889
+                                    && this.supports_assist_cursor
+                                    && this.assist_cursor_enabled
+                                    && let Some(ref session) = this.session
+                                {
+                                    this.last_pointer_sent = Instant::now();
+                                    session.send_assist_cursor(true, rx, ry, 0);
+                                }
+                            } else {
+                                this.send_pointer_dedup(rx, ry, this.mouse_buttons);
+                            }
+                        }
+                    });
+                }
+            });
+        }));
     }
 
     fn sync_system_key_capture(&self, window: &Window) {
@@ -2067,6 +2115,8 @@ impl ScreenView {
 
     /// Release all held remote keyboard modifiers, pressed keys, and mouse buttons.
     pub fn release_all_input(&mut self) {
+        self.pending_pointer = None;
+        self._pointer_flush_task = None;
         self.release_all_modifiers();
         if self.assist_cursor_active {
             self.assist_cursor_active = false;
@@ -2179,51 +2229,81 @@ impl ScreenView {
             self.fullscreen_hud_visible = false;
             cx.notify();
         }
-        // Coalesce pointer-move packets to ~60Hz (16ms) so 120Hz trackpads never flood screensharingd.
+        // Coalesce pointer-move packets to 125 Hz (8 ms) WITH a guaranteed trailing flush so
+        // fast sweeps (e.g. across the macOS Dock) never drop the final resting hover position.
+        // Only clamp outside `viewport_bounds` while actively dragging (`mouse_buttons != 0`) so
+        // moving into black pillarboxes or up to the Windows Close button never triggers macOS
+        // Hot Corners.
+        const POINTER_INTERVAL: Duration = Duration::from_millis(8);
         let now = Instant::now();
-        let should_send = now.duration_since(self.last_pointer_sent) >= Duration::from_millis(16);
-        if self.observe_only
-            && self.assist_cursor_active
-            && self.apple_889
-            && self.supports_assist_cursor
-            && self.assist_cursor_enabled
-            && should_send
-            && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
-            && let Some(ref session) = self.session
-        {
-            self.last_pointer_sent = now;
-            session.send_assist_cursor(true, rx, ry, 0);
-        }
-        if !self.observe_only
-            && should_send
-            && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
-            && let Some(ref session) = self.session
-        {
-            self.last_pointer_sent = now;
-            session.send_pointer(rx, ry, self.mouse_buttons);
-            // If the user is dragging inside the remote Mac near the edge of the canvas and
-            // we have not yet received an automatic 0x20 ServerSentDrag, query it once via 0x0e.
-            if (self.mouse_buttons & 1) != 0
+        let elapsed = now.duration_since(self.last_pointer_sent);
+        let should_send = elapsed >= POINTER_INTERVAL;
+
+        if self.observe_only {
+            if self.assist_cursor_active
                 && self.apple_889
-                && self.supports_drag_drop
-                && self.remote_drag_paths.is_empty()
-                && !self.queried_remote_drag_this_press
+                && self.supports_assist_cursor
+                && self.assist_cursor_enabled
+                && let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, true)
             {
-                let b = self.viewport_bounds;
-                let px_x = f32::from(event.position.x);
-                let px_y = f32::from(event.position.y);
-                let left = f32::from(b.origin.x);
-                let top = f32::from(b.origin.y);
-                let right = left + f32::from(b.size.width);
-                let bottom = top + f32::from(b.size.height);
-                let near_edge = (px_x - left) < 16.0
-                    || (right - px_x) < 16.0
-                    || (px_y - top) < 16.0
-                    || (bottom - px_y) < 16.0;
-                if near_edge {
-                    self.queried_remote_drag_this_press = true;
-                    let _ = session.query_remote_drag();
+                if should_send {
+                    self.pending_pointer = None;
+                    self._pointer_flush_task = None;
+                    if let Some(ref session) = self.session {
+                        self.last_pointer_sent = now;
+                        session.send_assist_cursor(true, rx, ry, 0);
+                    }
+                } else {
+                    self.pending_pointer = Some((rx, ry));
+                    self.schedule_pointer_flush(POINTER_INTERVAL - elapsed, cx);
                 }
+            }
+            return;
+        }
+
+        let allow_outside = self.mouse_buttons != 0;
+        let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, allow_outside)
+        else {
+            // Pointer moved outside the remote Mac canvas (e.g. into black letterbox/pillarbox
+            // or toward the window titlebar/Close button): drop any pending move so macOS does
+            // not slam into a screen corner.
+            self.pending_pointer = None;
+            self._pointer_flush_task = None;
+            return;
+        };
+
+        if should_send {
+            self.pending_pointer = None;
+            self._pointer_flush_task = None;
+            self.send_pointer_dedup(rx, ry, self.mouse_buttons);
+        } else {
+            self.pending_pointer = Some((rx, ry));
+            self.schedule_pointer_flush(POINTER_INTERVAL - elapsed, cx);
+        }
+
+        // If the user is dragging inside the remote Mac near the edge of the canvas and
+        // we have not yet received an automatic 0x20 ServerSentDrag, query it once via 0x0e.
+        if (self.mouse_buttons & 1) != 0
+            && self.apple_889
+            && self.supports_drag_drop
+            && self.remote_drag_paths.is_empty()
+            && !self.queried_remote_drag_this_press
+            && let Some(ref session) = self.session
+        {
+            let b = self.viewport_bounds;
+            let px_x = f32::from(event.position.x);
+            let px_y = f32::from(event.position.y);
+            let left = f32::from(b.origin.x);
+            let top = f32::from(b.origin.y);
+            let right = left + f32::from(b.size.width);
+            let bottom = top + f32::from(b.size.height);
+            let near_edge = (px_x - left) < 16.0
+                || (right - px_x) < 16.0
+                || (px_y - top) < 16.0
+                || (bottom - px_y) < 16.0;
+            if near_edge {
+                self.queried_remote_drag_this_press = true;
+                let _ = session.query_remote_drag();
             }
         }
     }
@@ -2235,12 +2315,16 @@ impl ScreenView {
         cx: &mut Context<Self>,
     ) {
         self.focus_handle.focus(window, cx);
+        let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, false) else {
+            return;
+        };
+        self.pending_pointer = None;
+        self._pointer_flush_task = None;
         if self.observe_only {
             if event.button == MouseButton::Left
                 && self.apple_889
                 && self.supports_assist_cursor
                 && self.assist_cursor_enabled
-                && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
                 && let Some(ref session) = self.session
             {
                 self.assist_cursor_active = true;
@@ -2254,11 +2338,7 @@ impl ScreenView {
             self.queried_remote_drag_this_press = false;
         }
         self.mouse_buttons |= bit;
-        if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
-            && let Some(ref session) = self.session
-        {
-            session.send_pointer(rx, ry, self.mouse_buttons);
-        }
+        self.send_pointer_dedup(rx, ry, self.mouse_buttons);
     }
 
     fn on_mouse_up(
@@ -2267,6 +2347,8 @@ impl ScreenView {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        self.pending_pointer = None;
+        self._pointer_flush_task = None;
         if self.observe_only {
             if event.button == MouseButton::Left && self.assist_cursor_active {
                 self.assist_cursor_active = false;
@@ -2288,10 +2370,8 @@ impl ScreenView {
         if bit == 1 {
             self.queried_remote_drag_this_press = false;
         }
-        if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
-            && let Some(ref session) = self.session
-        {
-            session.send_pointer(rx, ry, self.mouse_buttons);
+        if let Some((rx, ry)) = self.map_window_point_to_remote(event.position) {
+            self.send_pointer_dedup(rx, ry, self.mouse_buttons);
         }
     }
 
@@ -2304,7 +2384,7 @@ impl ScreenView {
         if self.observe_only {
             return;
         }
-        let Some((rx, ry)) = self.map_window_point_to_remote(event.position) else {
+        let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, false) else {
             return;
         };
         let Some(ref session) = self.session else {
@@ -2346,7 +2426,7 @@ impl ScreenView {
         if self.observe_only || !self.apple_889 {
             return;
         }
-        let Some((rx, ry)) = self.map_window_point_to_remote(event.position) else {
+        let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, false) else {
             return;
         };
         let Some(ref session) = self.session else {
@@ -3787,4 +3867,76 @@ fn update_remote_cursor(view: &mut ScreenView, cur: &blick_rfb::RemoteCursor) {
     }
     view.remote_cursor_gen = cur.generation;
     view.remote_cursor_style = classify_remote_cursor(cur);
+}
+
+/// Map a window pixel point into remote framebuffer coordinates.
+///
+/// When `allow_outside` is `false` (hovering / clicking without an active drag), points outside
+/// `viewport` (e.g. inside black letterbox/pillarbox margins or moving up toward the Windows
+/// titlebar / Close button) return `None` so they never clamp into a macOS Hot Corner.
+fn map_viewport_point_to_remote(
+    pos: Point<Pixels>,
+    viewport: Bounds<Pixels>,
+    source_rect: (f32, f32, f32, f32),
+    fb_width: u32,
+    fb_height: u32,
+    allow_outside: bool,
+) -> Option<(u16, u16)> {
+    if fb_width == 0 || fb_height == 0 {
+        return None;
+    }
+    let vw = f32::from(viewport.size.width);
+    let vh = f32::from(viewport.size.height);
+    if vw <= 1.0 || vh <= 1.0 {
+        return None;
+    }
+    if !allow_outside && !viewport.contains(&pos) {
+        return None;
+    }
+    let rel_x = ((f32::from(pos.x) - f32::from(viewport.origin.x)) / vw).clamp(0.0, 1.0);
+    let rel_y = ((f32::from(pos.y) - f32::from(viewport.origin.y)) / vh).clamp(0.0, 1.0);
+    let (sx, sy, sw, sh) = source_rect;
+    let rx = (sx + rel_x * (sw - 1.0).max(0.0))
+        .clamp(0.0, fb_width.saturating_sub(1) as f32)
+        .round() as u16;
+    let ry = (sy + rel_y * (sh - 1.0).max(0.0))
+        .clamp(0.0, fb_height.saturating_sub(1) as f32)
+        .round() as u16;
+    Some((rx, ry))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn outside_viewport_hover_does_not_clamp_into_macos_hot_corner() {
+        // Super-ultrawide window (5120x1400) with centered 3840x1350 remote Mac canvas:
+        // left/right pillarboxes sit outside x=[640..4480], titlebar sits above y=36.
+        let vp = Bounds::new(point(px(640.0), px(36.0)), size(px(3840.0), px(1350.0)));
+        let src = (0.0, 0.0, 3840.0, 1350.0);
+
+        // Moving into the right pillarbox and up toward Windows Close (5100, 10) while hovering
+        // MUST return None instead of clamping to macOS top-right Hot Corner (3839, 0).
+        assert_eq!(
+            map_viewport_point_to_remote(point(px(5100.0), px(10.0)), vp, src, 3840, 1350, false),
+            None
+        );
+        assert_eq!(
+            map_viewport_point_to_remote(point(px(4600.0), px(500.0)), vp, src, 3840, 1350, false),
+            None
+        );
+
+        // Hovering inside the canvas maps accurately.
+        assert_eq!(
+            map_viewport_point_to_remote(point(px(2560.0), px(711.0)), vp, src, 3840, 1350, false),
+            Some((1920, 675))
+        );
+
+        // Active drag (`allow_outside = true`) still clamps cleanly to the remote edge.
+        assert_eq!(
+            map_viewport_point_to_remote(point(px(5100.0), px(10.0)), vp, src, 3840, 1350, true),
+            Some((3839, 0))
+        );
+    }
 }
