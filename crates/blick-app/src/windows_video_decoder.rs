@@ -292,8 +292,8 @@ fn nv12_to_bgra(
         let y_row = &y_plane[row * y_stride..row * y_stride + width];
         let uv_row = &uv_plane[(row >> 1) * uv_stride..];
         let dst_row = &mut out[row * width * 4..(row + 1) * width * 4];
-        for col in 0..width {
-            let y = i32::from(y_row[col]);
+        for (col, &y_val) in y_row.iter().enumerate() {
+            let y = i32::from(y_val);
             let uv_idx = col & !1;
             let cb = i32::from(uv_row[uv_idx]) - 128;
             let cr = i32::from(uv_row[uv_idx + 1]) - 128;
