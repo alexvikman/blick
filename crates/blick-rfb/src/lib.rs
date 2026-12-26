@@ -27,12 +27,15 @@ use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
 pub use apple_media::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
-pub use apple_proto::{ClipboardContent, ClipboardImageFormat};
+pub use apple_proto::{ClipboardContent, ClipboardImageFormat, KeyboardInputSource};
 pub use file_copy::FileTransferDirection;
 pub use framebuffer::{
     DirtyRect, DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE,
 };
-pub use keysym::{ModifierState, char_to_keysym, gpui_key_to_keysym, gpui_key_to_keysym_for_mode, x11};
+pub use keysym::{
+    ModifierState, char_to_keysym, gpui_key_to_keysym, gpui_key_to_keysym_for_mode,
+    gpui_key_to_mac_keycode, keysym_to_mac_keycode, mac_keycode, x11,
+};
 pub use profiler::SessionProfiler;
 
 /// Quality / compression profile negotiated with the remote Mac.
@@ -170,11 +173,21 @@ pub enum RfbCommand {
         x: u16,
         y: u16,
         continuous: bool,
+        scroll_phase: u32,
+        momentum_phase: u32,
+    },
+    Pinch {
+        magnification: f64,
+        x: u16,
+        y: u16,
+        phase: u64,
     },
     Key {
         keysym: u32,
         down: bool,
+        mac_keycode: Option<u16>,
     },
+    SetKeyboardInputSource(String),
     Clipboard(String),
     ClipboardImagePng(Vec<u8>),
     RequestFullRefresh,
@@ -239,6 +252,11 @@ pub enum RfbEvent {
         encrypted: bool,
         supports_virtual_display: bool,
         supports_file_copy: bool,
+        supports_keyboard_sync: bool,
+    },
+    KeyboardInputSourceChanged {
+        input_source_id: String,
+        flags: u32,
     },
     DisplayModeChanged {
         on_virtual_display: bool,
@@ -456,12 +474,39 @@ impl RfbSession {
 
     /// Send a smooth scroll event (uses Apple `0x17` scroll-wheel on `003.889`, wheel bits on `003.008`).
     pub fn send_scroll(&self, dx_points: i32, dy_points: i32, x: u16, y: u16, continuous: bool) {
+        self.send_scroll_with_phase(dx_points, dy_points, x, y, continuous, 0, 0);
+    }
+
+    /// Send a smooth scroll event with CoreGraphics trackpad scroll & momentum phases (`0x17`, kind 11).
+    #[allow(clippy::too_many_arguments)]
+    pub fn send_scroll_with_phase(
+        &self,
+        dx_points: i32,
+        dy_points: i32,
+        x: u16,
+        y: u16,
+        continuous: bool,
+        scroll_phase: u32,
+        momentum_phase: u32,
+    ) {
         let _ = self.cmd_tx.send(RfbCommand::Scroll {
             dx_points,
             dy_points,
             x,
             y,
             continuous,
+            scroll_phase,
+            momentum_phase,
+        });
+    }
+
+    /// Send a trackpad pinch-to-zoom / magnify gesture (`0x17`, version 2, kind 3).
+    pub fn send_pinch(&self, magnification: f64, x: u16, y: u16, phase: u64) {
+        let _ = self.cmd_tx.send(RfbCommand::Pinch {
+            magnification,
+            x,
+            y,
+            phase,
         });
     }
 
@@ -479,9 +524,27 @@ impl RfbSession {
         });
     }
 
-    /// Send a single RFB key press/release event.
+    /// Send a single RFB key press/release event, automatically supplying a macOS hardware
+    /// `CGKeyCode` for layout-invariant modifier, navigation, editing, and function keys.
     pub fn send_key(&self, keysym: u32, down: bool) {
-        let _ = self.cmd_tx.send(RfbCommand::Key { keysym, down });
+        self.send_key_with_keycode(keysym, keysym_to_mac_keycode(keysym), down);
+    }
+
+    /// Send a key press/release with an explicit optional macOS Carbon `CGKeyCode` for
+    /// Apple `0x17` (`kind = 12`) hardware key delivery.
+    pub fn send_key_with_keycode(&self, keysym: u32, mac_keycode: Option<u16>, down: bool) {
+        let _ = self.cmd_tx.send(RfbCommand::Key {
+            keysym,
+            down,
+            mac_keycode,
+        });
+    }
+
+    /// Switch the remote Mac's active TIS keyboard input source (`0x1a`, e.g. `"com.apple.keylayout.Swedish-Pro"`).
+    pub fn set_keyboard_input_source(&self, input_source_id: impl Into<String>) {
+        let _ = self
+            .cmd_tx
+            .send(RfbCommand::SetKeyboardInputSource(input_source_id.into()));
     }
 
     /// Send a full chord (e.g. `Cmd+Option+Esc` or `Ctrl+Cmd+Q`) atomically.

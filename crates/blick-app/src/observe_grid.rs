@@ -258,6 +258,7 @@ impl ObserveGridView {
             }
             RfbEvent::ScreensChanged(_)
             | RfbEvent::DisplayModeChanged { .. }
+            | RfbEvent::KeyboardInputSourceChanged { .. }
             | RfbEvent::ClipboardText(_)
             | RfbEvent::ClipboardImagePng(_)
             | RfbEvent::FileTransferProgress { .. }

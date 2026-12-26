@@ -281,7 +281,9 @@ async fn run_session_inner(
     let mut apple_supports_display = false;
     let mut supports_virtual_display = false;
     let mut supports_file_copy = false;
+    let mut supports_keyboard_sync = false;
     let mut encrypted = false;
+    let mut v2_key_session_key: Option<[u8; 16]> = ard_wrap_key.as_ref().map(|k| **k);
 
     let desktop_name = if apple_889 {
         let ext = parse_extended_server_init(&name_raw);
@@ -289,6 +291,7 @@ async fn run_session_inner(
         apple_supports_display = ext.supports_client_msg(cli_msg::SET_DISPLAY);
         supports_virtual_display = ext.supports_client_msg(cli_msg::SET_DISPLAY_CONFIGURATION);
         supports_file_copy = ext.supports_client_msg(cli_msg::FILE_COPY);
+        supports_keyboard_sync = ext.supports_client_msg(cli_msg::SET_KEYBOARD_INPUT_SOURCE);
         let supports_enc = ext.supports_client_msg(cli_msg::SET_ENCRYPTION);
         debug!(
             name = %ext.desktop_name,
@@ -298,6 +301,7 @@ async fn run_session_inner(
             apple_supports_display,
             supports_virtual_display,
             supports_file_copy,
+            supports_keyboard_sync,
             "Parsed Apple RFB 003.889 extended ServerInit"
         );
 
@@ -322,6 +326,7 @@ async fn run_session_inner(
             let (key, iv) = read_initial_rekey(&mut reader, wrap_key).await?;
             reader.enable_encryption(&key, iv);
             writer.enable_encryption(&key, iv);
+            v2_key_session_key = Some(key);
             encrypted = true;
             profiler.milestone("rekey_done", "AES-128-CBC+SHA1 record layer active");
             debug!("Apple RFB 003.889 AES-128-CBC + SHA-1 record layer active");
@@ -436,6 +441,7 @@ async fn run_session_inner(
         encrypted,
         supports_virtual_display,
         supports_file_copy,
+        supports_keyboard_sync,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop
@@ -472,6 +478,8 @@ async fn run_session_inner(
                         dx_points: pdx,
                         dy_points: pdy,
                         continuous: pc,
+                        scroll_phase: psp,
+                        momentum_phase: pmp,
                         ..
                     })),
                     WireOut::Command(RfbCommand::Scroll {
@@ -480,9 +488,19 @@ async fn run_session_inner(
                         x,
                         y,
                         continuous: cc,
+                        scroll_phase: csp,
+                        momentum_phase: cmp,
                     }),
                 ) = (batch.last(), &next)
                     && pc == cc
+                    && psp == csp
+                    && pmp == cmp
+                    && !matches!(
+                        *csp,
+                        apple_proto::scroll_phase::BEGAN
+                            | apple_proto::scroll_phase::ENDED
+                            | apple_proto::scroll_phase::CANCELLED
+                    )
                 {
                     *batch.last_mut().unwrap() = WireOut::Command(RfbCommand::Scroll {
                         dx_points: pdx.saturating_add(*cdx),
@@ -490,6 +508,8 @@ async fn run_session_inner(
                         x: *x,
                         y: *y,
                         continuous: *cc,
+                        scroll_phase: *csp,
+                        momentum_phase: *cmp,
                     });
                     continue;
                 }
@@ -584,15 +604,27 @@ async fn run_session_inner(
                             x,
                             y,
                             continuous,
+                            scroll_phase,
+                            momentum_phase,
                         } => {
-                            if obs_w.load(Ordering::Relaxed) || (dx_points == 0 && dy_points == 0) {
+                            let has_phase = scroll_phase != 0 || momentum_phase != 0;
+                            if obs_w.load(Ordering::Relaxed)
+                                || (dx_points == 0 && dy_points == 0 && !has_phase)
+                            {
                                 Ok(())
                             } else if apple_889 && apple_supports_scroll {
-                                let msg = apple_proto::scroll_wheel_event(
-                                    dx_points, dy_points, x, y, continuous,
+                                let msg = apple_proto::scroll_wheel_event_with_phase(
+                                    dx_points,
+                                    dy_points,
+                                    x,
+                                    y,
+                                    continuous,
+                                    scroll_phase,
+                                    momentum_phase,
+                                    0,
                                 );
                                 writer.write_all(&msg).await
-                            } else {
+                            } else if dx_points != 0 || dy_points != 0 {
                                 send_legacy_wheel_pulses(
                                     &mut writer,
                                     dx_points,
@@ -606,15 +638,66 @@ async fn run_session_inner(
                                     },
                                 )
                                 .await
+                            } else {
+                                Ok(())
                             }
                         }
-                        RfbCommand::Key { keysym, down } => {
+                        RfbCommand::Pinch {
+                            magnification,
+                            x,
+                            y,
+                            phase,
+                        } => {
+                            if !obs_w.load(Ordering::Relaxed) && apple_889 && apple_supports_scroll {
+                                let msg = apple_proto::pinch_gesture_event(
+                                    magnification,
+                                    x,
+                                    y,
+                                    phase,
+                                );
+                                writer.write_all(&msg).await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::Key {
+                            keysym,
+                            down,
+                            mac_keycode,
+                        } => {
                             if !obs_w.load(Ordering::Relaxed) {
-                                let mut buf = [0u8; 8];
-                                buf[0] = 4;
-                                buf[1] = u8::from(down);
-                                buf[4..8].copy_from_slice(&keysym.to_be_bytes());
-                                writer.write_all(&buf).await
+                                if apple_889
+                                    && apple_supports_scroll
+                                    && let Some(ref key_bytes) = v2_key_session_key
+                                    && let Some(kc) = mac_keycode
+                                {
+                                    let msg = apple_proto::v2_key_event(
+                                        key_bytes, keysym, kc, 0, down,
+                                    );
+                                    writer.write_all(&msg).await
+                                } else {
+                                    let mut buf = [0u8; 8];
+                                    buf[0] = 4;
+                                    buf[1] = u8::from(down);
+                                    buf[4..8].copy_from_slice(&keysym.to_be_bytes());
+                                    writer.write_all(&buf).await
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::SetKeyboardInputSource(source_id) => {
+                            if !obs_w.load(Ordering::Relaxed)
+                                && apple_889
+                                && supports_keyboard_sync
+                            {
+                                match apple_proto::set_keyboard_input_source(&source_id) {
+                                    Ok(msg) => writer.write_all(&msg).await,
+                                    Err(err) => {
+                                        warn!(%err, "Skipping invalid SetKeyboardInputSource");
+                                        Ok(())
+                                    }
+                                }
                             } else {
                                 Ok(())
                             }
@@ -1239,6 +1322,17 @@ async fn run_session_inner(
                                             debug!(code, "Ignoring unknown 1010 media reply code");
                                         }
                                     }
+                                }
+                                RectOutcome::KeyboardInputSource(src) => {
+                                    debug!(
+                                        source = %src.input_source_id,
+                                        flags = format_args!("{:#x}", src.flags),
+                                        "Received remote Mac keyboard input source (0x455)"
+                                    );
+                                    let _ = event_tx.send(RfbEvent::KeyboardInputSourceChanged {
+                                        input_source_id: src.input_source_id,
+                                        flags: src.flags,
+                                    });
                                 }
                                 RectOutcome::Continue => {}
                             }

@@ -15,10 +15,16 @@ mod imp {
 
     type CgsConnectionFn = unsafe extern "C" fn() -> c_int;
     type CgsSetHotKeyModeFn = unsafe extern "C" fn(c_int, c_int) -> c_int;
+    type TisCopyCurrentFn = unsafe extern "C" fn() -> *mut c_void;
+    type TisGetPropertyFn = unsafe extern "C" fn(*mut c_void, *const c_void) -> *const c_void;
+    type CfStringGetCStringFn =
+        unsafe extern "C" fn(*const c_void, *mut c_char, isize, u32) -> u8;
+    type CfReleaseFn = unsafe extern "C" fn(*const c_void);
 
     const RTLD_DEFAULT: *mut c_void = (-2isize) as *mut c_void;
     const HOTKEY_MODE_ENABLED: c_int = 0;
     const HOTKEY_MODE_DISABLED_EXCEPT_ACCESSIBILITY: c_int = 2;
+    const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     unsafe extern "C" {
         fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
@@ -99,6 +105,60 @@ mod imp {
             let _ = apply_mode(HOTKEY_MODE_ENABLED);
         }
     }
+
+    /// Return the local Mac's active TIS keyboard input source ID
+    /// (e.g. `"com.apple.keylayout.Swedish-Pro"`), or `None` if unavailable.
+    ///
+    /// Must be called on the main UI thread.
+    pub fn current_keyboard_input_source() -> Option<String> {
+        let copy_ptr = lookup_symbol(c"TISCopyCurrentKeyboardInputSource");
+        let prop_ptr = lookup_symbol(c"TISGetInputSourceProperty");
+        let key_sym = lookup_symbol(c"kTISPropertyInputSourceID");
+        let cstr_ptr = lookup_symbol(c"CFStringGetCString");
+        let release_ptr = lookup_symbol(c"CFRelease");
+        if copy_ptr.is_null()
+            || prop_ptr.is_null()
+            || key_sym.is_null()
+            || cstr_ptr.is_null()
+            || release_ptr.is_null()
+        {
+            return None;
+        }
+        unsafe {
+            let copy_fn: TisCopyCurrentFn = std::mem::transmute(copy_ptr);
+            let prop_fn: TisGetPropertyFn = std::mem::transmute(prop_ptr);
+            let cstr_fn: CfStringGetCStringFn = std::mem::transmute(cstr_ptr);
+            let release_fn: CfReleaseFn = std::mem::transmute(release_ptr);
+            let key_ref = *(key_sym as *const *const c_void);
+            if key_ref.is_null() {
+                return None;
+            }
+            let source = copy_fn();
+            if source.is_null() {
+                return None;
+            }
+            let id_ref = prop_fn(source, key_ref);
+            let mut result = None;
+            if !id_ref.is_null() {
+                let mut buf = [0u8; 256];
+                let ok = cstr_fn(
+                    id_ref,
+                    buf.as_mut_ptr() as *mut c_char,
+                    buf.len() as isize,
+                    K_CF_STRING_ENCODING_UTF8,
+                );
+                if ok != 0
+                    && let Ok(cstr) = CStr::from_bytes_until_nul(&buf)
+                    && let Ok(s) = cstr.to_str()
+                    && !s.is_empty()
+                {
+                    result = Some(s.to_string());
+                }
+            }
+            release_fn(source);
+            result
+        }
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -116,6 +176,13 @@ mod imp {
 
     #[inline]
     pub fn restore_all() {}
+
+    #[inline]
+    pub fn current_keyboard_input_source() -> Option<String> {
+        None
+    }
 }
 
-pub use imp::{activate, deactivate_if_owner, next_owner_id, restore_all};
+pub use imp::{
+    activate, current_keyboard_input_source, deactivate_if_owner, next_owner_id, restore_all,
+};

@@ -7,6 +7,8 @@
 //! - Smooth scroll-wheel event (`0x17`, kind 11)
 //! - Cached cursor shape decoding (`0x450`)
 
+use aes::Aes128;
+use aes::cipher::{BlockEncrypt, KeyInit, generic_array::GenericArray};
 use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress};
 
 use crate::RfbError;
@@ -31,6 +33,7 @@ pub mod cli_msg {
     pub const SET_ENCRYPTION: u8 = 0x12;
     pub const AUTO_PASTEBOARD: u8 = 0x15;
     pub const INPUT_EVENT_2: u8 = 0x17;
+    pub const SET_KEYBOARD_INPUT_SOURCE: u8 = 0x1a;
     pub const SET_DISPLAY_CONFIGURATION: u8 = 0x1d;
     pub const PASTEBOARD_DATA: u8 = 0x1f;
     pub const VIEWER_INFO: u8 = 0x21;
@@ -625,10 +628,55 @@ pub fn set_server_scaling(scale: f64) -> [u8; 10] {
     msg
 }
 
+/// CoreGraphics `CGScrollPhase` bit values carried in `0x17` (`kind = 11`, offset `38..42`).
+pub mod scroll_phase {
+    pub const NONE: u32 = 0;
+    pub const BEGAN: u32 = 1;
+    pub const CHANGED: u32 = 2;
+    pub const ENDED: u32 = 4;
+    pub const CANCELLED: u32 = 8;
+    pub const MAY_BEGIN: u32 = 128;
+}
+
+/// CoreGraphics `CGMomentumScrollPhase` values carried in `0x17` (`kind = 11`, offset `42..46`).
+pub mod momentum_phase {
+    pub const NONE: u32 = 0;
+    pub const BEGIN: u32 = 1;
+    pub const CONTINUE: u32 = 2;
+    pub const END: u32 = 3;
+}
+
+/// AppKit / CoreGraphics gesture phase bit values carried in `0x17` (`version = 2`, `kind = 3`).
+pub mod gesture_phase {
+    pub const NONE: u64 = 0;
+    pub const BEGAN: u64 = 1;
+    pub const STATIONARY: u64 = 2;
+    pub const CHANGED: u64 = 4;
+    pub const ENDED: u64 = 8;
+    pub const CANCELLED: u64 = 16;
+}
+
 /// Build a 58-byte macOS smooth scroll-wheel event (`0x17`, version 1, kind 11).
 ///
 /// Positive `dx` scrolls left and positive `dy` scrolls up (matching `CGEvent` coordinates).
 pub fn scroll_wheel_event(dx_points: i32, dy_points: i32, x: u16, y: u16, continuous: bool) -> [u8; 58] {
+    scroll_wheel_event_with_phase(dx_points, dy_points, x, y, continuous, 0, 0, 0)
+}
+
+/// Build a 58-byte macOS smooth scroll-wheel event (`0x17`, version 1, kind 11) with full
+/// CoreGraphics trackpad `scroll_phase` and `momentum_phase` metadata for native elastic
+/// scrolling and inertia.
+#[allow(clippy::too_many_arguments)]
+pub fn scroll_wheel_event_with_phase(
+    dx_points: i32,
+    dy_points: i32,
+    x: u16,
+    y: u16,
+    continuous: bool,
+    scroll_phase: u32,
+    momentum_phase: u32,
+    scroll_count: i32,
+) -> [u8; 58] {
     const POINTS_PER_LINE: i32 = 10;
     const FLAG_CONTINUOUS: u32 = 0x02;
 
@@ -657,12 +705,125 @@ pub fn scroll_wheel_event(dx_points: i32, dy_points: i32, x: u16, y: u16, contin
         let off = 26 + i * 4;
         msg[off..off + 4].copy_from_slice(&pts.to_be_bytes());
     }
-    // scroll phase (38..42), momentum phase (42..46), scroll count (46..50) = 0
+    msg[38..42].copy_from_slice(&scroll_phase.to_be_bytes());
+    msg[42..46].copy_from_slice(&momentum_phase.to_be_bytes());
+    msg[46..50].copy_from_slice(&scroll_count.to_be_bytes());
     let flags = if continuous { FLAG_CONTINUOUS } else { 0 };
     msg[50..54].copy_from_slice(&flags.to_be_bytes());
     msg[54..56].copy_from_slice(&x.to_be_bytes());
     msg[56..58].copy_from_slice(&y.to_be_bytes());
     msg
+}
+
+/// Build a 36-byte macOS trackpad pinch-to-zoom / magnify gesture event
+/// (`0x17`, version 2, kind 3).
+pub fn pinch_gesture_event(magnification: f64, x: u16, y: u16, phase: u64) -> [u8; 36] {
+    const DEFAULT_MAGNIFY_MASK: u64 = 4;
+    let mut msg = [0u8; 36];
+    msg[0] = cli_msg::INPUT_EVENT_2;
+    msg[1] = 0;
+    msg[2..4].copy_from_slice(&32u16.to_be_bytes()); // remaining payload bytes
+    msg[4..6].copy_from_slice(&2u16.to_be_bytes()); // version 2 (includes phase + mask)
+    msg[6..8].copy_from_slice(&3u16.to_be_bytes()); // kind 3: magnify / pinch
+    msg[8..16].copy_from_slice(&magnification.to_be_bytes());
+    msg[16..18].copy_from_slice(&x.to_be_bytes());
+    msg[18..20].copy_from_slice(&y.to_be_bytes());
+    msg[20..28].copy_from_slice(&phase.to_be_bytes());
+    msg[28..36].copy_from_slice(&DEFAULT_MAGNIFY_MASK.to_be_bytes());
+    msg
+}
+
+/// Build a 26-byte Apple `0x17` (`kind = 12`) hardware key event carrying both a fallback X11
+/// `keysym` (used by macOS inside Secure Input fields) and a native Carbon `CGKeyCode`.
+///
+/// The inner 16-byte key payload is AES-128-ECB encrypted under the active session AES key
+/// (initial ARD DH MD5 key, updated after `0x44f` rekey).
+pub fn v2_key_event(
+    session_key: &[u8; 16],
+    keysym: u32,
+    cg_keycode: u16,
+    keyboard_type: u16,
+    down: bool,
+) -> [u8; 26] {
+    let mut plain = [0u8; 16];
+    plain[0] = 0xff; // key event present
+    plain[1] = u8::from(down);
+    plain[2..6].copy_from_slice(&keysym.to_be_bytes());
+    // plain[6..10] = 0 (reserved)
+    plain[10] = 0x00; // no mouse event
+    plain[11] = 0x00;
+    plain[12..14].copy_from_slice(&keyboard_type.to_be_bytes());
+    plain[14..16].copy_from_slice(&cg_keycode.to_be_bytes());
+
+    let cipher = Aes128::new(GenericArray::from_slice(session_key));
+    cipher.encrypt_block(GenericArray::from_mut_slice(&mut plain));
+
+    let mut msg = [0u8; 26];
+    msg[0] = cli_msg::INPUT_EVENT_2;
+    msg[1] = 0; // no trailing timestamp
+    msg[2..4].copy_from_slice(&22u16.to_be_bytes()); // remaining payload bytes
+    msg[4..6].copy_from_slice(&1u16.to_be_bytes()); // version
+    msg[6..8].copy_from_slice(&12u16.to_be_bytes()); // kind 12: V2 key/mouse event
+    msg[8] = 0;
+    msg[9] = 0x03; // bit 0: use_keycode | bit 1: modern keycode mode (OS >= 10.15)
+    msg[10..26].copy_from_slice(&plain);
+    msg
+}
+
+/// Parsed `0x455` (`APPLE_KEYBOARD_SOURCE`) rectangle sent by macOS when the active
+/// keyboard input source is queried or changed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeyboardInputSource {
+    pub flags: u32,
+    pub input_source_id: String,
+}
+
+/// Parse the payload of an Apple `0x455` keyboard input source rectangle (bytes *after* the
+/// leading `u16` length).
+pub fn parse_keyboard_input_source(payload: &[u8]) -> Result<KeyboardInputSource, RfbError> {
+    if payload.len() < 8 {
+        return Err(RfbError::Protocol(format!(
+            "Apple keyboard input source payload too short ({} bytes)",
+            payload.len()
+        )));
+    }
+    let _version = u16::from_be_bytes([payload[0], payload[1]]);
+    let flags = u32::from_be_bytes([payload[2], payload[3], payload[4], payload[5]]);
+    let str_len = u16::from_be_bytes([payload[6], payload[7]]) as usize;
+    let raw = payload.get(8..8 + str_len).ok_or_else(|| {
+        RfbError::Protocol(format!(
+            "Apple keyboard input source string length {str_len} exceeds payload ({} bytes)",
+            payload.len()
+        ))
+    })?;
+    let input_source_id = String::from_utf8_lossy(raw)
+        .trim_end_matches('\0')
+        .to_string();
+    Ok(KeyboardInputSource {
+        flags,
+        input_source_id,
+    })
+}
+
+/// Build a `SetKeyboardInputSource` (`0x1a`) client message instructing the remote Mac to switch
+/// its active TIS keyboard input source (e.g. `"com.apple.keylayout.Swedish-Pro"`).
+pub fn set_keyboard_input_source(source_id: &str) -> Result<Vec<u8>, RfbError> {
+    let bytes = source_id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 512 {
+        return Err(RfbError::Protocol(format!(
+            "invalid keyboard input source ID length ({} bytes)",
+            bytes.len()
+        )));
+    }
+    let body_len = (4 + bytes.len()) as u16;
+    let mut msg = Vec::with_capacity(8 + bytes.len());
+    msg.push(cli_msg::SET_KEYBOARD_INPUT_SOURCE);
+    msg.push(0);
+    msg.extend_from_slice(&body_len.to_be_bytes());
+    msg.extend_from_slice(&1u16.to_be_bytes()); // version
+    msg.extend_from_slice(&(bytes.len() as u16).to_be_bytes());
+    msg.extend_from_slice(bytes);
+    Ok(msg)
 }
 
 /// Swap RFB middle (bit 1) and right (bit 2) button bits for `RFB 003.889`,
@@ -994,5 +1155,88 @@ mod tests {
         assert_eq!(msg[0], cli_msg::SET_DISPLAY_CONFIGURATION);
         let expected_desc = DESCRIPTOR_HEAD + 5 * MODE_ENTRY;
         assert_eq!(msg.len(), 4 + 8 + expected_desc);
+    }
+
+    #[test]
+    fn scroll_wheel_phase_and_pinch_gesture_match_wire_layout() {
+        let scroll = scroll_wheel_event_with_phase(
+            -12,
+            24,
+            512,
+            384,
+            true,
+            scroll_phase::BEGAN,
+            momentum_phase::CONTINUE,
+            3,
+        );
+        assert_eq!(scroll[0], cli_msg::INPUT_EVENT_2);
+        assert_eq!(u16::from_be_bytes([scroll[2], scroll[3]]), 54);
+        assert_eq!(u16::from_be_bytes([scroll[4], scroll[5]]), 1);
+        assert_eq!(u16::from_be_bytes([scroll[6], scroll[7]]), 11);
+        assert_eq!(i32::from_be_bytes(scroll[26..30].try_into().unwrap()), -12);
+        assert_eq!(i32::from_be_bytes(scroll[30..34].try_into().unwrap()), 24);
+        assert_eq!(u32::from_be_bytes(scroll[38..42].try_into().unwrap()), scroll_phase::BEGAN);
+        assert_eq!(u32::from_be_bytes(scroll[42..46].try_into().unwrap()), momentum_phase::CONTINUE);
+        assert_eq!(i32::from_be_bytes(scroll[46..50].try_into().unwrap()), 3);
+        assert_eq!(u32::from_be_bytes(scroll[50..54].try_into().unwrap()), 0x02);
+        assert_eq!(u16::from_be_bytes([scroll[54], scroll[55]]), 512);
+        assert_eq!(u16::from_be_bytes([scroll[56], scroll[57]]), 384);
+
+        let pinch = pinch_gesture_event(0.15, 640, 400, gesture_phase::CHANGED);
+        assert_eq!(pinch[0], cli_msg::INPUT_EVENT_2);
+        assert_eq!(u16::from_be_bytes([pinch[2], pinch[3]]), 32);
+        assert_eq!(u16::from_be_bytes([pinch[4], pinch[5]]), 2);
+        assert_eq!(u16::from_be_bytes([pinch[6], pinch[7]]), 3);
+        let mag = f64::from_be_bytes(pinch[8..16].try_into().unwrap());
+        assert!((mag - 0.15).abs() < 1e-12);
+        assert_eq!(u16::from_be_bytes([pinch[16], pinch[17]]), 640);
+        assert_eq!(u16::from_be_bytes([pinch[18], pinch[19]]), 400);
+        assert_eq!(u64::from_be_bytes(pinch[20..28].try_into().unwrap()), gesture_phase::CHANGED);
+        assert_eq!(u64::from_be_bytes(pinch[28..36].try_into().unwrap()), 4);
+    }
+
+    #[test]
+    fn v2_key_event_encrypts_hardware_keycode_and_fallback_keysym() {
+        use aes::cipher::BlockDecrypt;
+        let session_key = [0x42u8; 16];
+        let msg = v2_key_event(&session_key, 0x0063, 0x0008, 41, true);
+        assert_eq!(msg[0], cli_msg::INPUT_EVENT_2);
+        assert_eq!(msg[1], 0);
+        assert_eq!(u16::from_be_bytes([msg[2], msg[3]]), 22);
+        assert_eq!(u16::from_be_bytes([msg[4], msg[5]]), 1);
+        assert_eq!(u16::from_be_bytes([msg[6], msg[7]]), 12);
+        assert_eq!(msg[9], 0x03);
+
+        let mut dec = [0u8; 16];
+        dec.copy_from_slice(&msg[10..26]);
+        let cipher = Aes128::new(GenericArray::from_slice(&session_key));
+        cipher.decrypt_block(GenericArray::from_mut_slice(&mut dec));
+        assert_eq!(dec[0], 0xff);
+        assert_eq!(dec[1], 1);
+        assert_eq!(u32::from_be_bytes(dec[2..6].try_into().unwrap()), 0x0063);
+        assert_eq!(dec[10], 0x00);
+        assert_eq!(u16::from_be_bytes([dec[12], dec[13]]), 41);
+        assert_eq!(u16::from_be_bytes([dec[14], dec[15]]), 0x0008);
+    }
+
+    #[test]
+    fn keyboard_input_source_parses_0x455_and_builds_0x1a() {
+        let id = "com.apple.keylayout.Swedish-Pro";
+        let mut payload = Vec::new();
+        payload.extend_from_slice(&1u16.to_be_bytes());
+        payload.extend_from_slice(&0x0000_0005u32.to_be_bytes());
+        payload.extend_from_slice(&(id.len() as u16).to_be_bytes());
+        payload.extend_from_slice(id.as_bytes());
+        let parsed = parse_keyboard_input_source(&payload).unwrap();
+        assert_eq!(parsed.flags, 5);
+        assert_eq!(parsed.input_source_id, id);
+
+        let wire = set_keyboard_input_source(id).unwrap();
+        assert_eq!(wire[0], cli_msg::SET_KEYBOARD_INPUT_SOURCE);
+        assert_eq!(u16::from_be_bytes([wire[2], wire[3]]) as usize, 4 + id.len());
+        assert_eq!(u16::from_be_bytes([wire[4], wire[5]]), 1);
+        assert_eq!(u16::from_be_bytes([wire[6], wire[7]]) as usize, id.len());
+        assert_eq!(&wire[8..], id.as_bytes());
+        assert!(set_keyboard_input_source("").is_err());
     }
 }

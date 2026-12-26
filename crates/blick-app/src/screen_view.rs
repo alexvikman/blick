@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
     ClipboardImageFormat, ConnectionConfig, FileTransferDirection, MediaCodec, ModifierState,
-    QualityProfile, RemoteScreen, RfbEvent, RfbSession, SessionStats, gpui_key_to_keysym_for_mode,
-    x11,
+    QualityProfile, RemoteScreen, RfbEvent, RfbSession, SessionStats,
+    apple_proto::{gesture_phase, scroll_phase},
+    gpui_key_to_keysym_for_mode, gpui_key_to_mac_keycode, x11,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
 #[cfg(not(target_os = "macos"))]
@@ -20,8 +21,9 @@ use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity,
     EventEmitter, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
     Image, ImageFormat, KeyDownEvent, KeyUpEvent, LayoutId, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
-    SharedString, Style, Task, Window, div, fill, point, prelude::*, px, relative, size,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta,
+    ScrollEvent, SharedString, Style, Task, TouchPhase, Window, div, fill, point, prelude::*, px,
+    relative, size,
 };
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
@@ -116,6 +118,15 @@ fn gpui_image_format_to_rfb(fmt: ImageFormat) -> Option<ClipboardImageFormat> {
     }
 }
 
+fn short_keyboard_source_label(source_id: &str) -> String {
+    source_id
+        .rsplit('.')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(source_id)
+        .replace('-', " ")
+}
+
 /// Active remote Mac screen session view.
 pub struct ScreenView {
     config: ConnectionConfig,
@@ -138,6 +149,8 @@ pub struct ScreenView {
     encrypted: bool,
     supports_virtual_display: bool,
     supports_file_copy: bool,
+    supports_keyboard_sync: bool,
+    remote_keyboard_source: Option<String>,
     on_virtual_display: bool,
     hp_active: bool,
     hp_codec: Option<MediaCodec>,
@@ -179,10 +192,10 @@ pub struct ScreenView {
     last_pointer_sent: Instant,
     last_local_modifiers: ModifierState,
     remote_modifiers: ModifierState,
-    /// Exact X11 keysym sent on `key_down` per logical key so `key_up` and Command-up flush
-    /// always release the matching keysym (preventing stuck keys on Shift release or macOS
-    /// withheld keyup during Command chords).
-    pressed_keys: HashMap<String, u32>,
+    /// Exact `(keysym, mac_keycode)` sent on `key_down` per logical key so `key_up` and
+    /// Command-up flush always release the matching event (preventing stuck keys on Shift release
+    /// or macOS withheld keyup during Command chords).
+    pressed_keys: HashMap<String, (u32, Option<u16>)>,
     last_synced_clipboard: Option<ClipboardFingerprint>,
     last_sent_png_fp: Option<u64>,
     file_transfers: Vec<FileTransferRecord>,
@@ -322,6 +335,8 @@ impl ScreenView {
             encrypted: false,
             supports_virtual_display: false,
             supports_file_copy: false,
+            supports_keyboard_sync: false,
+            remote_keyboard_source: None,
             on_virtual_display: false,
             hp_active: false,
             hp_codec: None,
@@ -967,6 +982,7 @@ impl ScreenView {
                 encrypted,
                 supports_virtual_display,
                 supports_file_copy,
+                supports_keyboard_sync,
             } => {
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
@@ -979,6 +995,8 @@ impl ScreenView {
                 self.encrypted = encrypted;
                 self.supports_virtual_display = supports_virtual_display;
                 self.supports_file_copy = supports_file_copy;
+                self.supports_keyboard_sync = supports_keyboard_sync;
+                self.remote_keyboard_source = None;
                 self.on_virtual_display =
                     apple_889 && self.config.virtual_display && supports_virtual_display;
                 // Keep a clean status overlay while macOS creates the Retina virtual display
@@ -994,6 +1012,14 @@ impl ScreenView {
                 }
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
+            }
+            RfbEvent::KeyboardInputSourceChanged {
+                input_source_id, ..
+            } => {
+                if !input_source_id.is_empty() {
+                    self.remote_keyboard_source = Some(input_source_id);
+                    cx.notify();
+                }
             }
             RfbEvent::DisplayModeChanged {
                 on_virtual_display,
@@ -1328,8 +1354,8 @@ impl ScreenView {
             return;
         }
         if let Some(ref session) = self.session {
-            for (_, ks) in self.pressed_keys.drain() {
-                session.send_key(ks, false);
+            for (_, (ks, mac_kc)) in self.pressed_keys.drain() {
+                session.send_key_with_keycode(ks, mac_kc, false);
             }
         } else {
             self.pressed_keys.clear();
@@ -1483,9 +1509,44 @@ impl ScreenView {
                 false,
             ),
         };
-        if dx_pts != 0 || dy_pts != 0 {
-            session.send_scroll(dx_pts, dy_pts, rx, ry, continuous);
+        let phase = if continuous {
+            match event.touch_phase {
+                TouchPhase::Started => scroll_phase::BEGAN,
+                TouchPhase::Moved => scroll_phase::CHANGED,
+                TouchPhase::Ended => scroll_phase::ENDED,
+                TouchPhase::Cancelled => scroll_phase::CANCELLED,
+            }
+        } else {
+            scroll_phase::NONE
+        };
+        if dx_pts != 0 || dy_pts != 0 || phase != scroll_phase::NONE {
+            session.send_scroll_with_phase(dx_pts, dy_pts, rx, ry, continuous, phase, 0);
         }
+    }
+
+    fn on_pinch(
+        &mut self,
+        event: &PinchEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.observe_only || !self.apple_889 {
+            return;
+        }
+        let Some((rx, ry)) = self.map_window_point_to_remote(event.position) else {
+            return;
+        };
+        let Some(ref session) = self.session else {
+            return;
+        };
+        let phase = match event.phase {
+            TouchPhase::Started => gesture_phase::BEGAN,
+            TouchPhase::Moved => gesture_phase::CHANGED,
+            TouchPhase::Ended => gesture_phase::ENDED,
+            TouchPhase::Cancelled => gesture_phase::CANCELLED,
+        };
+        session.send_pinch(f64::from(event.delta), rx, ry, phase);
+        cx.stop_propagation();
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -1569,30 +1630,36 @@ impl ScreenView {
         }
 
         let mapped = gpui_key_to_keysym_for_mode(key, key_char, shortcut_chord);
+        let mac_kc = if is_windows_altgr_char {
+            None
+        } else {
+            gpui_key_to_mac_keycode(key, shortcut_chord)
+        };
         if let Some(ref session) = self.session {
             if let Some(ks) = mapped {
-                // If this physical key was previously held under a different keysym (e.g. Shift
-                // changed mid-hold), release the old keysym before pressing the new one.
-                if let Some(prev_ks) = self.pressed_keys.insert(key.to_string(), ks)
-                    && prev_ks != ks
+                // If this physical key was previously held under a different keysym/keycode
+                // (e.g. Shift changed mid-hold), release the old pair before pressing the new one.
+                if let Some((prev_ks, prev_kc)) = self.pressed_keys.insert(key.to_string(), (ks, mac_kc))
+                    && (prev_ks != ks || prev_kc != mac_kc)
                 {
-                    session.send_key(prev_ks, false);
+                    session.send_key_with_keycode(prev_ks, prev_kc, false);
                 }
-                session.send_key(ks, true);
+                session.send_key_with_keycode(ks, mac_kc, true);
             }
             // Log shortcut chords (with Cmd/Ctrl/Alt) so we can verify exact routing without logging typed text.
             if effective_platform || mods.control || mods.alt {
                 session.profiler().input(
                     "key_down",
                     format!(
-                        "cmd={} ctrl={} alt={} shift={} altgr={} key={} ks={:?}",
+                        "cmd={} ctrl={} alt={} shift={} altgr={} key={} ks={:?} kc={:?}",
                         effective_platform,
                         mods.control,
                         mods.alt,
                         mods.shift,
                         is_windows_altgr_char,
                         key,
-                        mapped
+                        mapped,
+                        mac_kc
                     ),
                     effective_capture,
                     mapped.is_some(),
@@ -1609,13 +1676,14 @@ impl ScreenView {
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
         let tracked = self.pressed_keys.remove(key);
-        let ks = tracked.or_else(|| {
+        let pair = tracked.or_else(|| {
             gpui_key_to_keysym_for_mode(key, event.keystroke.key_char.as_deref(), false)
+                .map(|ks| (ks, gpui_key_to_mac_keycode(key, false)))
         });
-        if let Some(ks) = ks
+        if let Some((ks, mac_kc)) = pair
             && let Some(ref session) = self.session
         {
-            session.send_key(ks, false);
+            session.send_key_with_keycode(ks, mac_kc, false);
         }
         self.sync_modifiers(mods);
         cx.stop_propagation();
@@ -2145,7 +2213,46 @@ impl ScreenView {
                                     }),
                                 ),
                                 theme,
-                            )),
+                            ))
+                            .when_some(self.remote_keyboard_source.clone(), |el, remote_id| {
+                                let local_id = crate::macos_hotkeys::current_keyboard_input_source();
+                                let can_sync = self.supports_keyboard_sync
+                                    && !self.observe_only
+                                    && local_id.as_deref().is_some_and(|l| l != remote_id.as_str());
+                                let remote_short = short_keyboard_source_label(&remote_id);
+                                el.child(popover_row(
+                                    "Keyboard Layout",
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(SharedString::from(remote_short)),
+                                        )
+                                        .when_some(
+                                            if can_sync { local_id } else { None },
+                                            |row, local_src| {
+                                                row.child(toolbar_pill(
+                                                    "pop-kb-sync",
+                                                    "Match Mine",
+                                                    false,
+                                                    theme,
+                                                    cx.listener(move |this, _, _, _cx| {
+                                                        if let Some(ref session) = this.session {
+                                                            session.set_keyboard_input_source(
+                                                                local_src.clone(),
+                                                            );
+                                                        }
+                                                    }),
+                                                ))
+                                            },
+                                        ),
+                                    theme,
+                                ))
+                            }),
                     )
                     // Divider
                     .child(div().w_full().h(px(1.0)).bg(theme.border_subtle))
@@ -2332,6 +2439,7 @@ impl Render for ScreenView {
                     .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                     .on_scroll(cx.listener(Self::on_scroll))
+                    .on_pinch(cx.listener(Self::on_pinch))
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
                         style.border_2().border_color(drop_accent)
                     })

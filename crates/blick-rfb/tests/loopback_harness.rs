@@ -55,6 +55,7 @@ fn build_extended_server_init(name: &str) -> Vec<u8> {
     set_cap_bit(&mut caps, cli_msg::SET_DISPLAY);
     set_cap_bit(&mut caps, cli_msg::SET_DISPLAY_CONFIGURATION);
     set_cap_bit(&mut caps, cli_msg::FILE_COPY);
+    set_cap_bit(&mut caps, cli_msg::SET_KEYBOARD_INPUT_SOURCE);
 
     let mut out = Vec::with_capacity(22 + name.len());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -278,7 +279,10 @@ async fn read_one_client_msg(
             hdr.extend_from_slice(&comp);
             (kind, hdr)
         }
-        cli_msg::SET_DISPLAY_CONFIGURATION | MSG_MEDIA_STREAM_CONFIG => {
+        cli_msg::SET_DISPLAY_CONFIGURATION
+        | MSG_MEDIA_STREAM_CONFIG
+        | cli_msg::INPUT_EVENT_2
+        | cli_msg::SET_KEYBOARD_INPUT_SOURCE => {
             let _pad = reader.read_u8().await.unwrap();
             let len = reader.read_u16().await.unwrap() as usize;
             let mut b = vec![0u8; len];
@@ -874,4 +878,125 @@ async fn loopback_889_two_way_file_copy_upload_and_download() {
     server.await.unwrap();
     session.disconnect();
     let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[tokio::test]
+async fn loopback_889_input2_hardware_keycode_gestures_and_keyboard_sync() {
+    use blick_rfb::apple_proto::{gesture_phase, scroll_phase};
+    use blick_rfb::mac_keycode;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        for _ in 0..4 {
+            let _ = read_one_client_msg(&mut reader).await;
+        }
+
+        // Emit 0x455 Apple keyboard input source rectangle.
+        let src_id = b"com.apple.keylayout.Swedish-Pro";
+        let mut fbu = Vec::new();
+        fbu.extend_from_slice(&[0u8, 0, 0, 1]);
+        fbu.extend_from_slice(&[0u8; 8]);
+        fbu.extend_from_slice(&enc::APPLE_KEYBOARD_SOURCE.to_be_bytes());
+        fbu.extend_from_slice(&((8 + src_id.len()) as u16).to_be_bytes());
+        fbu.extend_from_slice(&1u16.to_be_bytes());
+        fbu.extend_from_slice(&0u32.to_be_bytes());
+        fbu.extend_from_slice(&(src_id.len() as u16).to_be_bytes());
+        fbu.extend_from_slice(src_id);
+        writer.write_all(&fbu).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut saw_scroll_phase = false;
+        let mut saw_pinch = false;
+        let mut saw_v2_key = false;
+        let mut saw_set_kb = false;
+
+        for _ in 0..16 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::INPUT_EVENT_2 && body.len() >= 4 {
+                let ev_kind = u16::from_be_bytes([body[2], body[3]]);
+                match ev_kind {
+                    11 => {
+                        let sp = u32::from_be_bytes(body[34..38].try_into().unwrap());
+                        if sp == scroll_phase::BEGAN {
+                            saw_scroll_phase = true;
+                        }
+                    }
+                    3 => {
+                        let mag = f64::from_be_bytes(body[4..12].try_into().unwrap());
+                        let phase = u64::from_be_bytes(body[16..24].try_into().unwrap());
+                        assert!((mag - 0.25).abs() < 1e-9);
+                        assert_eq!(phase, gesture_phase::CHANGED);
+                        saw_pinch = true;
+                    }
+                    12 => {
+                        assert_eq!(body[5], 0x03);
+                        let mut dec = [0u8; 16];
+                        dec.copy_from_slice(&body[6..22]);
+                        let cipher = Aes128::new(GenericArray::from_slice(&TEST_SESSION_KEY));
+                        cipher.decrypt_block(GenericArray::from_mut_slice(&mut dec));
+                        assert_eq!(dec[0], 0xff);
+                        assert_eq!(dec[1], 1);
+                        assert_eq!(u32::from_be_bytes(dec[2..6].try_into().unwrap()), b'c' as u32);
+                        assert_eq!(u16::from_be_bytes([dec[14], dec[15]]), mac_keycode::C);
+                        saw_v2_key = true;
+                    }
+                    _ => {}
+                }
+            } else if kind == cli_msg::SET_KEYBOARD_INPUT_SOURCE {
+                let len = u16::from_be_bytes([body[2], body[3]]) as usize;
+                assert_eq!(&body[4..4 + len], b"com.apple.keylayout.US");
+                saw_set_kb = true;
+            }
+            if saw_scroll_phase && saw_pinch && saw_v2_key && saw_set_kb {
+                break;
+            }
+        }
+        assert!(saw_scroll_phase, "expected 0x17 scroll with phase");
+        assert!(saw_pinch, "expected 0x17 pinch gesture");
+        assert!(saw_v2_key, "expected 0x17 kind=12 hardware keycode");
+        assert!(saw_set_kb, "expected 0x1a SetKeyboardInputSource");
+    });
+
+    let cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    let (session, mut rx) = RfbSession::connect(cfg);
+
+    let mut saw_kb_event = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !saw_kb_event {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    supports_keyboard_sync,
+                    ..
+                } => {
+                    assert!(supports_keyboard_sync);
+                }
+                RfbEvent::KeyboardInputSourceChanged {
+                    input_source_id, ..
+                } => {
+                    assert_eq!(input_source_id, "com.apple.keylayout.Swedish-Pro");
+                    saw_kb_event = true;
+                    session.send_scroll_with_phase(0, 18, 200, 150, true, scroll_phase::BEGAN, 0);
+                    session.send_pinch(0.25, 200, 150, gesture_phase::CHANGED);
+                    session.send_key_with_keycode(b'c' as u32, Some(mac_keycode::C), true);
+                    session.set_keyboard_input_source("com.apple.keylayout.US");
+                }
+                RfbEvent::Error(e) => panic!("unexpected error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(saw_kb_event, "expected KeyboardInputSourceChanged event");
+    server.await.unwrap();
+    session.disconnect();
 }

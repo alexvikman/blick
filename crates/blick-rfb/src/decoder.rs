@@ -15,7 +15,9 @@ use tracing::debug;
 
 use crate::RfbError;
 use crate::apple_adaptive::AppleAdaptiveDecoder;
-use crate::apple_proto::{decompress_apple_cursor, parse_display_layout};
+use crate::apple_proto::{
+    KeyboardInputSource, decompress_apple_cursor, parse_display_layout, parse_keyboard_input_source,
+};
 use crate::framebuffer::{Framebuffer, RemoteScreen, rgb565_le_to_bgra};
 
 /// RFB encoding identifiers (RFC 6143 + Tight + Apple `003.889` + Extended pseudo-encodings).
@@ -86,7 +88,7 @@ pub struct RectHeader {
 }
 
 /// Side effect returned from [`DecoderState::decode_rect`].
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum RectOutcome {
     /// Normal rectangle decoded; continue processing remaining rectangles in this update.
     Continue,
@@ -102,6 +104,8 @@ pub enum RectOutcome {
     },
     /// `AppleMediaStream` (`1010` / `0x3f2`) control reply for High Performance SRTP media.
     MediaReply(crate::apple_media::MediaReply),
+    /// `AppleKeyboardSource` (`0x455`) reported the remote Mac's active TIS keyboard layout.
+    KeyboardInputSource(KeyboardInputSource),
 }
 
 struct CachedAppleCursor {
@@ -300,11 +304,18 @@ impl DecoderState {
                     density,
                 })
             }
-            enc::APPLE_VENDOR_KEYSYMS | enc::APPLE_KEYBOARD_SOURCE => {
+            enc::APPLE_VENDOR_KEYSYMS => {
                 let len = reader.read_u16().await? as usize;
                 let mut skip = vec![0u8; len];
                 reader.read_exact(&mut skip).await?;
                 Ok(RectOutcome::Continue)
+            }
+            enc::APPLE_KEYBOARD_SOURCE => {
+                let len = reader.read_u16().await? as usize;
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload).await?;
+                let src = parse_keyboard_input_source(&payload)?;
+                Ok(RectOutcome::KeyboardInputSource(src))
             }
             enc::APPLE_REKEY => Err(RfbError::Protocol(
                 "unexpected mid-session 0x44f rekey".to_string(),

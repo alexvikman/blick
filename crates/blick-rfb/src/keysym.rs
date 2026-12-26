@@ -47,6 +47,213 @@ pub mod x11 {
     pub const SUPER_R: u32 = 0xffec;
 }
 
+/// macOS Carbon virtual key codes (`CGKeyCode` / `HIToolbox Events.h`) used by
+/// Apple `RFB 003.889` `0x17` (`kind = 12`) hardware key events.
+pub mod mac_keycode {
+    pub const A: u16 = 0x00;
+    pub const S: u16 = 0x01;
+    pub const D: u16 = 0x02;
+    pub const F: u16 = 0x03;
+    pub const H: u16 = 0x04;
+    pub const G: u16 = 0x05;
+    pub const Z: u16 = 0x06;
+    pub const X: u16 = 0x07;
+    pub const C: u16 = 0x08;
+    pub const V: u16 = 0x09;
+    pub const B: u16 = 0x0b;
+    pub const Q: u16 = 0x0c;
+    pub const W: u16 = 0x0d;
+    pub const E: u16 = 0x0e;
+    pub const R: u16 = 0x0f;
+    pub const Y: u16 = 0x10;
+    pub const T: u16 = 0x11;
+    pub const NUM_1: u16 = 0x12;
+    pub const NUM_2: u16 = 0x13;
+    pub const NUM_3: u16 = 0x14;
+    pub const NUM_4: u16 = 0x15;
+    pub const NUM_6: u16 = 0x16;
+    pub const NUM_5: u16 = 0x17;
+    pub const NUM_9: u16 = 0x19;
+    pub const NUM_7: u16 = 0x1a;
+    pub const NUM_8: u16 = 0x1c;
+    pub const NUM_0: u16 = 0x1d;
+    pub const O: u16 = 0x1f;
+    pub const U: u16 = 0x20;
+    pub const I: u16 = 0x22;
+    pub const P: u16 = 0x23;
+    pub const RETURN: u16 = 0x24;
+    pub const L: u16 = 0x25;
+    pub const J: u16 = 0x26;
+    pub const K: u16 = 0x28;
+    pub const N: u16 = 0x2d;
+    pub const M: u16 = 0x2e;
+    pub const TAB: u16 = 0x30;
+    pub const SPACE: u16 = 0x31;
+    pub const BACKSPACE: u16 = 0x33;
+    pub const ESCAPE: u16 = 0x35;
+    pub const COMMAND_R: u16 = 0x36;
+    pub const COMMAND_L: u16 = 0x37;
+    pub const SHIFT_L: u16 = 0x38;
+    pub const CAPS_LOCK: u16 = 0x39;
+    pub const OPTION_L: u16 = 0x3a;
+    pub const CONTROL_L: u16 = 0x3b;
+    pub const SHIFT_R: u16 = 0x3c;
+    pub const OPTION_R: u16 = 0x3d;
+    pub const CONTROL_R: u16 = 0x3e;
+
+    pub const F5: u16 = 0x60;
+    pub const F6: u16 = 0x61;
+    pub const F7: u16 = 0x62;
+    pub const F3: u16 = 0x63;
+    pub const F8: u16 = 0x64;
+    pub const F9: u16 = 0x65;
+    pub const F11: u16 = 0x67;
+    pub const F10: u16 = 0x6d;
+    pub const F12: u16 = 0x6f;
+    pub const HOME: u16 = 0x73;
+    pub const PAGE_UP: u16 = 0x74;
+    pub const FORWARD_DELETE: u16 = 0x75;
+    pub const F4: u16 = 0x76;
+    pub const END: u16 = 0x77;
+    pub const F2: u16 = 0x78;
+    pub const PAGE_DOWN: u16 = 0x79;
+    pub const F1: u16 = 0x7a;
+    pub const LEFT: u16 = 0x7b;
+    pub const RIGHT: u16 = 0x7c;
+    pub const DOWN: u16 = 0x7d;
+    pub const UP: u16 = 0x7e;
+}
+
+/// Map layout-invariant X11 keysyms (modifiers, navigation, editing, function keys, Space)
+/// to their exact macOS Carbon `CGKeyCode`.
+pub fn keysym_to_mac_keycode(keysym: u32) -> Option<u16> {
+    match keysym {
+        x11::BACKSPACE => Some(mac_keycode::BACKSPACE),
+        x11::TAB => Some(mac_keycode::TAB),
+        x11::RETURN => Some(mac_keycode::RETURN),
+        x11::ESCAPE => Some(mac_keycode::ESCAPE),
+        0x20 => Some(mac_keycode::SPACE),
+        x11::DELETE => Some(mac_keycode::FORWARD_DELETE),
+        x11::HOME => Some(mac_keycode::HOME),
+        x11::END => Some(mac_keycode::END),
+        x11::PAGE_UP => Some(mac_keycode::PAGE_UP),
+        x11::PAGE_DOWN => Some(mac_keycode::PAGE_DOWN),
+        x11::LEFT => Some(mac_keycode::LEFT),
+        x11::RIGHT => Some(mac_keycode::RIGHT),
+        x11::DOWN => Some(mac_keycode::DOWN),
+        x11::UP => Some(mac_keycode::UP),
+        x11::F1 => Some(mac_keycode::F1),
+        x11::F2 => Some(mac_keycode::F2),
+        x11::F3 => Some(mac_keycode::F3),
+        x11::F4 => Some(mac_keycode::F4),
+        x11::F5 => Some(mac_keycode::F5),
+        x11::F6 => Some(mac_keycode::F6),
+        x11::F7 => Some(mac_keycode::F7),
+        x11::F8 => Some(mac_keycode::F8),
+        x11::F9 => Some(mac_keycode::F9),
+        x11::F10 => Some(mac_keycode::F10),
+        x11::F11 => Some(mac_keycode::F11),
+        x11::F12 => Some(mac_keycode::F12),
+        x11::SHIFT_L => Some(mac_keycode::SHIFT_L),
+        x11::SHIFT_R => Some(mac_keycode::SHIFT_R),
+        x11::CONTROL_L => Some(mac_keycode::CONTROL_L),
+        x11::CONTROL_R => Some(mac_keycode::CONTROL_R),
+        x11::CAPS_LOCK => Some(mac_keycode::CAPS_LOCK),
+        x11::ALT_L => Some(mac_keycode::OPTION_L),
+        x11::ALT_R => Some(mac_keycode::OPTION_R),
+        x11::SUPER_L | x11::META_L => Some(mac_keycode::COMMAND_L),
+        x11::SUPER_R => Some(mac_keycode::COMMAND_R),
+        _ => None,
+    }
+}
+
+/// Map a GPUI `key` name to a layout-safe macOS `CGKeyCode` for `0x17` (`kind = 12`) hardware
+/// key delivery.
+///
+/// Always maps non-printable control/navigation/function/modifier keys. Maps QWERTY alphanumeric
+/// keys (`a-z`, `0-9`) only during shortcut chords (`Cmd`/`Ctrl`/`Option`) so normal text entry
+/// (including Swedish `åäö` and AltGr punctuation) continues to deliver exact Unicode characters
+/// regardless of whether the remote Mac's layout differs from the local keyboard.
+pub fn gpui_key_to_mac_keycode(key: &str, shortcut_chord: bool) -> Option<u16> {
+    let named = match key {
+        "backspace" => Some(mac_keycode::BACKSPACE),
+        "tab" => Some(mac_keycode::TAB),
+        "enter" | "return" => Some(mac_keycode::RETURN),
+        "escape" => Some(mac_keycode::ESCAPE),
+        "space" => Some(mac_keycode::SPACE),
+        "delete" => Some(mac_keycode::FORWARD_DELETE),
+        "home" => Some(mac_keycode::HOME),
+        "end" => Some(mac_keycode::END),
+        "pageup" => Some(mac_keycode::PAGE_UP),
+        "pagedown" => Some(mac_keycode::PAGE_DOWN),
+        "left" => Some(mac_keycode::LEFT),
+        "right" => Some(mac_keycode::RIGHT),
+        "down" => Some(mac_keycode::DOWN),
+        "up" => Some(mac_keycode::UP),
+        "f1" => Some(mac_keycode::F1),
+        "f2" => Some(mac_keycode::F2),
+        "f3" => Some(mac_keycode::F3),
+        "f4" => Some(mac_keycode::F4),
+        "f5" => Some(mac_keycode::F5),
+        "f6" => Some(mac_keycode::F6),
+        "f7" => Some(mac_keycode::F7),
+        "f8" => Some(mac_keycode::F8),
+        "f9" => Some(mac_keycode::F9),
+        "f10" => Some(mac_keycode::F10),
+        "f11" => Some(mac_keycode::F11),
+        "f12" => Some(mac_keycode::F12),
+        "capslock" => Some(mac_keycode::CAPS_LOCK),
+        _ => None,
+    };
+    if named.is_some() {
+        return named;
+    }
+
+    if !shortcut_chord {
+        return None;
+    }
+
+    match key.to_ascii_lowercase().as_str() {
+        "a" => Some(mac_keycode::A),
+        "b" => Some(mac_keycode::B),
+        "c" => Some(mac_keycode::C),
+        "d" => Some(mac_keycode::D),
+        "e" => Some(mac_keycode::E),
+        "f" => Some(mac_keycode::F),
+        "g" => Some(mac_keycode::G),
+        "h" => Some(mac_keycode::H),
+        "i" => Some(mac_keycode::I),
+        "j" => Some(mac_keycode::J),
+        "k" => Some(mac_keycode::K),
+        "l" => Some(mac_keycode::L),
+        "m" => Some(mac_keycode::M),
+        "n" => Some(mac_keycode::N),
+        "o" => Some(mac_keycode::O),
+        "p" => Some(mac_keycode::P),
+        "q" => Some(mac_keycode::Q),
+        "r" => Some(mac_keycode::R),
+        "s" => Some(mac_keycode::S),
+        "t" => Some(mac_keycode::T),
+        "u" => Some(mac_keycode::U),
+        "v" => Some(mac_keycode::V),
+        "w" => Some(mac_keycode::W),
+        "x" => Some(mac_keycode::X),
+        "y" => Some(mac_keycode::Y),
+        "z" => Some(mac_keycode::Z),
+        "0" => Some(mac_keycode::NUM_0),
+        "1" => Some(mac_keycode::NUM_1),
+        "2" => Some(mac_keycode::NUM_2),
+        "3" => Some(mac_keycode::NUM_3),
+        "4" => Some(mac_keycode::NUM_4),
+        "5" => Some(mac_keycode::NUM_5),
+        "6" => Some(mac_keycode::NUM_6),
+        "7" => Some(mac_keycode::NUM_7),
+        "8" => Some(mac_keycode::NUM_8),
+        "9" => Some(mac_keycode::NUM_9),
+        _ => None,
+    }
+}
+
 /// Modifier key state snapshot used to keep the remote Mac's modifiers synchronized.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ModifierState {
@@ -244,5 +451,23 @@ mod tests {
             gpui_key_to_keysym_for_mode("z", Some("Ω"), true),
             Some(b'z' as u32)
         );
+    }
+
+    #[test]
+    fn mac_keycode_maps_modifiers_specials_and_shortcut_alphanumerics_only() {
+        assert_eq!(keysym_to_mac_keycode(x11::SUPER_L), Some(mac_keycode::COMMAND_L));
+        assert_eq!(keysym_to_mac_keycode(x11::SHIFT_L), Some(mac_keycode::SHIFT_L));
+        assert_eq!(keysym_to_mac_keycode(x11::CAPS_LOCK), Some(mac_keycode::CAPS_LOCK));
+        assert_eq!(keysym_to_mac_keycode(x11::RETURN), Some(mac_keycode::RETURN));
+        assert_eq!(keysym_to_mac_keycode(x11::F12), Some(mac_keycode::F12));
+        // Non-shortcut letter returns None so normal text entry preserves exact Unicode/layout.
+        assert_eq!(gpui_key_to_mac_keycode("c", false), None);
+        assert_eq!(gpui_key_to_mac_keycode("å", false), None);
+        // Shortcut chord maps QWERTY alphanumerics cleanly.
+        assert_eq!(gpui_key_to_mac_keycode("c", true), Some(mac_keycode::C));
+        assert_eq!(gpui_key_to_mac_keycode("9", true), Some(mac_keycode::NUM_9));
+        // Named navigation & editing keys always map.
+        assert_eq!(gpui_key_to_mac_keycode("delete", false), Some(mac_keycode::FORWARD_DELETE));
+        assert_eq!(gpui_key_to_mac_keycode("left", false), Some(mac_keycode::LEFT));
     }
 }

@@ -42,6 +42,7 @@ struct ProbeOptions {
     resize_test: bool,
     clipboard_test: bool,
     file_transfer_test: bool,
+    input_test: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -79,6 +80,9 @@ struct PhaseReport {
     clipboard_png_sent: bool,
     clipboard_events_rx: u64,
     supports_file_copy: bool,
+    supports_keyboard_sync: bool,
+    remote_keyboard_source: Option<String>,
+    input2_events_sent: bool,
     file_upload_result: Option<String>,
     file_download_result: Option<String>,
     last_encoding: String,
@@ -212,6 +216,9 @@ async fn run_phase(
     let mut encrypted = false;
     let mut supports_vd = false;
     let mut supports_fc = false;
+    let mut supports_kb_sync = false;
+    let mut remote_keyboard_source: Option<String> = None;
+    let mut input2_events_sent = false;
     let mut on_vd = false;
     let mut density = 1.0f32;
     let mut final_w = 0u32;
@@ -294,10 +301,32 @@ async fn run_phase(
             }
         }
 
+        if opts.input_test && !input2_events_sent && apple_889 && first_frame_ms.is_some() {
+            // Exercise 0x17 scroll phases, 0x17 pinch gesture (0 delta), and 0x17 kind=12 hardware
+            // keycode (harmless Shift press+release), plus re-setting the same keyboard input source
+            // via 0x1a so the live Mac mini's state is completely unchanged!
+            use blick_rfb::apple_proto::{gesture_phase, scroll_phase};
+            session.send_scroll_with_phase(0, 0, 100, 100, true, scroll_phase::BEGAN, 0);
+            session.send_scroll_with_phase(0, 0, 100, 100, true, scroll_phase::ENDED, 0);
+            session.send_pinch(0.0, 100, 100, gesture_phase::BEGAN);
+            session.send_pinch(0.0, 100, 100, gesture_phase::ENDED);
+            session.send_key(blick_rfb::x11::SHIFT_L, true);
+            session.send_key(blick_rfb::x11::SHIFT_L, false);
+            if supports_kb_sync && let Some(ref src) = remote_keyboard_source {
+                session.set_keyboard_input_source(src.clone());
+            }
+            input2_events_sent = true;
+        }
+
         let remaining = deadline.saturating_duration_since(now).min(Duration::from_millis(250));
         match tokio::time::timeout(remaining, event_rx.recv()).await {
             Ok(Some(ev)) => match ev {
                 RfbEvent::Status(_) | RfbEvent::ScreensChanged(_) | RfbEvent::Bell => {}
+                RfbEvent::KeyboardInputSourceChanged {
+                    input_source_id, ..
+                } => {
+                    remote_keyboard_source = Some(input_source_id);
+                }
                 RfbEvent::ClipboardText(_) | RfbEvent::ClipboardImagePng(_) => {
                     clipboard_events_rx += 1;
                 }
@@ -346,6 +375,7 @@ async fn run_phase(
                     encrypted: enc,
                     supports_virtual_display,
                     supports_file_copy,
+                    supports_keyboard_sync,
                     ..
                 } => {
                     connected_ms = Some(t0.elapsed().as_millis() as u64);
@@ -355,6 +385,7 @@ async fn run_phase(
                     encrypted = enc;
                     supports_vd = supports_virtual_display;
                     supports_fc = supports_file_copy;
+                    supports_kb_sync = supports_keyboard_sync;
                 }
                 RfbEvent::DisplayModeChanged {
                     on_virtual_display,
@@ -558,6 +589,9 @@ async fn run_phase(
         clipboard_png_sent,
         clipboard_events_rx,
         supports_file_copy: supports_fc,
+        supports_keyboard_sync: supports_kb_sync,
+        remote_keyboard_source,
+        input2_events_sent,
         file_upload_result: fc_upload_result,
         file_download_result: fc_download_result,
         last_encoding,
@@ -623,6 +657,12 @@ fn print_phase_report(rep: &PhaseReport) {
             rep.supports_file_copy, rep.file_upload_result, rep.file_download_result
         );
     }
+    if rep.supports_keyboard_sync || rep.remote_keyboard_source.is_some() || rep.input2_events_sent {
+        println!(
+            "  Input/KB:   kb_sync={} remote_kb={:?} input2_sent={}",
+            rep.supports_keyboard_sync, rep.remote_keyboard_source, rep.input2_events_sent
+        );
+    }
     println!("  Profiler:   {}", rep.profiler_summary_path);
     for d in &rep.diagnostics {
         println!("  -> {d}");
@@ -681,6 +721,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
     let mut resize_test = false;
     let mut clipboard_test = false;
     let mut file_transfer_test = false;
+    let mut input_test = false;
 
     for arg in args {
         if let Some(v) = arg.strip_prefix("--host=") {
@@ -717,6 +758,8 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
             clipboard_test = true;
         } else if arg == "--file-transfer-test" {
             file_transfer_test = true;
+        } else if arg == "--input-test" {
+            input_test = true;
         }
     }
 
@@ -745,6 +788,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
         resize_test,
         clipboard_test,
         file_transfer_test,
+        input_test,
     })
 }
 
