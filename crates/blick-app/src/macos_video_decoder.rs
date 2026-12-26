@@ -9,7 +9,9 @@ use std::ptr::{self, NonNull};
 use blick_rfb::{EncodedVideoFrame, MediaCodec};
 use objc2_core_foundation::{CFDictionary, CFNumber, CFRetained, CFString, CFType, kCFBooleanTrue};
 use objc2_core_video::{
-    CVPixelBuffer, kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
+    CVPixelBuffer, kCVImageBufferColorPrimaries_ITU_R_709_2,
+    kCVImageBufferTransferFunction_ITU_R_709_2, kCVImageBufferYCbCrMatrix_ITU_R_601_4,
+    kCVPixelBufferIOSurfacePropertiesKey, kCVPixelBufferMetalCompatibilityKey,
     kCVPixelBufferPixelFormatTypeKey, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
 };
 use tracing::{debug, warn};
@@ -108,6 +110,10 @@ unsafe extern "C" {
 #[link(name = "VideoToolbox", kind = "framework")]
 unsafe extern "C" {
     static kVTDecompressionPropertyKey_RealTime: *const c_void;
+    static kVTDecompressionPropertyKey_PixelTransferProperties: *const c_void;
+    static kVTPixelTransferPropertyKey_DestinationColorPrimaries: *const CFString;
+    static kVTPixelTransferPropertyKey_DestinationTransferFunction: *const CFString;
+    static kVTPixelTransferPropertyKey_DestinationYCbCrMatrix: *const CFString;
 
     fn VTDecompressionSessionCreate(
         allocator: CFAllocatorRef,
@@ -156,15 +162,39 @@ unsafe extern "C" fn vt_output_callback(
     }
 }
 
-/// Hardware VideoToolbox decoder yielding Metal-compatible NV12 `CVPixelBuffer`s.
+/// Hardware VideoToolbox decoder yielding Metal-compatible NV12 `CVPixelBuffer`s,
+/// with automatic 10-bit HEVC Main 10 / HDR hardware tone-mapping when negotiated.
 pub struct MacVideoDecoder {
     codec: Option<MediaCodec>,
+    is_hdr: bool,
     format_desc: CMFormatDescriptionRef,
     session: VTDecompressionSessionRef,
     vps: Option<Vec<u8>>,
     sps: Option<Vec<u8>>,
     pps: Option<Vec<u8>>,
     sample_scratch: Vec<u8>,
+}
+
+/// Inspect an HEVC SPS NAL unit (excluding Annex-B start code) to detect Main 10 (`profile_idc == 2`)
+/// or Main 10 compatibility flag (`general_profile_compatibility_flag[2]`).
+pub fn hevc_sps_is_10bit(sps: &[u8]) -> bool {
+    // 2-byte NAL header + 1 byte (vps_id:4 | max_sub_layers_minus1:3 | temporal_id_nesting:1)
+    // + 1 byte (profile_space:2 | tier_flag:1 | general_profile_idc:5) + 4-byte compatibility_flags.
+    if sps.len() < 4 || ((sps[0] >> 1) & 0x3f) != 33 {
+        return false;
+    }
+    let profile_idc = sps[3] & 0x1f;
+    if profile_idc == 2 {
+        return true;
+    }
+    if sps.len() >= 8 {
+        let compat = u32::from_be_bytes([sps[4], sps[5], sps[6], sps[7]]);
+        // Bit 29 (MSB-first index 2) = Main 10 profile compatibility.
+        if (compat & (1u32 << 29)) != 0 && profile_idc != 1 {
+            return true;
+        }
+    }
+    false
 }
 
 impl Default for MacVideoDecoder {
@@ -177,6 +207,7 @@ impl MacVideoDecoder {
     pub fn new() -> Self {
         Self {
             codec: None,
+            is_hdr: false,
             format_desc: ptr::null(),
             session: ptr::null(),
             vps: None,
@@ -199,6 +230,7 @@ impl MacVideoDecoder {
             }
         }
         self.codec = None;
+        self.is_hdr = false;
         self.vps = None;
         self.sps = None;
         self.pps = None;
@@ -271,6 +303,14 @@ impl MacVideoDecoder {
             let len_be = (nal.len() as u32).to_be_bytes();
             self.sample_scratch.extend_from_slice(&len_be);
             self.sample_scratch.extend_from_slice(nal);
+        }
+
+        let sps_hdr = frame.codec == MediaCodec::Hevc
+            && self.sps.as_deref().is_some_and(hevc_sps_is_10bit);
+        let want_hdr = frame.is_hdr || sps_hdr;
+        if want_hdr != self.is_hdr {
+            self.is_hdr = want_hdr;
+            params_changed = true;
         }
 
         if (params_changed || self.session.is_null()) && !self.rebuild_session(frame.codec) {
@@ -378,6 +418,28 @@ impl MacVideoDecoder {
                 metal_true as *const _ as *const c_void,
             );
 
+            // For 10-bit HDR HEVC streams, configure hardware pixel-transfer tone-mapping into
+            // Rec.709 / BT.601 full-range NV12 (`420f`) so GPUI's Metal surface shader renders
+            // accurate, vibrant colors without pixel-format rejection.
+            if self.is_hdr {
+                let pt_keys: [&CFString; 3] = [
+                    &*kVTPixelTransferPropertyKey_DestinationColorPrimaries,
+                    &*kVTPixelTransferPropertyKey_DestinationTransferFunction,
+                    &*kVTPixelTransferPropertyKey_DestinationYCbCrMatrix,
+                ];
+                let pt_vals: [&CFType; 3] = [
+                    kCVImageBufferColorPrimaries_ITU_R_709_2.as_ref(),
+                    kCVImageBufferTransferFunction_ITU_R_709_2.as_ref(),
+                    kCVImageBufferYCbCrMatrix_ITU_R_601_4.as_ref(),
+                ];
+                let pt_dict = CFDictionary::<CFString, CFType>::from_slices(&pt_keys, &pt_vals);
+                let _ = VTSessionSetProperty(
+                    new_session,
+                    kVTDecompressionPropertyKey_PixelTransferProperties,
+                    CFRetained::as_ptr(&pt_dict).as_ptr() as *const c_void,
+                );
+            }
+
             if !self.session.is_null() {
                 VTDecompressionSessionInvalidate(self.session);
                 CFRelease(self.session);
@@ -387,7 +449,11 @@ impl MacVideoDecoder {
             }
             self.format_desc = new_fmt;
             self.session = new_session;
-            debug!(codec = codec.label(), "VideoToolbox hardware decoder session ready");
+            debug!(
+                codec = codec.label(),
+                hdr = self.is_hdr,
+                "VideoToolbox hardware decoder session ready"
+            );
             true
         }
     }
@@ -461,5 +527,21 @@ impl MacVideoDecoder {
 impl Drop for MacVideoDecoder {
     fn drop(&mut self) {
         self.reset();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hevc_sps_detects_main10_hdr_vs_main8_sdr() {
+        // HEVC SPS NAL header = (33 << 1) = 0x42, 0x01; byte 3 low 5 bits = general_profile_idc.
+        let sps_main8 = [0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x00];
+        let sps_main10 = [0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x00];
+        let non_sps = [0x40, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x00]; // VPS (32)
+        assert!(!hevc_sps_is_10bit(&sps_main8));
+        assert!(hevc_sps_is_10bit(&sps_main10));
+        assert!(!hevc_sps_is_10bit(&non_sps));
     }
 }

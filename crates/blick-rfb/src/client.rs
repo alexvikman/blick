@@ -26,7 +26,7 @@ use crate::apple_media::{
     MediaOfferState, MediaReply, MediaStreamHandle, MediaStreamParams, start_media_stream,
 };
 use crate::apple_proto::{
-    self, ClipboardContent, VIRTUAL_OPENING_MODE, VirtualDisplayMode, cli_msg,
+    self, ClipboardContent, VIRTUAL_OPENING_MODE, VirtualDisplayMode, VirtualDisplaySpec, cli_msg,
     compute_virtual_display_mode, map_buttons_for_889, parse_extended_server_init,
     parse_pasteboard_content, srv_msg,
 };
@@ -65,7 +65,7 @@ enum WireOut {
         height: u16,
     },
     AppleSetDisplayConfig {
-        mode: VirtualDisplayMode,
+        displays: Vec<VirtualDisplaySpec>,
         dynamic: bool,
     },
     AppleAutoPasteboard(bool),
@@ -82,6 +82,11 @@ enum WireOut {
         height: u16,
     },
     Shutdown,
+}
+
+fn build_vd_specs(mode: VirtualDisplayMode, count: u8, hdr: bool) -> Vec<VirtualDisplaySpec> {
+    let n = usize::from(count.clamp(1, 2));
+    (0..n).map(|_| VirtualDisplaySpec { mode, hdr }).collect()
 }
 
 /// Run the full RFB session lifecycle on a Tokio task.
@@ -368,7 +373,9 @@ async fn run_session_inner(
         PixelFormatMode::Bgrx32
     };
 
-    // Create the virtual display at the window's exact target size & Retina density.
+    let mut vd_hdr = config.hdr;
+    let mut vd_count = config.virtual_display_count.clamp(1, 2);
+    // Create the virtual display(s) at the window's exact target size & Retina density.
     // Initial creation uses `dynamic = false` so subsequent `dynamic = true` resizes take effect.
     if let Some(mode) = initial_vd_mode {
         profiler.vd_resize_sent(
@@ -378,8 +385,9 @@ async fn run_session_inner(
             mode.pixels.1,
             false,
         );
+        let specs = build_vd_specs(mode, vd_count, vd_hdr);
         writer
-            .write_all(&apple_proto::set_display_configuration(mode, false))
+            .write_all(&apple_proto::set_display_configurations(&specs, false))
             .await?;
     }
 
@@ -388,6 +396,8 @@ async fn run_session_inner(
     let hp_frames_counter = Arc::new(AtomicU32::new(0));
     let mut media_handle: Option<MediaStreamHandle> = None;
     let mut active_media_codec = config.preferred_media_codec;
+    let mut active_media_hdr = false;
+    let mut active_media_streams: u8 = 1;
 
     send_set_pixel_format(&mut writer, pixel_format).await?;
     send_set_encodings(&mut writer, config.quality, server_is_apple, apple_889, hp_enabled).await?;
@@ -546,8 +556,8 @@ async fn run_session_inner(
                             ))
                             .await
                     }
-                    WireOut::AppleSetDisplayConfig { mode, dynamic } => {
-                        let msg = apple_proto::set_display_configuration(mode, dynamic);
+                    WireOut::AppleSetDisplayConfig { displays, dynamic } => {
+                        let msg = apple_proto::set_display_configurations(&displays, dynamic);
                         writer.write_all(&msg).await
                     }
                     WireOut::AppleAutoPasteboard(enabled) => {
@@ -815,6 +825,8 @@ async fn run_session_inner(
                         }
                         RfbCommand::ResizeVirtualDisplay { .. }
                         | RfbCommand::SetHighPerformance(_)
+                        | RfbCommand::SetHdr(_)
+                        | RfbCommand::SetVirtualDisplayCount(_)
                         | RfbCommand::UploadPath { .. }
                         | RfbCommand::DownloadPath { .. }
                         | RfbCommand::CancelFileTransfer(_) => Ok(()),
@@ -929,11 +941,60 @@ async fn run_session_inner(
                                         h.stop().await;
                                     }
                                     let _ = wire_tx_ui.send(WireOut::AppleSetDisplayConfig {
-                                        mode: target,
+                                        displays: build_vd_specs(target, vd_count, vd_hdr),
                                         dynamic: true,
                                     });
                                 }
                             }
+                        }
+                    }
+                    Some(RfbCommand::SetHdr(enable)) => {
+                        if use_virtual_display && vd_hdr != enable {
+                            vd_hdr = enable;
+                            let target = vd_active_mode.unwrap_or(VIRTUAL_OPENING_MODE);
+                            vd_resize_in_flight = Some(Instant::now());
+                            let interval = if observe_flag.load(Ordering::Relaxed) {
+                                APPLE_AUTO_INTERVAL_OBSERVE_US
+                            } else {
+                                APPLE_AUTO_INTERVAL_ACTIVE_US
+                            };
+                            let _ = wire_tx_ui.send(WireOut::AppleAutoUpdate {
+                                interval_us: interval,
+                                width: 1,
+                                height: 1,
+                            });
+                            if let Some(h) = media_handle.take() {
+                                h.stop().await;
+                            }
+                            let _ = wire_tx_ui.send(WireOut::AppleSetDisplayConfig {
+                                displays: build_vd_specs(target, vd_count, vd_hdr),
+                                dynamic: true,
+                            });
+                        }
+                    }
+                    Some(RfbCommand::SetVirtualDisplayCount(count)) => {
+                        let next_count = count.clamp(1, 2);
+                        if use_virtual_display && vd_count != next_count {
+                            vd_count = next_count;
+                            let target = vd_active_mode.unwrap_or(VIRTUAL_OPENING_MODE);
+                            vd_resize_in_flight = Some(Instant::now());
+                            let interval = if observe_flag.load(Ordering::Relaxed) {
+                                APPLE_AUTO_INTERVAL_OBSERVE_US
+                            } else {
+                                APPLE_AUTO_INTERVAL_ACTIVE_US
+                            };
+                            let _ = wire_tx_ui.send(WireOut::AppleAutoUpdate {
+                                interval_us: interval,
+                                width: 1,
+                                height: 1,
+                            });
+                            if let Some(h) = media_handle.take() {
+                                h.stop().await;
+                            }
+                            let _ = wire_tx_ui.send(WireOut::AppleSetDisplayConfig {
+                                displays: build_vd_specs(target, vd_count, vd_hdr),
+                                dynamic: false,
+                            });
                         }
                     }
                     Some(RfbCommand::SetHighPerformance(enable)) => {
@@ -1227,21 +1288,36 @@ async fn run_session_inner(
                                         MediaReply::Ports {
                                             audio_port,
                                             video_port,
-                                            ..
+                                            video1_hdr,
+                                            video2_port,
+                                            video2_hdr,
                                         } => {
                                             if hp_enabled && let Some(peer) = peer_addr {
+                                                let (w1, h1) = vd_active_mode
+                                                    .map(|m| m.pixels)
+                                                    .unwrap_or((cur_width as u16, cur_height as u16));
+                                                let video2_dims = video2_port.map(|_| {
+                                                    last_screens
+                                                        .get(1)
+                                                        .map(|s| (s.width, s.height))
+                                                        .unwrap_or((w1, h1))
+                                                });
                                                 // macOS often sends a duplicate Ports reply right after
                                                 // layout arming; keep the active UDP stream bound on those ports.
                                                 if media_handle.as_ref().is_some_and(|h| {
                                                     h.matches(
                                                         video_port,
+                                                        video1_hdr,
+                                                        video2_port,
+                                                        video2_hdr,
                                                         audio_port,
-                                                        cur_width as u16,
-                                                        cur_height as u16,
+                                                        w1,
+                                                        h1,
                                                     )
                                                 }) {
                                                     debug!(
                                                         video_port,
+                                                        ?video2_port,
                                                         audio_port,
                                                         "Ignoring duplicate MediaReply::Ports for active stream"
                                                     );
@@ -1252,18 +1328,31 @@ async fn run_session_inner(
                                                     hp_fallback_flag.store(false, Ordering::Release);
                                                     let codec = config.preferred_media_codec;
                                                     active_media_codec = codec;
+                                                    active_media_hdr = video1_hdr;
+                                                    active_media_streams =
+                                                        if video2_port.is_some() { 2 } else { 1 };
+                                                    let mut display_dims = vec![(w1, h1)];
+                                                    if let Some(d2) = video2_dims {
+                                                        display_dims.push(d2);
+                                                    }
                                                     match MediaOfferState::generate(codec) {
                                                         Ok(offer) => {
-                                                            let config_msg = offer.build_config_message(
-                                                                cur_width as u16,
-                                                                cur_height as u16,
-                                                            );
+                                                            let config_msg = offer
+                                                                .build_config_message_for_displays(
+                                                                    &display_dims,
+                                                                    1,
+                                                                );
                                                             match start_media_stream(MediaStreamParams {
                                                                 peer_addr: peer,
                                                                 video_port,
+                                                                video1_hdr,
+                                                                video2_port,
+                                                                video2_dims,
+                                                                video2_hdr,
                                                                 audio_port,
-                                                                width: cur_width as u16,
-                                                                height: cur_height as u16,
+                                                                width: w1,
+                                                                height: h1,
+                                                                tiles_per_frame: 1,
                                                                 offer,
                                                                 event_tx: event_tx.clone(),
                                                                 on_fallback: Arc::clone(&hp_fallback_flag),
@@ -1314,12 +1403,14 @@ async fn run_session_inner(
                                         MediaReply::Answer { videos } => {
                                             info!(
                                                 videos,
+                                                hdr = active_media_hdr,
                                                 codec = active_media_codec.label(),
                                                 "High Performance media stream accepted by remote Mac"
                                             );
-                                            last_encoding_name = match active_media_codec {
-                                                crate::MediaCodec::Hevc => "HP HEVC",
-                                                crate::MediaCodec::H264 => "HP H.264",
+                                            last_encoding_name = match (active_media_codec, active_media_hdr) {
+                                                (crate::MediaCodec::Hevc, true) => "HP HEVC HDR",
+                                                (crate::MediaCodec::Hevc, false) => "HP HEVC",
+                                                (crate::MediaCodec::H264, _) => "HP H.264",
                                             };
                                             let _ = wire_tx.send(WireOut::SendEncodings {
                                                 quality: reader_quality,
@@ -1327,6 +1418,8 @@ async fn run_session_inner(
                                             });
                                             let _ = event_tx.send(RfbEvent::MediaStreamActive {
                                                 codec: active_media_codec,
+                                                hdr: active_media_hdr,
+                                                video_streams: (videos.min(2) as u8).max(active_media_streams),
                                             });
                                         }
                                         MediaReply::Error { kind, sub_code } => {
@@ -1456,7 +1549,7 @@ async fn run_session_inner(
                                         height: 1,
                                     });
                                     let _ = wire_tx.send(WireOut::AppleSetDisplayConfig {
-                                        mode: next_mode,
+                                        displays: build_vd_specs(next_mode, vd_count, vd_hdr),
                                         dynamic: true,
                                     });
                                 } else {

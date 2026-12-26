@@ -156,6 +156,9 @@ pub struct ScreenView {
     on_virtual_display: bool,
     hp_active: bool,
     hp_codec: Option<MediaCodec>,
+    hp_hdr_active: bool,
+    hp_video_streams: u8,
+    active_virtual_display: u8,
     audio_muted: bool,
     received_first_frame: bool,
     last_requested_viewport: Option<(u16, u16, u8)>,
@@ -346,6 +349,9 @@ impl ScreenView {
             on_virtual_display: false,
             hp_active: false,
             hp_codec: None,
+            hp_hdr_active: false,
+            hp_video_streams: 1,
+            active_virtual_display: 0,
             audio_muted: false,
             received_first_frame: false,
             last_requested_viewport: initial_viewport_key,
@@ -458,6 +464,63 @@ impl ScreenView {
         cx.notify();
     }
 
+    /// Toggle 10-bit HDR mode (`0x1d` mode flag bit 0) on Apple virtual displays.
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+    pub fn toggle_hdr(&mut self, cx: &mut Context<Self>) {
+        let next = !self.config.hdr;
+        self.config.hdr = next;
+        if !next {
+            self.hp_hdr_active = false;
+        }
+        if let Some(ref session) = self.session {
+            session.set_hdr(next);
+        }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+        cx.notify();
+    }
+
+    /// Toggle between 1 and 2 virtual displays (`0x1d` + secondary `video2_port`).
+    pub fn set_virtual_display_count(&mut self, count: u8, cx: &mut Context<Self>) {
+        let next = count.clamp(1, 2);
+        if self.config.virtual_display_count == next {
+            return;
+        }
+        self.config.virtual_display_count = next;
+        if next == 1 {
+            self.active_virtual_display = 0;
+            if let Some(ref worker) = self.media_worker {
+                worker.set_active_display(0);
+            }
+        }
+        if let Some(ref session) = self.session {
+            session.set_virtual_display_count(next);
+        }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+        cx.notify();
+    }
+
+    /// Switch which virtual display stream (`0` = Display 1, `1` = Display 2) is shown in the canvas.
+    pub fn select_virtual_display(&mut self, index: u8, cx: &mut Context<Self>) {
+        let next = index.min(1);
+        if self.active_virtual_display == next {
+            return;
+        }
+        self.active_virtual_display = next;
+        if let Some(ref worker) = self.media_worker {
+            worker.set_active_display(next);
+        }
+        if let Some(ref session) = self.session {
+            let screen_id = self.screens.get(usize::from(next)).map(|s| s.id);
+            session.select_display(screen_id);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            self.surface_dirty = true;
+        }
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
+        cx.notify();
+    }
+
     /// Mute or unmute remote AAC-ELD audio during High Performance streaming.
     pub fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
         self.audio_muted = !self.audio_muted;
@@ -492,18 +555,26 @@ impl ScreenView {
         self.media_worker = Some(worker);
         self._media_worker_task = Some(cx.spawn(async move |weak, cx| {
             while let Some(first) = rx.recv().await {
-                let mut latest_ready: Option<(u32, u32)> = None;
+                let mut latest_ready: Option<(u8, u32, u32)> = None;
                 let mut unavail: Option<String> = None;
                 match first {
-                    MediaWorkerEvent::FrameReady { width, height } => {
-                        latest_ready = Some((width, height));
+                    MediaWorkerEvent::FrameReady {
+                        display_index,
+                        width,
+                        height,
+                    } => {
+                        latest_ready = Some((display_index, width, height));
                     }
                     MediaWorkerEvent::DecoderUnavailable(e) => unavail = Some(e),
                 }
                 while let Ok(next) = rx.try_recv() {
                     match next {
-                        MediaWorkerEvent::FrameReady { width, height } => {
-                            latest_ready = Some((width, height));
+                        MediaWorkerEvent::FrameReady {
+                            display_index,
+                            width,
+                            height,
+                        } => {
+                            latest_ready = Some((display_index, width, height));
                         }
                         MediaWorkerEvent::DecoderUnavailable(e) => unavail = Some(e),
                     }
@@ -524,7 +595,9 @@ impl ScreenView {
                             cx.notify();
                             return;
                         }
-                        if let Some((w, h)) = latest_ready {
+                        if let Some((disp_idx, w, h)) = latest_ready
+                            && disp_idx == this.active_virtual_display
+                        {
                             if w > 0 && h > 0 {
                                 this.fb_width = w;
                                 this.fb_height = h;
@@ -551,6 +624,8 @@ impl ScreenView {
     fn clear_hp_media_state(&mut self) {
         self.hp_active = false;
         self.hp_codec = None;
+        self.hp_hdr_active = false;
+        self.hp_video_streams = 1;
         if let Some(ref worker) = self.media_worker {
             worker.reset();
         }
@@ -1122,10 +1197,19 @@ impl ScreenView {
                 self.stats = stats;
                 cx.notify();
             }
-            RfbEvent::MediaStreamActive { codec } => {
+            RfbEvent::MediaStreamActive {
+                codec,
+                hdr,
+                video_streams,
+            } => {
                 self.hp_active = true;
                 self.hp_codec = Some(codec);
+                self.hp_hdr_active = hdr;
+                self.hp_video_streams = video_streams.max(1);
                 self.ensure_media_worker(cx);
+                if let Some(ref worker) = self.media_worker {
+                    worker.set_active_display(self.active_virtual_display);
+                }
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
@@ -2166,6 +2250,83 @@ impl ScreenView {
                                     ),
                                     theme,
                                 ))
+                                .when(cfg!(target_os = "macos"), |el| {
+                                    el.child(popover_row(
+                                        "HDR (10-bit)",
+                                        toolbar_pill(
+                                            "pop-hdr-toggle",
+                                            if self.hp_hdr_active {
+                                                "Active"
+                                            } else if self.config.hdr {
+                                                "Requested"
+                                            } else {
+                                                "Off"
+                                            },
+                                            self.hp_hdr_active || self.config.hdr,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.toggle_hdr(cx);
+                                            }),
+                                        ),
+                                        theme,
+                                    ))
+                                })
+                                .child(popover_row(
+                                    "Virtual Displays",
+                                    div()
+                                        .flex()
+                                        .gap(px(5.0))
+                                        .child(toolbar_pill(
+                                            "pop-vd-single",
+                                            "1",
+                                            self.config.virtual_display_count <= 1,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_virtual_display_count(1, cx);
+                                            }),
+                                        ))
+                                        .child(toolbar_pill(
+                                            "pop-vd-dual",
+                                            "2",
+                                            self.config.virtual_display_count >= 2,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.set_virtual_display_count(2, cx);
+                                            }),
+                                        )),
+                                    theme,
+                                ))
+                                .when(
+                                    self.config.virtual_display_count >= 2
+                                        || self.hp_video_streams > 1,
+                                    |el| {
+                                        el.child(popover_row(
+                                            "Active Virtual Display",
+                                            div()
+                                                .flex()
+                                                .gap(px(5.0))
+                                                .child(toolbar_pill(
+                                                    "pop-vd-sel-1",
+                                                    "Display 1",
+                                                    self.active_virtual_display == 0,
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.select_virtual_display(0, cx);
+                                                    }),
+                                                ))
+                                                .child(toolbar_pill(
+                                                    "pop-vd-sel-2",
+                                                    "Display 2",
+                                                    self.active_virtual_display == 1,
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.select_virtual_display(1, cx);
+                                                    }),
+                                                )),
+                                            theme,
+                                        ))
+                                    },
+                                )
                             })
                             .when(show_multi_display, |el| {
                                 el.child(popover_row(
@@ -2998,7 +3159,7 @@ impl Element for ScreenCanvasElement {
             let hp_surface_opt = if view.hp_active {
                 view.media_worker
                     .as_ref()
-                    .and_then(|w| w.latest_surface())
+                    .and_then(|w| w.latest_surface(view.active_virtual_display))
             } else {
                 None
             };

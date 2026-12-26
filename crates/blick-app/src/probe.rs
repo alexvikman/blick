@@ -15,6 +15,7 @@ use blick_rfb::{
 };
 use serde::Serialize;
 
+use crate::aac_eld::AacEldDecoder;
 #[cfg(target_os = "macos")]
 use crate::macos_surface::MetalSurface;
 #[cfg(target_os = "macos")]
@@ -241,6 +242,10 @@ async fn run_phase(
     let mut hp_hw_failed = 0u64;
     let mut hp_hw_decode_us: Vec<u64> = Vec::new();
     let mut hp_audio_packets = 0u64;
+    let mut hp_audio_decoded = 0u64;
+    let mut hp_audio_decoder = AacEldDecoder::new().ok();
+    let mut hp_hdr = false;
+    let mut hp_video_streams = 1u8;
     let mut hp_fallback: Option<String> = None;
     let mut last_encoding = String::from("Init");
     let mut peak_fps = 0u32;
@@ -437,11 +442,17 @@ async fn run_phase(
                         }
                     }
                 }
-                RfbEvent::MediaStreamActive { codec } => {
+                RfbEvent::MediaStreamActive {
+                    codec,
+                    hdr,
+                    video_streams,
+                } => {
                     if hp_active_ms.is_none() {
                         hp_active_ms = Some(t0.elapsed().as_millis() as u64);
                     }
                     negotiated_codec = Some(codec.label().to_string());
+                    hp_hdr = hdr;
+                    hp_video_streams = video_streams;
                 }
                 RfbEvent::MediaVideoFrame(frame) => {
                     if first_frame_ms.is_none() {
@@ -490,8 +501,13 @@ async fn run_phase(
                         hp_hw_failed += 1;
                     }
                 }
-                RfbEvent::MediaAudioFrame(_) => {
+                RfbEvent::MediaAudioFrame(audio) => {
                     hp_audio_packets += 1;
+                    if let Some(ref mut dec) = hp_audio_decoder
+                        && dec.decode_f32(&audio.payload).is_ok_and(|pcm| !pcm.is_empty())
+                    {
+                        hp_audio_decoded += 1;
+                    }
                 }
                 RfbEvent::MediaStreamFallback(reason) => {
                     hp_fallback = Some(reason);
@@ -546,7 +562,7 @@ async fn run_phase(
             ));
         } else {
             diagnostics.push(format!(
-                "OK: High Performance hardware decode active ({hp_hw_decoded}/{hp_video_units} frames, p50={hp_p50}us p95={hp_p95}us, audio={hp_audio_packets} pkts)"
+                "OK: High Performance hardware decode active ({hp_hw_decoded}/{hp_video_units} frames, hdr={hp_hdr}, streams={hp_video_streams}, p50={hp_p50}us p95={hp_p95}us, audio={hp_audio_decoded}/{hp_audio_packets} AAC-ELD decoded)"
             ));
         }
     } else if rfb_frames > 0 {

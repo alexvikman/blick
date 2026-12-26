@@ -1,8 +1,9 @@
 //! Dedicated background media worker thread for High Performance hardware video decoding
-//! (VideoToolbox on macOS, Media Foundation H.264 MFT on Windows) and AAC-ELD audio playback.
+//! (VideoToolbox on macOS, Media Foundation H.264 MFT on Windows) and AAC-ELD audio playback
+//! (CoreAudio AudioQueue on macOS, pure-Rust AAC-ELD + WASAPI on Windows).
 //!
-//! Keeping synchronous hardware decode and codec session creation off the GPUI UI thread
-//! eliminates 90–130 ms cold-start stalls and keeps mouse input & painting at 120 Hz.
+//! Supports dual virtual display streams (`display_index: 0 | 1`) with independent decoders so
+//! switching displays is instantaneous without waiting for a new keyframe.
 
 #![allow(unsafe_code)]
 
@@ -25,6 +26,8 @@ use crate::macos_audio::MacAudioPlayer;
 #[cfg(target_os = "macos")]
 use crate::macos_video_decoder::MacVideoDecoder;
 #[cfg(target_os = "windows")]
+use crate::windows_audio::WindowsAudioPlayer;
+#[cfg(target_os = "windows")]
 use crate::windows_video_decoder::WindowsVideoDecoder;
 
 /// Thread-safe wrapper for passing a retained CoreVideo `CVPixelBuffer` (`IOSurface`)
@@ -38,17 +41,20 @@ unsafe impl Send for SendPixelBuffer {}
 /// Lightweight events sent from the background media worker back to [`crate::screen_view::ScreenView`].
 #[derive(Debug, Clone)]
 pub enum MediaWorkerEvent {
-    FrameReady { width: u32, height: u32 },
+    FrameReady {
+        display_index: u8,
+        width: u32,
+        height: u32,
+    },
     #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
     DecoderUnavailable(String),
 }
 
 enum MediaWork {
     Video(EncodedVideoFrame),
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Audio(EncodedAudioFrame),
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SetMuted(bool),
+    SetActiveDisplay(#[cfg_attr(not(target_os = "windows"), allow(dead_code))] u8),
     Reset,
     Shutdown,
 }
@@ -57,7 +63,7 @@ enum MediaWork {
 pub struct MediaDecodeWorker {
     tx: std_mpsc::Sender<MediaWork>,
     #[cfg(target_os = "macos")]
-    latest_surface: Arc<Mutex<Option<SendPixelBuffer>>>,
+    latest_surfaces: Arc<Mutex<[Option<SendPixelBuffer>; 2]>>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -72,24 +78,27 @@ impl MediaDecodeWorker {
         notify_tx: tokio_mpsc::UnboundedSender<MediaWorkerEvent>,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
-        let latest_surface: Arc<Mutex<Option<SendPixelBuffer>>> = Arc::new(Mutex::new(None));
-        let slot_bg = Arc::clone(&latest_surface);
+        let latest_surfaces: Arc<Mutex<[Option<SendPixelBuffer>; 2]>> =
+            Arc::new(Mutex::new([None, None]));
+        let slots_bg = Arc::clone(&latest_surfaces);
 
         let join = std::thread::Builder::new()
             .name("blick-media-dec".to_string())
             .spawn(move || {
-                let mut decoder = MacVideoDecoder::new();
+                let mut decoders = [MacVideoDecoder::new(), MacVideoDecoder::new()];
                 let mut audio: Option<MacAudioPlayer> = None;
                 let mut muted = initial_muted;
 
                 while let Ok(work) = rx.recv() {
                     match work {
                         MediaWork::Video(frame) => {
-                            if let Some(pixel_buf) = decoder.decode(&frame) {
-                                if let Ok(mut guard) = slot_bg.lock() {
-                                    *guard = Some(SendPixelBuffer(pixel_buf));
+                            let idx = usize::from(frame.display_index.min(1));
+                            if let Some(pixel_buf) = decoders[idx].decode(&frame) {
+                                if let Ok(mut guard) = slots_bg.lock() {
+                                    guard[idx] = Some(SendPixelBuffer(pixel_buf));
                                 }
                                 let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
+                                    display_index: idx as u8,
                                     width: frame.width,
                                     height: frame.height,
                                 });
@@ -111,11 +120,14 @@ impl MediaDecodeWorker {
                                 player.set_muted(muted);
                             }
                         }
+                        MediaWork::SetActiveDisplay(_) => {}
                         MediaWork::Reset => {
-                            decoder.reset();
+                            decoders[0].reset();
+                            decoders[1].reset();
                             audio = None;
-                            if let Ok(mut guard) = slot_bg.lock() {
-                                *guard = None;
+                            if let Ok(mut guard) = slots_bg.lock() {
+                                guard[0] = None;
+                                guard[1] = None;
                             }
                         }
                         MediaWork::Shutdown => break,
@@ -126,14 +138,14 @@ impl MediaDecodeWorker {
 
         Self {
             tx,
-            latest_surface,
+            latest_surfaces,
             join,
         }
     }
 
     #[cfg(target_os = "windows")]
     pub fn spawn(
-        _initial_muted: bool,
+        initial_muted: bool,
         notify_tx: tokio_mpsc::UnboundedSender<MediaWorkerEvent>,
         bgra_sink: impl Fn(u32, u32, &[u8]) + Send + 'static,
     ) -> Self {
@@ -142,7 +154,11 @@ impl MediaDecodeWorker {
         let join = std::thread::Builder::new()
             .name("blick-media-dec".to_string())
             .spawn(move || {
-                let mut decoder: Option<WindowsVideoDecoder> = None;
+                let mut decoders: [Option<WindowsVideoDecoder>; 2] = [None, None];
+                let mut audio: Option<WindowsAudioPlayer> = None;
+                let mut audio_init_failed = false;
+                let mut muted = initial_muted;
+                let mut active_display: u8 = 0;
                 let mut bgra_scratch: Vec<u8> = Vec::new();
                 let mut failed = false;
 
@@ -152,9 +168,10 @@ impl MediaDecodeWorker {
                             if failed {
                                 continue;
                             }
-                            if decoder.is_none() {
+                            let idx = usize::from(frame.display_index.min(1));
+                            if decoders[idx].is_none() {
                                 match WindowsVideoDecoder::new(frame.width, frame.height) {
-                                    Ok(dec) => decoder = Some(dec),
+                                    Ok(dec) => decoders[idx] = Some(dec),
                                     Err(err) => {
                                         failed = true;
                                         let _ = notify_tx
@@ -163,19 +180,45 @@ impl MediaDecodeWorker {
                                     }
                                 }
                             }
-                            if let Some(ref mut dec) = decoder
+                            if let Some(ref mut dec) = decoders[idx]
                                 && let Some((w, h)) = dec.decode(&frame, &mut bgra_scratch)
+                                && idx as u8 == active_display
                             {
                                 bgra_sink(w, h, &bgra_scratch);
                                 let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
+                                    display_index: idx as u8,
                                     width: w,
                                     height: h,
                                 });
                             }
                         }
-                        MediaWork::Audio(_) | MediaWork::SetMuted(_) => {}
+                        MediaWork::Audio(pkt) => {
+                            if !muted && !audio_init_failed {
+                                if audio.is_none() {
+                                    audio = WindowsAudioPlayer::new(false);
+                                    if audio.is_none() {
+                                        audio_init_failed = true;
+                                    }
+                                }
+                                if let Some(ref mut player) = audio {
+                                    player.push_packet(&pkt.payload);
+                                }
+                            }
+                        }
+                        MediaWork::SetMuted(m) => {
+                            muted = m;
+                            if let Some(ref mut player) = audio {
+                                player.set_muted(muted);
+                            }
+                        }
+                        MediaWork::SetActiveDisplay(d) => {
+                            active_display = d.min(1);
+                        }
                         MediaWork::Reset => {
-                            decoder = None;
+                            decoders[0] = None;
+                            decoders[1] = None;
+                            audio = None;
+                            audio_init_failed = false;
                             failed = false;
                         }
                         MediaWork::Shutdown => break,
@@ -208,21 +251,28 @@ impl MediaDecodeWorker {
         let _ = self.tx.send(MediaWork::SetMuted(muted));
     }
 
+    pub fn set_active_display(&self, display_index: u8) {
+        let _ = self.tx.send(MediaWork::SetActiveDisplay(display_index.min(1)));
+    }
+
     pub fn reset(&self) {
         #[cfg(target_os = "macos")]
-        if let Ok(mut guard) = self.latest_surface.lock() {
-            *guard = None;
+        if let Ok(mut guard) = self.latest_surfaces.lock() {
+            guard[0] = None;
+            guard[1] = None;
         }
         let _ = self.tx.send(MediaWork::Reset);
     }
 
-    /// Return the latest hardware-decoded `CVPixelBuffer` for zero-copy Metal presentation.
+    /// Return the latest hardware-decoded `CVPixelBuffer` for `display_index` (`0` or `1`)
+    /// for zero-copy Metal presentation.
     #[cfg(target_os = "macos")]
-    pub fn latest_surface(&self) -> Option<CFRetained<CVPixelBuffer>> {
-        self.latest_surface
+    pub fn latest_surface(&self, display_index: u8) -> Option<CFRetained<CVPixelBuffer>> {
+        let idx = usize::from(display_index.min(1));
+        self.latest_surfaces
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().map(|s| s.0.clone()))
+            .and_then(|g| g[idx].as_ref().map(|s| s.0.clone()))
     }
 }
 

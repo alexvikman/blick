@@ -50,6 +50,17 @@ pub struct VirtualDisplayMode {
     pub scaled: (u16, u16),
 }
 
+/// Configuration for a single virtual display in `SetDisplayConfiguration` (`0x1d`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VirtualDisplaySpec {
+    pub mode: VirtualDisplayMode,
+    /// When true, sets bit 0 (`0x01`) of each mode entry's `mode_flags` to request 10-bit HDR.
+    pub hdr: bool,
+}
+
+/// Mode flag bit 0 inside a `0x1d` display mode entry: request 10-bit HDR virtual display.
+pub const DISPLAY_MODE_FLAG_HDR: u32 = 0x0000_0001;
+
 /// Canonical initial mode used to create a virtual display before applying the live window size.
 pub const VIRTUAL_OPENING_MODE: VirtualDisplayMode = VirtualDisplayMode {
     pixels: (3840, 2160),
@@ -97,6 +108,12 @@ pub fn compute_virtual_display_mode(
 
 /// Build a `SetDisplayConfiguration` (`0x1d`) message requesting one virtual display.
 pub fn set_display_configuration(mode: VirtualDisplayMode, dynamic: bool) -> Vec<u8> {
+    set_display_configurations(&[VirtualDisplaySpec { mode, hdr: false }], dynamic)
+}
+
+/// Build a `SetDisplayConfiguration` (`0x1d`) message requesting 1 or 2 virtual displays,
+/// with optional per-display 10-bit HDR mode flags (`DISPLAY_MODE_FLAG_HDR`).
+pub fn set_display_configurations(displays: &[VirtualDisplaySpec], dynamic: bool) -> Vec<u8> {
     const PRESETS: [VirtualDisplayMode; 4] = [
         VirtualDisplayMode {
             pixels: (2880, 1800),
@@ -118,43 +135,62 @@ pub fn set_display_configuration(mode: VirtualDisplayMode, dynamic: bool) -> Vec
     const MODE_COUNT: usize = 1 + PRESETS.len();
     let descriptor_len = DESCRIPTOR_HEAD + MODE_COUNT * MODE_ENTRY;
 
-    let mut body = Vec::with_capacity(8 + descriptor_len);
+    let fallback = [VirtualDisplaySpec {
+        mode: VIRTUAL_OPENING_MODE,
+        hdr: false,
+    }];
+    let active = if displays.is_empty() {
+        &fallback[..]
+    } else {
+        &displays[..displays.len().min(2)]
+    };
+    let count = active.len();
+
+    let mut body = Vec::with_capacity(8 + descriptor_len * count);
     body.extend_from_slice(&1u16.to_be_bytes()); // version
-    body.extend_from_slice(&1u16.to_be_bytes()); // display_count = 1
+    body.extend_from_slice(&(count as u16).to_be_bytes()); // display_count (1 or 2)
     body.extend_from_slice(&0u32.to_be_bytes()); // flags
 
-    let mut desc = Vec::with_capacity(descriptor_len);
-    desc.extend_from_slice(&(descriptor_len as u16).to_be_bytes());
-    desc.extend_from_slice(b"Screen Sharing Virtual Display");
-    desc.resize(0x7a, 0); // 120-byte NUL-padded UTF-8 display name
-    desc.extend_from_slice(&u32::from(dynamic).to_be_bytes()); // display_flags (bit 0 = dynamic)
-    desc.extend_from_slice(&0u32.to_be_bytes()); // display_type
-
-    let all_modes = [mode, PRESETS[0], PRESETS[1], PRESETS[2], PRESETS[3]];
-    let max_w = all_modes.iter().map(|m| m.pixels.0).max().unwrap_or(3840);
-    let max_h = all_modes.iter().map(|m| m.pixels.1).max().unwrap_or(2160);
-
-    let mm_w = (f64::from(max_w) * MM_PER_PIXEL) as f32;
-    let mm_h = (f64::from(max_h) * MM_PER_PIXEL) as f32;
-    desc.extend_from_slice(&mm_w.to_be_bytes());
-    desc.extend_from_slice(&mm_h.to_be_bytes());
-    desc.extend_from_slice(&u32::from(max_w).to_be_bytes());
-    desc.extend_from_slice(&u32::from(max_h).to_be_bytes());
-    desc.extend_from_slice(&0u16.to_be_bytes()); // current_mode_index
-    desc.extend_from_slice(&0u16.to_be_bytes()); // preferred_mode_index
-    desc.extend_from_slice(&7u32.to_be_bytes()); // supported rotations mask
-    desc.extend_from_slice(&(MODE_COUNT as u16).to_be_bytes());
-    debug_assert_eq!(desc.len(), DESCRIPTOR_HEAD);
-
-    for m in all_modes {
-        for v in [m.pixels.0, m.pixels.1, m.scaled.0, m.scaled.1] {
-            desc.extend_from_slice(&u32::from(v).to_be_bytes());
+    for (idx, spec) in active.iter().enumerate() {
+        let mut desc = Vec::with_capacity(descriptor_len);
+        desc.extend_from_slice(&(descriptor_len as u16).to_be_bytes());
+        if count == 1 {
+            desc.extend_from_slice(b"Screen Sharing Virtual Display");
+        } else {
+            let name = format!("Screen Sharing Virtual Display {}", idx + 1);
+            desc.extend_from_slice(name.as_bytes());
         }
-        desc.extend_from_slice(&VIRTUAL_DISPLAY_HZ.to_be_bytes());
-        desc.extend_from_slice(&0u32.to_be_bytes()); // mode flags
+        desc.resize(0x7a, 0); // 120-byte NUL-padded UTF-8 display name
+        desc.extend_from_slice(&u32::from(dynamic).to_be_bytes()); // display_flags (bit 0 = dynamic)
+        desc.extend_from_slice(&0u32.to_be_bytes()); // display_type
+
+        let all_modes = [spec.mode, PRESETS[0], PRESETS[1], PRESETS[2], PRESETS[3]];
+        let max_w = all_modes.iter().map(|m| m.pixels.0).max().unwrap_or(3840);
+        let max_h = all_modes.iter().map(|m| m.pixels.1).max().unwrap_or(2160);
+
+        let mm_w = (f64::from(max_w) * MM_PER_PIXEL) as f32;
+        let mm_h = (f64::from(max_h) * MM_PER_PIXEL) as f32;
+        desc.extend_from_slice(&mm_w.to_be_bytes());
+        desc.extend_from_slice(&mm_h.to_be_bytes());
+        desc.extend_from_slice(&u32::from(max_w).to_be_bytes());
+        desc.extend_from_slice(&u32::from(max_h).to_be_bytes());
+        desc.extend_from_slice(&0u16.to_be_bytes()); // current_mode_index
+        desc.extend_from_slice(&0u16.to_be_bytes()); // preferred_mode_index
+        desc.extend_from_slice(&7u32.to_be_bytes()); // supported rotations mask
+        desc.extend_from_slice(&(MODE_COUNT as u16).to_be_bytes());
+        debug_assert_eq!(desc.len(), DESCRIPTOR_HEAD);
+
+        let mode_flags = if spec.hdr { DISPLAY_MODE_FLAG_HDR } else { 0 };
+        for m in all_modes {
+            for v in [m.pixels.0, m.pixels.1, m.scaled.0, m.scaled.1] {
+                desc.extend_from_slice(&u32::from(v).to_be_bytes());
+            }
+            desc.extend_from_slice(&VIRTUAL_DISPLAY_HZ.to_be_bytes());
+            desc.extend_from_slice(&mode_flags.to_be_bytes()); // mode flags (bit 0 = HDR)
+        }
+        debug_assert_eq!(desc.len(), descriptor_len);
+        body.extend_from_slice(&desc);
     }
-    debug_assert_eq!(desc.len(), descriptor_len);
-    body.extend_from_slice(&desc);
 
     let mut msg = Vec::with_capacity(4 + body.len());
     msg.push(cli_msg::SET_DISPLAY_CONFIGURATION);
@@ -1291,5 +1327,56 @@ mod tests {
 
         let too_long = "x".repeat(MAX_CURTAIN_MESSAGE_BYTES + 1);
         assert!(change_session_visibility(true, Some(&too_long)).is_err());
+    }
+
+    #[test]
+    fn set_display_configurations_encodes_dual_displays_and_hdr_flags() {
+        let m1 = VirtualDisplayMode {
+            pixels: (2880, 1800),
+            scaled: (1440, 900),
+        };
+        let m2 = VirtualDisplayMode {
+            pixels: (2560, 1440),
+            scaled: (1280, 720),
+        };
+        let msg = set_display_configurations(
+            &[
+                VirtualDisplaySpec {
+                    mode: m1,
+                    hdr: true,
+                },
+                VirtualDisplaySpec {
+                    mode: m2,
+                    hdr: false,
+                },
+            ],
+            true,
+        );
+        assert_eq!(msg[0], cli_msg::SET_DISPLAY_CONFIGURATION);
+        let body_len = u16::from_be_bytes([msg[2], msg[3]]) as usize;
+        assert_eq!(body_len, msg.len() - 4);
+        assert_eq!(u16::from_be_bytes([msg[4], msg[5]]), 1); // version
+        assert_eq!(u16::from_be_bytes([msg[6], msg[7]]), 2); // display_count = 2
+
+        let desc_len = DESCRIPTOR_HEAD + 5 * MODE_ENTRY;
+        assert_eq!(body_len, 8 + desc_len * 2);
+
+        // Display 1: HDR flag bit 0 set in mode_flags (offset 0x18 inside first mode entry).
+        let d1_start = 12;
+        assert!(msg[d1_start + 2..d1_start + 0x7a].starts_with(b"Screen Sharing Virtual Display 1"));
+        let d1_mode0_flags_off = d1_start + DESCRIPTOR_HEAD + 0x18;
+        assert_eq!(
+            u32::from_be_bytes(msg[d1_mode0_flags_off..d1_mode0_flags_off + 4].try_into().unwrap()),
+            DISPLAY_MODE_FLAG_HDR
+        );
+
+        // Display 2: SDR mode_flags = 0.
+        let d2_start = d1_start + desc_len;
+        assert!(msg[d2_start + 2..d2_start + 0x7a].starts_with(b"Screen Sharing Virtual Display 2"));
+        let d2_mode0_flags_off = d2_start + DESCRIPTOR_HEAD + 0x18;
+        assert_eq!(
+            u32::from_be_bytes(msg[d2_mode0_flags_off..d2_mode0_flags_off + 4].try_into().unwrap()),
+            0
+        );
     }
 }

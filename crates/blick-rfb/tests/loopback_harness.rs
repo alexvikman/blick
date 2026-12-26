@@ -532,8 +532,14 @@ async fn loopback_889_high_performance_negotiation_and_error_fallback() {
     while Instant::now() < deadline && !(got_active && got_fallback && got_recovery_frame) {
         if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
             match ev {
-                RfbEvent::MediaStreamActive { codec } => {
+                RfbEvent::MediaStreamActive {
+                    codec,
+                    hdr,
+                    video_streams,
+                } => {
                     assert_eq!(codec, MediaCodec::Hevc);
+                    assert!(!hdr);
+                    assert_eq!(video_streams, 1);
                     got_active = true;
                 }
                 RfbEvent::MediaStreamFallback(_) => {
@@ -1075,4 +1081,156 @@ async fn loopback_889_curtain_mode_engages_and_auto_releases_on_disconnect() {
     }
     assert!(connected);
     server.await.unwrap();
+}
+
+#[tokio::test]
+async fn loopback_889_dual_virtual_display_hdr_srtp_media_streams() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let v1_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let v2_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let a_srv = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let v1_port = v1_srv.local_addr().unwrap().port();
+    let v2_port = v2_srv.local_addr().unwrap().port();
+    let a_port = a_srv.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = perform_server_handshake(stream, "alex", "pw").await;
+
+        let mut saw_dual_hdr_config = false;
+        for _ in 0..5 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::SET_DISPLAY_CONFIGURATION {
+                let display_count = u16::from_be_bytes([body[2], body[3]]);
+                assert_eq!(display_count, 2, "expected 2 virtual displays in 0x1d");
+                let first_mode_flags_off = 8 + 0x9c + 0x18;
+                let flags = u32::from_be_bytes(
+                    body[first_mode_flags_off..first_mode_flags_off + 4]
+                        .try_into()
+                        .unwrap(),
+                );
+                assert_eq!(flags, 1, "expected HDR mode flag bit 0 in 0x1d");
+                saw_dual_hdr_config = true;
+            }
+        }
+        assert!(saw_dual_hdr_config, "expected dual HDR 0x1d SetDisplayConfiguration");
+
+        // Send layout + MediaReply::Ports with HDR (flags = 3) on both video1 and video2.
+        writer
+            .write_all(&build_display_layout_fbu(2560, 1600, 2.0, true))
+            .await
+            .unwrap();
+        let mut ports_body = vec![0u8; 36];
+        ports_body[0..2].copy_from_slice(&1u16.to_be_bytes());
+        ports_body[8..10].copy_from_slice(&a_port.to_be_bytes());
+        ports_body[10..14].copy_from_slice(&1u32.to_be_bytes());
+        ports_body[14..16].copy_from_slice(&v1_port.to_be_bytes());
+        ports_body[16..20].copy_from_slice(&3u32.to_be_bytes()); // enabled + HDR
+        ports_body[20..22].copy_from_slice(&v2_port.to_be_bytes());
+        ports_body[22..26].copy_from_slice(&3u32.to_be_bytes()); // enabled + HDR
+        writer
+            .write_all(&build_media_reply_fbu(&ports_body))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // Wait for 0x1c carrying BOTH video1 and video2 keys + offers.
+        let mut v1_server_key = [0u8; 46];
+        let mut v2_server_key = [0u8; 46];
+        let mut saw_dual_offer = false;
+        for _ in 0..8 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == MSG_MEDIA_STREAM_CONFIG {
+                let audio_len = u16::from_be_bytes([body[6], body[7]]) as usize;
+                let video1_len = u16::from_be_bytes([body[8], body[9]]) as usize;
+                let video2_len = u16::from_be_bytes([body[10], body[11]]) as usize;
+                assert!(video2_len > 0, "0x1c must carry secondary video2 offer");
+                // body starts at msg[4], so audio_offer starts at body[0x7c].
+                let v1_keys_off = 0x7c + audio_len;
+                v1_server_key.copy_from_slice(&body[v1_keys_off + 46..v1_keys_off + 92]);
+                let v2_keys_off = v1_keys_off + 92 + video1_len;
+                v2_server_key.copy_from_slice(&body[v2_keys_off + 46..v2_keys_off + 92]);
+                saw_dual_offer = true;
+                break;
+            }
+        }
+        assert!(saw_dual_offer, "expected dual-video 0x1c offer");
+
+        // Send MediaReply::Answer advertising 2 videos (video2_len > 0).
+        let mut answer = vec![0u8; 20];
+        answer[0..2].copy_from_slice(&2u16.to_be_bytes());
+        answer[12..14].copy_from_slice(&2u16.to_be_bytes()); // video2_len = 2
+        writer
+            .write_all(&build_media_reply_fbu(&answer))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        // Receive initial SRTCP keepalive from client on both video1 and video2 UDP sockets,
+        // then send an encrypted HEVC IDR keyframe back on each stream.
+        let mut buf = [0u8; 1024];
+        let (_, v1_cli_addr) = v1_srv.recv_from(&mut buf).await.unwrap();
+        let (_, v2_cli_addr) = v2_srv.recv_from(&mut buf).await.unwrap();
+
+        let s1 = SrtpSender::new(&v1_server_key);
+        let s2 = SrtpSender::new(&v2_server_key);
+        let idr_nal_1 = [19u8 << 1, 0x01, 0x11, 0x22];
+        let idr_nal_2 = [19u8 << 1, 0x01, 0x33, 0x44];
+        let pkt1 = s1.protect(100, true, 1, 24_000, 0x1111_1111, 0, &idr_nal_1);
+        let pkt2 = s2.protect(100, true, 1, 24_000, 0x2222_2222, 0, &idr_nal_2);
+        v1_srv.send_to(&pkt1, v1_cli_addr).await.unwrap();
+        v2_srv.send_to(&pkt2, v2_cli_addr).await.unwrap();
+    });
+
+    let mut cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("pw".to_string()),
+    );
+    cfg.virtual_display = true;
+    cfg.high_performance = true;
+    cfg.hdr = true;
+    cfg.virtual_display_count = 2;
+    cfg.preferred_media_codec = MediaCodec::Hevc;
+    cfg.initial_viewport = Some((1280, 800, 2.0));
+
+    let (session, mut rx) = RfbSession::connect(cfg);
+    let mut got_active = false;
+    let mut got_d0 = false;
+    let mut got_d1 = false;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(got_active && got_d0 && got_d1) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::MediaStreamActive {
+                    codec,
+                    hdr,
+                    video_streams,
+                } => {
+                    assert_eq!(codec, MediaCodec::Hevc);
+                    assert!(hdr);
+                    assert_eq!(video_streams, 2);
+                    got_active = true;
+                }
+                RfbEvent::MediaVideoFrame(frame) => {
+                    assert!(frame.is_hdr);
+                    assert!(frame.is_keyframe);
+                    if frame.display_index == 0 {
+                        got_d0 = true;
+                    } else if frame.display_index == 1 {
+                        got_d1 = true;
+                    }
+                }
+                RfbEvent::Error(e) => panic!("unexpected error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_active && got_d0 && got_d1, "got_active={got_active} got_d0={got_d0} got_d1={got_d1}");
+    server.await.unwrap();
+    session.disconnect();
 }

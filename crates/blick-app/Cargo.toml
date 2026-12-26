@@ -18,6 +18,7 @@ dirs.workspace = true
 gpui.workspace = true
 gpui_platform = { workspace = true, features = ["font-kit"] }
 image.workspace = true
+rusty_aac = "2.3.1"
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -35,4 +36,4 @@ objc2-core-foundation.workspace = true
 objc2-core-video.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+windows = { version = "0.61", features = ["Win32_Foundation", "Win32_Media_Audio", "Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage"] }

@@ -12,7 +12,7 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 | 2 | Native RFB File Transfer & Drag-and-Drop over Port 5900 (`0x22`) | **Done** | `blick-rfb`, `blick-app` |
 | 3 | Hardware Keycodes (`0x17` `CGKeyCode`), Keyboard Source Sync (`0x455`/`0x1a`), & Trackpad Gestures | **Done** | `blick-rfb`, `blick-app` |
 | 4 | True Server-Side Curtain Mode (`0x0c`) | **Done** | `blick-rfb`, `blick-app` |
-| 5 | High Performance Media Parity (Windows AAC-ELD Audio, Multi-Virtual-Display `video2_port`, HDR 10-bit HEVC, Multi-Tile Decode) | Planned | `blick-rfb`, `blick-app` |
+| 5 | High Performance Media Parity (Windows AAC-ELD Audio, Multi-Virtual-Display `video2_port`, HDR 10-bit HEVC, Multi-Tile Decode) | **Done** | `blick-rfb`, `blick-app` |
 | 6 | Modern SRP Authentication (Security Type `36`) | Planned | `blick-rfb` |
 
 ---

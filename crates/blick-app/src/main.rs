@@ -3,6 +3,7 @@
 #![deny(unsafe_code)]
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod aac_eld;
 mod actions;
 mod command_palette;
 mod file_transfer;
@@ -26,6 +27,8 @@ mod updater;
 mod url_handler;
 mod vault_modal;
 mod window_state;
+#[cfg(target_os = "windows")]
+mod windows_audio;
 mod windows_keyboard_hook;
 #[cfg(target_os = "windows")]
 mod windows_video_decoder;

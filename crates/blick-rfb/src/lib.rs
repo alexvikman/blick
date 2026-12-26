@@ -27,7 +27,9 @@ use tokio::sync::mpsc;
 use zeroize::Zeroize;
 
 pub use apple_media::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
-pub use apple_proto::{ClipboardContent, ClipboardImageFormat, KeyboardInputSource};
+pub use apple_proto::{
+    ClipboardContent, ClipboardImageFormat, KeyboardInputSource, VirtualDisplaySpec,
+};
 pub use file_copy::FileTransferDirection;
 pub use framebuffer::{
     DirtyRect, DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE,
@@ -105,6 +107,11 @@ pub struct ConnectionConfig {
     pub high_performance: bool,
     /// Preferred video codec for High Performance mode (`Hevc` on macOS, `H264` on Windows).
     pub preferred_media_codec: MediaCodec,
+    /// When true with a virtual display, request 10-bit HDR mode (`DISPLAY_MODE_FLAG_HDR`)
+    /// in `SetDisplayConfiguration` (`0x1d`).
+    pub hdr: bool,
+    /// Number of virtual displays to request via `0x1d` (`1` or `2`).
+    pub virtual_display_count: u8,
 }
 
 impl ConnectionConfig {
@@ -131,6 +138,8 @@ impl ConnectionConfig {
             initial_viewport: None,
             high_performance: false,
             preferred_media_codec,
+            hdr: false,
+            virtual_display_count: 1,
         }
     }
 }
@@ -207,6 +216,10 @@ pub enum RfbCommand {
     },
     /// Enable or disable High Performance 60 fps SRTP video + audio streaming (`1010`).
     SetHighPerformance(bool),
+    /// Enable or disable 10-bit HDR on virtual displays (`0x1d` mode flag bit 0).
+    SetHdr(bool),
+    /// Change the number of virtual displays (`1` or `2`) requested via `0x1d`.
+    SetVirtualDisplayCount(u8),
     /// Upload a local file or directory over native Apple `0x22` File Copy into `remote_dest_dir`.
     UploadPath {
         transfer_id: u32,
@@ -280,6 +293,8 @@ pub enum RfbEvent {
     Stats(SessionStats),
     MediaStreamActive {
         codec: MediaCodec,
+        hdr: bool,
+        video_streams: u8,
     },
     MediaVideoFrame(EncodedVideoFrame),
     MediaAudioFrame(EncodedAudioFrame),
@@ -600,6 +615,18 @@ impl RfbSession {
     /// Enable or disable High Performance 60 fps hardware video + audio streaming (`1010`).
     pub fn set_high_performance(&self, enabled: bool) {
         let _ = self.cmd_tx.send(RfbCommand::SetHighPerformance(enabled));
+    }
+
+    /// Enable or disable 10-bit HDR mode on Apple `003.889` virtual displays (`0x1d`).
+    pub fn set_hdr(&self, enabled: bool) {
+        let _ = self.cmd_tx.send(RfbCommand::SetHdr(enabled));
+    }
+
+    /// Set the number of Apple `003.889` virtual displays (`1` or `2`, enabling `video2_port`).
+    pub fn set_virtual_display_count(&self, count: u8) {
+        let _ = self
+            .cmd_tx
+            .send(RfbCommand::SetVirtualDisplayCount(count.clamp(1, 2)));
     }
 
     /// Start uploading a local file or directory over native Apple `0x22` File Copy into
