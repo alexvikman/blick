@@ -1,7 +1,7 @@
 //! Interactive remote Mac screen view with zero-copy Metal `CVPixelBuffer` presentation
 //! on macOS, dirty-tile GPU rendering on Windows, and full Apple `RFB 003.889` input forwarding.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
 #[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
@@ -12,7 +12,7 @@ use blick_rfb::{
     ClipboardImageFormat, ConnectionConfig, FileTransferDirection, MediaCodec, ModifierState,
     QualityProfile, RemoteScreen, RfbEvent, RfbSession, SessionStats,
     apple_proto::{gesture_phase, scroll_phase},
-    gpui_key_to_keysym_for_mode, gpui_key_to_mac_keycode, x11,
+    gpui_key_to_keysym_for_mode, gpui_key_to_mac_keycode,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
 #[cfg(not(target_os = "macos"))]
@@ -39,6 +39,16 @@ use crate::macos_video_decoder::{is_hdr_p010, is_sdr_nv12_full_range};
 use crate::media_worker::{MediaDecodeWorker, MediaWorkerEvent};
 use crate::text_input::TextField;
 use crate::theme::Theme;
+
+#[path = "screen_drawer.rs"]
+mod drawer;
+pub use drawer::open_logs_folder;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DrawerTab {
+    Controls,
+    Diagnostics,
+}
 
 /// Events emitted by [`ScreenView`] up to its owning [`Workspace`].
 #[derive(Debug, Clone)]
@@ -104,6 +114,7 @@ pub struct SessionToolbarSnapshot {
     pub high_performance_active: bool,
     pub audio_muted: bool,
     pub session_menu_open: bool,
+    pub profiler_recording: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +211,9 @@ pub struct ScreenView {
     curtain_message_field: TextField,
     curtain_message_focused: bool,
     special_keys_open: bool,
+    drawer_tab: DrawerTab,
+    recent_events: VecDeque<String>,
+    diag_feedback: Option<String>,
     sync_clipboard: bool,
     windows_modifier_map: WindowsModifierMap,
     _is_standalone_window: bool,
@@ -417,6 +431,9 @@ impl ScreenView {
             curtain_message_field: TextField::with_text("Remote session in progress", false),
             curtain_message_focused: false,
             special_keys_open: false,
+            drawer_tab: DrawerTab::Controls,
+            recent_events: VecDeque::new(),
+            diag_feedback: None,
             sync_clipboard,
             windows_modifier_map,
             _is_standalone_window: is_standalone_window,
@@ -487,16 +504,30 @@ impl ScreenView {
 
     /// Lightweight snapshot for the workspace's unified top titlebar controls.
     pub fn toolbar_snapshot(&self) -> SessionToolbarSnapshot {
+        let profiler_recording = self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.profiler().is_enabled());
         SessionToolbarSnapshot {
             high_performance_active: self.hp_active,
             audio_muted: self.audio_muted,
             session_menu_open: self.special_keys_open,
+            profiler_recording,
+        }
+    }
+
+    pub(super) fn send_chord(&self, keys: &[u32]) {
+        if let Some(ref s) = self.session {
+            s.send_key_chord(keys);
         }
     }
 
     pub fn toggle_special_keys(&mut self, cx: &mut Context<Self>) {
         self.special_keys_open = !self.special_keys_open;
         self.curtain_message_focused = false;
+        if !self.special_keys_open {
+            self.diag_feedback = None;
+        }
         if self.special_keys_open {
             self.release_all_input();
         }
@@ -1595,6 +1626,12 @@ impl ScreenView {
                 {
                     self.surface_dirty = true;
                 }
+                self.push_diag_event(format!(
+                    "Connected ({} · {}x{})",
+                    if apple_889 { "RFB 003.889" } else { "RFB 003.008" },
+                    width,
+                    height
+                ));
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
@@ -1602,7 +1639,9 @@ impl ScreenView {
                 input_source_id, ..
             } => {
                 if !input_source_id.is_empty() {
+                    let short = short_keyboard_source_label(&input_source_id);
                     self.remote_keyboard_source = Some(input_source_id);
+                    self.push_diag_event(format!("Keyboard layout: {short}"));
                     cx.notify();
                 }
             }
@@ -1612,6 +1651,15 @@ impl ScreenView {
             } => {
                 self.on_virtual_display = on_virtual_display;
                 self.display_density = density;
+                self.push_diag_event(format!(
+                    "Display mode: {} (@{:.0}x)",
+                    if on_virtual_display {
+                        "Virtual"
+                    } else {
+                        "Physical"
+                    },
+                    density
+                ));
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
@@ -1622,6 +1670,7 @@ impl ScreenView {
                 {
                     self.surface_dirty = true;
                 }
+                self.push_diag_event(format!("Desktop resized ({width}x{height})"));
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
@@ -1686,6 +1735,13 @@ impl ScreenView {
                 if let Some(ref worker) = self.media_worker {
                     worker.set_active_display(self.active_virtual_display);
                 }
+                self.push_diag_event(format!(
+                    "SRTP active ({}{}, {} stream{})",
+                    codec.label(),
+                    if hdr { " HDR" } else { "" },
+                    self.hp_video_streams,
+                    if self.hp_video_streams == 1 { "" } else { "s" }
+                ));
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
@@ -1707,6 +1763,7 @@ impl ScreenView {
             }
             RfbEvent::MediaStreamFallback(reason) => {
                 tracing::warn!(%reason, "High Performance media stream fell back to RFB");
+                self.push_diag_event(format!("HP fallback: {reason}"));
                 self.config.high_performance = false;
                 self.clear_hp_media_state();
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
@@ -2835,712 +2892,6 @@ impl ScreenView {
             ),
         }
     }
-    fn render_session_popover(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = &self.theme;
-        let show_display_mode = self.apple_889 && self.supports_virtual_display;
-        let show_multi_display = !self.on_virtual_display && self.screens.len() > 1;
-        let disp_label: &'static str = match self.selected_display {
-            None => "All Displays",
-            Some(0) => "Display 1",
-            Some(1) => "Display 2",
-            Some(2) => "Display 3",
-            Some(_) => "Display N",
-        };
-        let prof_on = self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.profiler().is_enabled());
-        let enc_badge = if self.encrypted {
-            "Encrypted"
-        } else if self.ssh_tunnel_cfg.is_some() {
-            "SSH Tunnel"
-        } else {
-            "VNC"
-        };
-        let stats_line = if self.hp_active {
-            let codec = self
-                .hp_codec
-                .map(|c| c.label())
-                .unwrap_or("Video");
-            #[cfg(target_os = "macos")]
-            let hdr_suffix = if self.edr_active {
-                " · 10-bit EDR"
-            } else if self.hp_hdr_active {
-                " · HDR"
-            } else {
-                ""
-            };
-            #[cfg(not(target_os = "macos"))]
-            let hdr_suffix = if self.hp_hdr_active { " · HDR" } else { "" };
-            format!(
-                "{enc_badge} · {}×{} ({:.0}×) · {} fps · {codec}{hdr_suffix}",
-                self.fb_width, self.fb_height, self.display_density, self.stats.fps
-            )
-        } else {
-            format!(
-                "{enc_badge} · {}×{} · {} fps",
-                self.fb_width, self.fb_height, self.stats.fps
-            )
-        };
-
-        div()
-            .id("session-popover-backdrop")
-            .absolute()
-            .inset_0()
-            .occlude()
-            .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-                this.special_keys_open = false;
-                cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                cx.notify();
-                cx.stop_propagation();
-            }))
-            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
-            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
-            .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_mouse_move(|_, _, cx| cx.stop_propagation())
-            .on_scroll(|_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .id("session-popover-card")
-                    .absolute()
-                    .top(px(8.0))
-                    .right(px(12.0))
-                    .w(px(330.0))
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(theme.card_bg)
-                    .border_1()
-                    .border_color(theme.border)
-                    .flex()
-                    .flex_col()
-                    .gap(px(12.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    // Section: Display
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(theme.text_muted)
-                                    .child("DISPLAY"),
-                            )
-                            .when(show_display_mode, |el| {
-                                el.child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .gap(px(6.0))
-                                                .child(toolbar_pill(
-                                                    "pop-disp-physical",
-                                                    "Mac's Screen",
-                                                    !self.config.virtual_display,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if this.config.virtual_display {
-                                                            this.toggle_virtual_display(cx);
-                                                        }
-                                                    }),
-                                                ))
-                                                .child(toolbar_pill(
-                                                    "pop-disp-virtual",
-                                                    "Match Window (Retina 60 fps)",
-                                                    self.config.virtual_display,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        if !this.config.virtual_display {
-                                                            this.toggle_virtual_display(cx);
-                                                        }
-                                                    }),
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(theme.text_muted)
-                                                .child(if self.config.virtual_display {
-                                                    "Matches your window in Retina 60 fps with sound."
-                                                } else {
-                                                    "Fastest connect and never locks the Mac on disconnect."
-                                                }),
-                                        ),
-                                )
-                            })
-                            .when(show_display_mode && self.config.virtual_display, |el| {
-                                el.child(popover_row(
-                                    "60 fps Video Stream",
-                                    toolbar_pill(
-                                        "pop-hp-toggle",
-                                        if self.hp_active {
-                                            "Active"
-                                        } else if self.config.high_performance {
-                                            "Starting…"
-                                        } else {
-                                            "Off"
-                                        },
-                                        self.hp_active || self.config.high_performance,
-                                        theme,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.toggle_high_performance(cx);
-                                        }),
-                                    ),
-                                    theme,
-                                ))
-                                .when(cfg!(target_os = "macos"), |el| {
-                                    #[cfg(target_os = "macos")]
-                                    let hdr_label = if self.edr_active {
-                                        "10-bit EDR"
-                                    } else if self.hp_hdr_active {
-                                        "HDR Active"
-                                    } else if self.config.hdr {
-                                        "Requested"
-                                    } else {
-                                        "Off"
-                                    };
-                                    #[cfg(not(target_os = "macos"))]
-                                    let hdr_label = if self.hp_hdr_active {
-                                        "Active"
-                                    } else if self.config.hdr {
-                                        "Requested"
-                                    } else {
-                                        "Off"
-                                    };
-                                    el.child(popover_row(
-                                        "HDR (10-bit EDR)",
-                                        toolbar_pill(
-                                            "pop-hdr-toggle",
-                                            hdr_label,
-                                            self.hp_hdr_active || self.config.hdr,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.toggle_hdr(cx);
-                                            }),
-                                        ),
-                                        theme,
-                                    ))
-                                })
-                                .child(popover_row(
-                                    "Virtual Displays",
-                                    div()
-                                        .flex()
-                                        .gap(px(5.0))
-                                        .child(toolbar_pill(
-                                            "pop-vd-single",
-                                            "1",
-                                            self.config.virtual_display_count <= 1,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.set_virtual_display_count(1, cx);
-                                            }),
-                                        ))
-                                        .child(toolbar_pill(
-                                            "pop-vd-dual",
-                                            "2",
-                                            self.config.virtual_display_count >= 2,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.set_virtual_display_count(2, cx);
-                                            }),
-                                        )),
-                                    theme,
-                                ))
-                                .when(
-                                    self.config.virtual_display_count >= 2
-                                        || self.hp_video_streams > 1,
-                                    |el| {
-                                        el.child(popover_row(
-                                            "Active Virtual Display",
-                                            div()
-                                                .flex()
-                                                .gap(px(5.0))
-                                                .child(toolbar_pill(
-                                                    "pop-vd-sel-1",
-                                                    "Display 1",
-                                                    self.active_virtual_display == 0,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.select_virtual_display(0, cx);
-                                                    }),
-                                                ))
-                                                .child(toolbar_pill(
-                                                    "pop-vd-sel-2",
-                                                    "Display 2",
-                                                    self.active_virtual_display == 1,
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.select_virtual_display(1, cx);
-                                                    }),
-                                                ))
-                                                .child(toolbar_pill(
-                                                    "pop-vd-popout-2",
-                                                    if self.secondary_window.is_some() {
-                                                        "Focus Win 2"
-                                                    } else {
-                                                        "Window 2"
-                                                    },
-                                                    self.secondary_window.is_some(),
-                                                    theme,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.open_or_focus_secondary_window(cx);
-                                                    }),
-                                                )),
-                                            theme,
-                                        ))
-                                    },
-                                )
-                            })
-                            .when(show_multi_display, |el| {
-                                el.child(popover_row(
-                                    "Active Monitor",
-                                    toolbar_pill(
-                                        "pop-disp-cycle",
-                                        disp_label,
-                                        self.selected_display.is_some(),
-                                        theme,
-                                        cx.listener(|this, _, _, cx| this.cycle_display(cx)),
-                                    ),
-                                    theme,
-                                ))
-                            })
-                            .child(popover_row(
-                                "Zoom",
-                                div()
-                                    .flex()
-                                    .gap(px(5.0))
-                                    .child(toolbar_pill(
-                                        "pop-scale-fit",
-                                        "Fit",
-                                        self.scaling == ScalingMode::Fit,
-                                        theme,
-                                        cx.listener(|this, _, _, cx| {
-                                            if this.scaling != ScalingMode::Fit {
-                                                this.toggle_scaling(cx);
-                                            }
-                                        }),
-                                    ))
-                                    .child(toolbar_pill(
-                                        "pop-scale-1to1",
-                                        "1:1",
-                                        self.scaling == ScalingMode::Native,
-                                        theme,
-                                        cx.listener(|this, _, _, cx| {
-                                            if this.scaling != ScalingMode::Native {
-                                                this.toggle_scaling(cx);
-                                            }
-                                        }),
-                                    )),
-                                theme,
-                            ))
-                            .when(!self.hp_active, |el| {
-                                el.child(popover_row(
-                                    "Picture Quality",
-                                    toolbar_pill(
-                                        "pop-quality",
-                                        self.quality.label(),
-                                        false,
-                                        theme,
-                                        cx.listener(|this, _, _, cx| this.cycle_quality(cx)),
-                                    ),
-                                    theme,
-                                ))
-                            }),
-                    )
-                    // Divider
-                    .child(div().w_full().h(px(1.0)).bg(theme.border_subtle))
-                    // Section: Input & Privacy
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(7.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(theme.text_muted)
-                                    .child("INPUT & PRIVACY"),
-                            )
-                            .child(popover_row(
-                                "Send Shortcuts to Mac",
-                                toolbar_pill(
-                                    "pop-capture",
-                                    if self.keyboard_capture { "On" } else { "Off" },
-                                    self.keyboard_capture,
-                                    theme,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.toggle_keyboard_capture(cx);
-                                    }),
-                                ),
-                                theme,
-                            ))
-                            .child(popover_row(
-                                "View Only",
-                                toolbar_pill(
-                                    "pop-observe",
-                                    if self.observe_only { "On" } else { "Off" },
-                                    self.observe_only,
-                                    theme,
-                                    cx.listener(|this, _, _, cx| this.toggle_observe_only(cx)),
-                                ),
-                                theme,
-                            ))
-                            .when(
-                                self.observe_only && self.apple_889 && self.supports_assist_cursor,
-                                |el| {
-                                    el.child(popover_row(
-                                        "Assist Pointer",
-                                        toolbar_pill(
-                                            "pop-assist-cursor",
-                                            if self.assist_cursor_enabled { "On" } else { "Off" },
-                                            self.assist_cursor_enabled,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.assist_cursor_enabled =
-                                                    !this.assist_cursor_enabled;
-                                                if !this.assist_cursor_enabled
-                                                    && this.assist_cursor_active
-                                                {
-                                                    this.assist_cursor_active = false;
-                                                    if let Some(ref s) = this.session {
-                                                        s.send_assist_cursor(false, 0, 0, 0);
-                                                    }
-                                                }
-                                                cx.notify();
-                                            }),
-                                        ),
-                                        theme,
-                                    ))
-                                },
-                            )
-                            .child(popover_row(
-                                if self.apple_889 && self.supports_curtain {
-                                    "Lock Mac Screen (Curtain)"
-                                } else {
-                                    "Hide Screen (Curtain)"
-                                },
-                                toolbar_pill(
-                                    "pop-curtain",
-                                    if self.server_curtain_active {
-                                        "Locked"
-                                    } else if self.curtain_active {
-                                        "Hidden"
-                                    } else {
-                                        "Off"
-                                    },
-                                    self.server_curtain_active || self.curtain_active,
-                                    theme,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.special_keys_open = false;
-                                        this.toggle_curtain(cx);
-                                        cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                                    }),
-                                ),
-                                theme,
-                            ))
-                            .when(self.can_use_server_curtain(), |el| {
-                                el.child(
-                                    div()
-                                        .id("pop-curtain-msg-box")
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(4.0))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, window, cx| {
-                                                this.focus_handle.focus(window, cx);
-                                                this.curtain_message_focused = true;
-                                                cx.notify();
-                                                cx.stop_propagation();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(10.5))
-                                                .text_color(theme.text_muted)
-                                                .child("Lock screen message (requires Remote Management):"),
-                                        )
-                                        .child(self.curtain_message_field.render(
-                                            "Remote session in progress",
-                                            self.curtain_message_focused,
-                                            theme,
-                                        )),
-                                )
-                            })
-                            .when(
-                                self.apple_889 && self.supports_curtain && self.on_virtual_display,
-                                |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(10.5))
-                                            .text_color(theme.text_muted)
-                                            .child(
-                                                "Switch Display to Mac's Screen to lock the physical monitor.",
-                                            ),
-                                    )
-                                },
-                            )
-                            .when_some(self.remote_keyboard_source.clone(), |el, remote_id| {
-                                let local_id = crate::macos_hotkeys::current_keyboard_input_source();
-                                let can_sync = self.supports_keyboard_sync
-                                    && !self.observe_only
-                                    && local_id.as_deref().is_some_and(|l| l != remote_id.as_str());
-                                let remote_short = short_keyboard_source_label(&remote_id);
-                                el.child(popover_row(
-                                    "Keyboard Layout",
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.0))
-                                                .text_color(theme.text_muted)
-                                                .child(SharedString::from(remote_short)),
-                                        )
-                                        .when_some(
-                                            if can_sync { local_id } else { None },
-                                            |row, local_src| {
-                                                row.child(toolbar_pill(
-                                                    "pop-kb-sync",
-                                                    "Match Mine",
-                                                    false,
-                                                    theme,
-                                                    cx.listener(move |this, _, _, _cx| {
-                                                        if let Some(ref session) = this.session {
-                                                            session.set_keyboard_input_source(
-                                                                local_src.clone(),
-                                                            );
-                                                        }
-                                                    }),
-                                                ))
-                                            },
-                                        ),
-                                    theme,
-                                ))
-                            }),
-                    )
-                    // Divider
-                    .child(div().w_full().h(px(1.0)).bg(theme.border_subtle))
-                    // Section: Mac Shortcuts
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(7.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .text_color(theme.text_muted)
-                                    .child("SEND TO MAC"),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .child(chord_btn(
-                                        "sk-spotlight",
-                                        "Spotlight",
-                                        &[x11::SUPER_L, 0x20],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-apptab",
-                                        "Switch App",
-                                        &[x11::SUPER_L, x11::TAB],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-mission",
-                                        "Mission Control",
-                                        &[x11::CONTROL_L, x11::UP],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-forcequit",
-                                        "Force Quit",
-                                        &[x11::SUPER_L, x11::ALT_L, x11::ESCAPE],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-lock",
-                                        "Lock Mac",
-                                        &[x11::CONTROL_L, x11::SUPER_L, b'q' as u32],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(toolbar_pill(
-                                        "sk-clip",
-                                        "Paste Clipboard",
-                                        false,
-                                        theme,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.sync_local_clipboard_to_remote(cx, true);
-                                            this.special_keys_open = false;
-                                            cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                                            cx.notify();
-                                        }),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .child(chord_btn(
-                                        "sk-vol-mute",
-                                        "Mute",
-                                        &[x11::XF86_AUDIO_MUTE],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-vol-down",
-                                        "Vol −",
-                                        &[x11::XF86_AUDIO_LOWER_VOLUME],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-vol-up",
-                                        "Vol +",
-                                        &[x11::XF86_AUDIO_RAISE_VOLUME],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-media-prev",
-                                        "Prev",
-                                        &[x11::XF86_AUDIO_PREV],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-media-play",
-                                        "Play/Pause",
-                                        &[x11::XF86_AUDIO_PLAY],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-media-next",
-                                        "Next",
-                                        &[x11::XF86_AUDIO_NEXT],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-bright-down",
-                                        "Bright −",
-                                        &[x11::XF86_MON_BRIGHTNESS_DOWN],
-                                        theme,
-                                        cx,
-                                    ))
-                                    .child(chord_btn(
-                                        "sk-bright-up",
-                                        "Bright +",
-                                        &[x11::XF86_MON_BRIGHTNESS_UP],
-                                        theme,
-                                        cx,
-                                    )),
-                            ),
-                    )
-                    // Divider
-                    .child(div().w_full().h(px(1.0)).bg(theme.border_subtle))
-                    // Section: Window & Maintenance
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .when(!self._is_standalone_window, |el| {
-                                el.child(toolbar_pill(
-                                    "pop-separate-win",
-                                    "Separate Window",
-                                    false,
-                                    theme,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.special_keys_open = false;
-                                        cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                                        this.emit_pop_out(cx);
-                                    }),
-                                ))
-                            })
-                            .child(toolbar_pill(
-                                "sk-refresh",
-                                "Refresh Screen",
-                                false,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(ref s) = this.session {
-                                        s.request_full_refresh();
-                                    }
-                                    this.special_keys_open = false;
-                                    cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(toolbar_pill(
-                                "sk-profile-toggle",
-                                if prof_on {
-                                    "● Stop Profile"
-                                } else {
-                                    "Record Profile"
-                                },
-                                prof_on,
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    if let Some(ref s) = this.session {
-                                        let p = s.profiler();
-                                        if p.is_enabled() {
-                                            p.stop_recording();
-                                            let path = p.summary_path().display().to_string();
-                                            cx.write_to_clipboard(ClipboardItem::new_string(path));
-                                        } else {
-                                            p.start_recording();
-                                        }
-                                        cx.notify();
-                                    }
-                                }),
-                            )),
-                    )
-                    // Footer metadata
-                    .child(
-                        div()
-                            .pt(px(2.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(3.0))
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(theme.text_muted)
-                                    .child(SharedString::from(stats_line)),
-                            )
-                            .when_some(self.host_rsa_fingerprint.clone(), |el, fp| {
-                                let label = format!(
-                                    "RSA Host Key Verified · {}",
-                                    blick_rfb::short_rsa_fingerprint(&fp)
-                                );
-                                el.child(
-                                    div()
-                                        .text_size(px(10.5))
-                                        .text_color(theme.status_connected)
-                                        .child(SharedString::from(label)),
-                                )
-                            }),
-                    ),
-            )
-    }
 }
 
 impl Render for ScreenView {
@@ -3817,7 +3168,7 @@ impl Render for ScreenView {
                     })
                     .when(
                         self.special_keys_open && self.state == ConnectionState::Connected,
-                        |el| el.child(self.render_session_popover(cx)),
+                        |el| el.child(self.render_controls_drawer(cx)),
                     )
                     .when(self.server_curtain_active, |el| {
                         let theme = &self.theme;
@@ -3904,55 +3255,6 @@ impl Render for ScreenView {
                     .children(overlay),
             )
     }
-}
-
-fn popover_row(
-    label: &'static str,
-    control: impl IntoElement,
-    theme: &Theme,
-) -> impl IntoElement {
-    div()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .text_size(px(11.5))
-                .text_color(theme.text_secondary)
-                .child(label),
-        )
-        .child(control)
-}
-
-fn chord_btn(
-    id: &'static str,
-    label: &'static str,
-    chord: &'static [u32],
-    theme: &Theme,
-    cx: &mut Context<ScreenView>,
-) -> impl IntoElement {
-    div()
-        .id(id)
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(theme.tab_hover_bg)
-        .border_1()
-        .border_color(theme.border_subtle)
-        .text_size(px(11.0))
-        .text_color(theme.text_secondary)
-        .cursor_pointer()
-        .hover(|s| s.bg(theme.card_hover_bg).text_color(theme.text_primary))
-        .on_click(cx.listener(move |this, _, _, cx| {
-            if let Some(ref s) = this.session {
-                s.send_key_chord(chord);
-            }
-            this.special_keys_open = false;
-            cx.emit(ScreenViewEvent::ToolbarStateChanged);
-            cx.notify();
-        }))
-        .child(label)
 }
 
 fn toolbar_pill<F>(

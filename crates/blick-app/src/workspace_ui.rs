@@ -1,0 +1,1707 @@
+//! Rendering for Blick's unified seamless chrome frame (40 px continuous topbar + collapsible
+//! 76 px C2 hardware-icon sidebar rail + clean Home directory + inset rounded stage).
+
+use blick_vault::{HostIcon, MacHost, RecentHost};
+use gpui::{
+    App, Bounds, Context, Hsla, KeyDownEvent, MouseButton, PathBuilder, Pixels, SharedString,
+    Window, WindowControlArea, canvas, div, point, prelude::*, px, rgb, rgba,
+};
+
+use super::{ActiveModal, ActiveTab, Workspace};
+use crate::actions::{
+    AddHost, CheckForUpdates, CloseTab, LockVault, NextTab, OpenCommandPalette, OpenObserveGrid,
+    OpenSettings, PopOutSession, PrevTab, QuickConnect, ToggleKeyboardCapture, ToggleObserveOnly,
+    ToggleScaling, ToggleSidebar, ToggleTheme,
+};
+use crate::icons::{
+    ICON_FILES, ICON_HOME, ICON_MAC_MINI, ICON_OBSERVE, ICON_PANEL_LEFT, ICON_PANEL_RIGHT,
+    ICON_PLUS, ICON_SEARCH, ICON_SETTINGS, ICON_SOUND_OFF, ICON_SOUND_ON, host_icon_path,
+    render_icon,
+};
+use crate::theme::Theme;
+use crate::updater::{UpdateChannel, UpdateState, can_self_install_release, relaunch_installed_app};
+
+fn host_icon_tint(icon: HostIcon, is_dark: bool) -> (Hsla, Hsla) {
+    match icon {
+        HostIcon::MacMini | HostIcon::Server => (
+            rgba(0x38bdf824).into(),
+            if is_dark {
+                rgb(0x38bdf8).into()
+            } else {
+                rgb(0x0284c7).into()
+            },
+        ),
+        HostIcon::MacBook => (
+            rgba(0xa855f724).into(),
+            if is_dark {
+                rgb(0xc084fc).into()
+            } else {
+                rgb(0x7c3aed).into()
+            },
+        ),
+        HostIcon::MacStudio => (
+            rgba(0x10b98124).into(),
+            if is_dark {
+                rgb(0x34d399).into()
+            } else {
+                rgb(0x059669).into()
+            },
+        ),
+    }
+}
+
+fn host_location_text(host: &MacHost) -> &'static str {
+    let has_vpn = host
+        .vpn_hostname
+        .as_deref()
+        .is_some_and(|v| !v.trim().is_empty());
+    let has_wol = host
+        .mac_address
+        .as_deref()
+        .is_some_and(|m| !m.trim().is_empty());
+    if has_vpn {
+        "Local / VPN"
+    } else if has_wol {
+        "Local network · WoL"
+    } else {
+        "Local network"
+    }
+}
+
+impl Workspace {
+    fn handle_home_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.active_tab != ActiveTab::Home || !self.home_query_focused {
+            return;
+        }
+        match event.keystroke.key.as_str() {
+            "enter" | "return" => {
+                let q = self.home_query.text().trim().to_string();
+                self.home_query_focused = false;
+                if !q.is_empty() {
+                    // If the query matches a saved host by exact name/hostname, connect directly;
+                    // otherwise open Quick Connect prefilled with the entered host/IP.
+                    if let Some(host) = self
+                        .vault_snapshot
+                        .hosts
+                        .iter()
+                        .find(|h| {
+                            h.name.eq_ignore_ascii_case(&q) || h.hostname.eq_ignore_ascii_case(&q)
+                        })
+                        .cloned()
+                    {
+                        self.connect_saved_host(&host, false, false, window, cx);
+                    } else {
+                        let (host_part, port_part) = match q.rsplit_once(':') {
+                            Some((h, p)) if p.parse::<u16>().is_ok() => {
+                                (h.to_string(), p.parse::<u16>().ok())
+                            }
+                            _ => (q, None),
+                        };
+                        self.open_quick_connect(Some(&host_part), port_part, None, window, cx);
+                    }
+                }
+                cx.stop_propagation();
+            }
+            "escape" => {
+                self.home_query_focused = false;
+                cx.notify();
+                cx.stop_propagation();
+            }
+            _ => {
+                if self.home_query.handle_key_down(event, cx) {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+        }
+    }
+
+    fn render_unified_topbar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let in_session = matches!(self.active_tab, ActiveTab::Session(_));
+        let active_session = self.active_session_view();
+        let active_snap = active_session
+            .as_ref()
+            .map(|v| v.read(cx).toolbar_snapshot());
+
+        let title_text: String = match self.active_tab {
+            ActiveTab::Home => "Macs".to_string(),
+            ActiveTab::ObserveGrid => "Observe".to_string(),
+            ActiveTab::Settings => "Settings".to_string(),
+            ActiveTab::Session(id) => self
+                .tabs
+                .iter()
+                .find(|t| t.id == id)
+                .map(|t| t.title.clone())
+                .unwrap_or_else(|| "Session".to_string()),
+        };
+
+        let update_pill = match &self.update_state {
+            UpdateState::Available { release, .. } => {
+                let label = format!("Update {}", release.display_version());
+                let self_install = can_self_install_release(release);
+                Some(
+                    div()
+                        .id("titlebar-update-btn")
+                        .flex_shrink_0()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .text_size(px(11.5))
+                        .text_color(theme.accent)
+                        .cursor_pointer()
+                        .hover(|s| s.bg(theme.accent).text_color(theme.accent_fg))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if self_install {
+                                this.install_available_update(cx);
+                            } else {
+                                this.open_settings_tab(window, cx);
+                            }
+                        }))
+                        .child(SharedString::from(label))
+                        .into_any_element(),
+                )
+            }
+            UpdateState::Downloading { progress, .. } => Some(
+                div()
+                    .id("titlebar-updating-badge")
+                    .flex_shrink_0()
+                    .px(px(9.0))
+                    .py(px(4.0))
+                    .rounded(px(7.0))
+                    .bg(theme.accent_soft)
+                    .text_size(px(11.5))
+                    .text_color(theme.accent)
+                    .child(SharedString::from(format!(
+                        "Updating {:.0}%…",
+                        (progress * 100.0).clamp(0.0, 100.0)
+                    )))
+                    .into_any_element(),
+            ),
+            UpdateState::Installed { target, .. } => {
+                let target = target.clone();
+                Some(
+                    div()
+                        .id("titlebar-restart-update-btn")
+                        .flex_shrink_0()
+                        .px(px(9.0))
+                        .py(px(4.0))
+                        .rounded(px(7.0))
+                        .bg(theme.status_connected)
+                        .text_size(px(11.5))
+                        .text_color(theme.accent_fg)
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            if relaunch_installed_app(&target).is_ok() {
+                                cx.quit();
+                            }
+                        }))
+                        .child("Restart to Update")
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        };
+
+        let right_inset = if cfg!(target_os = "windows") {
+            px(0.0)
+        } else {
+            px(10.0)
+        };
+
+        // Single continuous 40 px topbar spanning 100% width in `theme.chrome_bg` — no vertical
+        // seam splitting macOS traffic lights from the title, and no bottom divider cutting across
+        // the C2 sidebar rail.
+        div()
+            .id("titlebar")
+            .w_full()
+            .h(px(theme.titlebar_height))
+            .pr(right_inset)
+            .bg(theme.chrome_bg)
+            .flex()
+            .items_center()
+            // Left 76 px slot aligned over the C2 rail (holds macOS traffic lights or Windows mark)
+            .child(
+                div()
+                    .w(px(if self.is_standalone_window && !cfg!(target_os = "macos") {
+                        14.0
+                    } else {
+                        theme.rail_width
+                    }))
+                    .flex_shrink_0()
+                    .h_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .when(cfg!(target_os = "windows") && !self.is_standalone_window, |el| {
+                        el.child(
+                            div()
+                                .w(px(20.0))
+                                .h(px(20.0))
+                                .rounded(px(6.0))
+                                .bg(theme.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_size(px(11.0))
+                                .text_color(theme.accent_fg)
+                                .child("B"),
+                        )
+                    }),
+            )
+            // Rail toggle button + clean current view / Mac title
+            .child(
+                div()
+                    .pl(px(6.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when(!self.is_standalone_window, |el| {
+                        el.child(
+                            div()
+                                .id("titlebar-rail-toggle")
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .rounded(px(7.0))
+                                .bg(if !self.sidebar_open {
+                                    theme.accent_soft
+                                } else {
+                                    gpui::transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.tab_hover_bg))
+                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                                .child(render_icon(
+                                    ICON_PANEL_LEFT,
+                                    15.0,
+                                    if !self.sidebar_open {
+                                        theme.accent
+                                    } else {
+                                        theme.text_secondary
+                                    },
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .max_w(px(320.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(13.0))
+                            .text_color(theme.text_primary)
+                            .child(SharedString::from(title_text)),
+                    )
+                    .when(
+                        active_snap.as_ref().is_some_and(|s| s.profiler_recording),
+                        |el| {
+                            el.child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(theme.danger_soft)
+                                    .text_size(px(11.0))
+                                    .text_color(theme.status_error)
+                                    .child("Recording"),
+                            )
+                        },
+                    ),
+            )
+            // Drag spacer (never wraps child caption controls so Windows HTMIN/HTMAX/HTCLOSE work)
+            .child(
+                div()
+                    .id("titlebar-drag-spacer")
+                    .flex_1()
+                    .min_w(px(24.0))
+                    .h_full()
+                    .window_control_area(WindowControlArea::Drag)
+                    .when(cfg!(target_os = "macos"), |el| {
+                        el.on_mouse_down(MouseButton::Left, |event, window, cx| {
+                            if event.click_count >= 2 {
+                                window.titlebar_double_click();
+                            } else {
+                                window.start_window_move();
+                            }
+                            cx.stop_propagation();
+                        })
+                    }),
+            )
+            // Right contextual actions
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.0))
+                    .when(cfg!(target_os = "windows"), |el| el.mr(px(4.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when_some(update_pill, |el, pill| el.child(pill))
+                    .when_some(active_session.zip(active_snap), |el, (sv, snap)| {
+                        let sv_audio = sv.clone();
+                        let sv_files = sv.clone();
+                        let sv_controls = sv.clone();
+                        el.when(snap.high_performance_active, |row| {
+                            row.child(
+                                div()
+                                    .id("tb-hp-audio")
+                                    .w(px(28.0))
+                                    .h(px(28.0))
+                                    .rounded(px(7.0))
+                                    .bg(if !snap.audio_muted {
+                                        theme.accent_soft
+                                    } else {
+                                        gpui::transparent_black()
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(theme.tab_hover_bg))
+                                    .on_click(move |_, _, cx| {
+                                        sv_audio.update(cx, |v, cx| v.toggle_audio_mute(cx));
+                                    })
+                                    .child(render_icon(
+                                        if snap.audio_muted {
+                                            ICON_SOUND_OFF
+                                        } else {
+                                            ICON_SOUND_ON
+                                        },
+                                        15.0,
+                                        if !snap.audio_muted {
+                                            theme.accent
+                                        } else {
+                                            theme.text_secondary
+                                        },
+                                    )),
+                            )
+                        })
+                        .child(
+                            div()
+                                .id("tb-files")
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .rounded(px(8.0))
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.card_hover_bg))
+                                .on_click(move |_, _, cx| {
+                                    sv_files.update(cx, |v, cx| v.emit_open_files(cx));
+                                })
+                                .child(render_icon(ICON_FILES, 14.0, theme.text_secondary))
+                                .child("Files"),
+                        )
+                        .child(
+                            div()
+                                .id("tb-session-controls")
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .rounded(px(8.0))
+                                .bg(if snap.session_menu_open {
+                                    theme.accent_soft
+                                } else {
+                                    theme.card_bg
+                                })
+                                .border_1()
+                                .border_color(if snap.session_menu_open {
+                                    theme.accent
+                                } else {
+                                    theme.border
+                                })
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(if snap.session_menu_open {
+                                    theme.accent
+                                } else {
+                                    theme.text_primary
+                                })
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.card_hover_bg))
+                                .on_click(move |_, _, cx| {
+                                    sv_controls.update(cx, |v, cx| v.toggle_special_keys(cx));
+                                })
+                                .child(render_icon(
+                                    ICON_PANEL_RIGHT,
+                                    14.0,
+                                    if snap.session_menu_open {
+                                        theme.accent
+                                    } else {
+                                        theme.text_secondary
+                                    },
+                                ))
+                                .child("Controls"),
+                        )
+                    })
+                    .when(!in_session && self.active_tab == ActiveTab::Home, |el| {
+                        el.child(
+                            div()
+                                .id("tb-add-mac")
+                                .px(px(10.0))
+                                .py(px(4.5))
+                                .rounded(px(8.0))
+                                .bg(theme.card_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.card_hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_host_editor(None, window, cx);
+                                }))
+                                .child("+ Add Mac"),
+                        )
+                    }),
+            )
+            .when(cfg!(target_os = "windows"), |el| {
+                el.child(render_windows_caption_controls(theme, window))
+            })
+    }
+
+    fn render_c2_rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let home_active = self.active_tab == ActiveTab::Home;
+        let observe_active = self.active_tab == ActiveTab::ObserveGrid;
+        let settings_active = self.active_tab == ActiveTab::Settings;
+
+        div()
+            .id("c2-rail")
+            .w(px(theme.rail_width))
+            .flex_shrink_0()
+            .h_full()
+            .bg(theme.chrome_bg)
+            .px(px(6.0))
+            .pt(px(4.0))
+            .pb(px(12.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(3.0))
+            .child(c2_rail_item(
+                "rail-home",
+                ICON_HOME,
+                "Macs",
+                home_active,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.switch_to_tab(ActiveTab::Home, window, cx);
+                }),
+            ))
+            .child(c2_rail_item(
+                "rail-observe",
+                ICON_OBSERVE,
+                "Observe",
+                observe_active,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.open_observe_grid(window, cx);
+                }),
+            ))
+            // Subtle divider separating navigation from active Mac sessions
+            .child(
+                div()
+                    .w(px(30.0))
+                    .h(px(1.0))
+                    .my(px(6.0))
+                    .bg(theme.border),
+            )
+            // Active Mac sessions (hardware silhouette icon + truncated name, zero abbreviations)
+            .children(self.tabs.iter().map(|tab| {
+                let id = tab.id;
+                let active = self.active_tab == ActiveTab::Session(id);
+                let icon_path = host_icon_path(tab.icon);
+                let short_title = tab.title.clone();
+                let icon_color = if active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                };
+                let label_color = if active {
+                    theme.accent
+                } else {
+                    theme.text_secondary
+                };
+                div()
+                    .id(("rail-session", id.as_u128() as u64))
+                    .relative()
+                    .w(px(64.0))
+                    .px(px(4.0))
+                    .py(px(6.0))
+                    .rounded(px(10.0))
+                    .bg(if active {
+                        theme.tab_active_bg
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if active {
+                        theme.border
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(3.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(theme.tab_hover_bg))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.switch_to_tab(ActiveTab::Session(id), window, cx);
+                    }))
+                    .when(active, |el| {
+                        el.child(
+                            div()
+                                .absolute()
+                                .left(px(-6.0))
+                                .top(px(10.0))
+                                .bottom(px(10.0))
+                                .w(px(3.0))
+                                .rounded_r(px(3.0))
+                                .bg(theme.accent),
+                        )
+                    })
+                    .child(render_icon(icon_path, 18.0, icon_color))
+                    .child(
+                        div()
+                            .max_w(px(56.0))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .truncate()
+                            .text_size(px(10.0))
+                            .text_color(label_color)
+                            .child(SharedString::from(short_title)),
+                    )
+                    .child(
+                        div()
+                            .id(("rail-close", id.as_u128() as u64))
+                            .absolute()
+                            .top(px(2.0))
+                            .right(px(2.0))
+                            .w(px(14.0))
+                            .h(px(14.0))
+                            .rounded_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(9.0))
+                            .text_color(theme.text_muted)
+                            .hover(|s| s.bg(theme.status_error).text_color(gpui::white()))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.close_tab_by_id(id, window, cx);
+                            }))
+                            .child("×"),
+                    )
+            }))
+            .child(c2_rail_item(
+                "rail-new-connect",
+                ICON_PLUS,
+                "New",
+                false,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.open_quick_connect(None, None, None, window, cx);
+                }),
+            ))
+            .child(div().flex_1())
+            .child(c2_rail_item(
+                "rail-search",
+                ICON_SEARCH,
+                "Search",
+                false,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.open_command_palette(window, cx);
+                }),
+            ))
+            .child(c2_rail_item(
+                "rail-settings",
+                ICON_SETTINGS,
+                "Settings",
+                settings_active,
+                theme,
+                cx.listener(|this, _, window, cx| {
+                    this.open_settings_tab(window, cx);
+                }),
+            ))
+    }
+
+    fn render_home(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let query = self.home_query.text().trim().to_ascii_lowercase();
+        let saved: Vec<MacHost> = self
+            .vault_snapshot
+            .hosts
+            .iter()
+            .filter(|h| {
+                if query.is_empty() {
+                    return true;
+                }
+                h.name.to_ascii_lowercase().contains(&query)
+                    || h.hostname.to_ascii_lowercase().contains(&query)
+                    || h.vpn_hostname
+                        .as_deref()
+                        .is_some_and(|v| v.to_ascii_lowercase().contains(&query))
+            })
+            .cloned()
+            .collect();
+        let nearby = self.discovered_macs.clone();
+        let recents: Vec<RecentHost> = self.config.recent_hosts.clone();
+        let vault_unlocked = self.vault.is_unlocked();
+        let vault_exists = self.vault.exists();
+        let open_menu = self.open_row_menu;
+
+        div()
+            .id("home-dashboard")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(theme.surface_bg)
+            .p(px(24.0))
+            .flex()
+            .flex_col()
+            .gap(px(20.0))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    let mut changed = false;
+                    if this.open_row_menu.take().is_some() {
+                        changed = true;
+                    }
+                    if this.home_query_focused {
+                        this.home_query_focused = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                }),
+            )
+            // Optional toast banner
+            .when_some(self.toast.clone(), |el, msg| {
+                el.child(
+                    div()
+                        .px(px(14.0))
+                        .py(px(9.0))
+                        .rounded(px(10.0))
+                        .bg(theme.accent_soft)
+                        .border_1()
+                        .border_color(theme.accent)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child(SharedString::from(msg)),
+                        )
+                        .child(
+                            div()
+                                .id("dismiss-toast")
+                                .text_size(px(11.0))
+                                .text_color(theme.accent)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.toast = None;
+                                    cx.notify();
+                                }))
+                                .child("Dismiss"),
+                        ),
+                )
+            })
+            // Inline Filter / Quick Connect Bar
+            .child(
+                div()
+                    .id("home-quickbar")
+                    .w_full()
+                    .px(px(12.0))
+                    .py(px(7.0))
+                    .rounded(px(11.0))
+                    .bg(theme.card_bg)
+                    .border_1()
+                    .border_color(if self.home_query_focused {
+                        theme.accent
+                    } else {
+                        theme.border
+                    })
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| {
+                            this.focus_handle.focus(window, cx);
+                            this.home_query_focused = true;
+                            this.open_row_menu = None;
+                            cx.notify();
+                            cx.stop_propagation();
+                        }),
+                    )
+                    .child(render_icon(ICON_SEARCH, 16.0, theme.text_muted))
+                    .child(div().flex_1().min_w_0().child(self.home_query.render(
+                        "Filter Macs or enter hostname / IP to connect…",
+                        self.home_query_focused,
+                        theme,
+                    )))
+                    .child(
+                        div()
+                            .id("home-quick-connect-btn")
+                            .px(px(11.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(theme.surface_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.card_hover_bg))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                let q = this.home_query.text().trim().to_string();
+                                if q.is_empty() {
+                                    this.open_quick_connect(None, None, None, window, cx);
+                                } else {
+                                    this.open_quick_connect(Some(&q), None, None, window, cx);
+                                }
+                            }))
+                            .child("Quick Connect"),
+                    ),
+            )
+            // Saved Macs Table
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("SAVED MACS"),
+                    )
+                    .child(if !vault_unlocked {
+                        div()
+                            .p(px(18.0))
+                            .rounded(px(12.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(14.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .text_color(theme.text_primary)
+                                            .child(if vault_exists {
+                                                "Encrypted vault is locked"
+                                            } else {
+                                                "Set up your encrypted vault"
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(if vault_exists {
+                                                "Unlock to view and connect to your saved Macs."
+                                            } else {
+                                                "Store Macs encrypted and sync across macOS & Windows via iCloud, OneDrive, Dropbox, or Git."
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("home-vault-unlock-btn")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.accent)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.accent_fg)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_vault_modal(window, cx);
+                                    }))
+                                    .child(if vault_exists {
+                                        "Unlock Vault"
+                                    } else {
+                                        "Create Vault"
+                                    }),
+                            )
+                            .into_any_element()
+                    } else if saved.is_empty() {
+                        div()
+                            .p(px(18.0))
+                            .rounded(px(12.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child(if query.is_empty() {
+                                "No saved Macs yet. Click + Add Mac above or save a nearby Mac below."
+                            } else {
+                                "No saved Macs match your filter. Press Enter to Quick Connect directly."
+                            })
+                            .into_any_element()
+                    } else {
+                        div()
+                            .rounded(px(12.0))
+                            .bg(theme.card_bg)
+                            .border_1()
+                            .border_color(theme.border)
+                            .flex()
+                            .flex_col()
+                            // Table header
+                            .child(
+                                div()
+                                    .px(px(14.0))
+                                    .py(px(9.0))
+                                    .bg(theme.surface_bg)
+                                    .border_b_1()
+                                    .border_color(theme.border_subtle)
+                                    .rounded_t(px(11.0))
+                                    .flex()
+                                    .items_center()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child(div().flex_1().child("Mac"))
+                                    .child(div().w(px(180.0)).child("Network"))
+                                    .child(
+                                        div()
+                                            .w(px(130.0))
+                                            .flex()
+                                            .justify_end()
+                                            .child("Action"),
+                                    ),
+                            )
+                            // Table rows
+                            .children(saved.into_iter().enumerate().map(|(idx, host)| {
+                                let host_id = host.id;
+                                let id_u64 = host_id.as_u128() as u64;
+                                let h_lan = host.clone();
+                                let h_vpn = host.clone();
+                                let h_obs = host.clone();
+                                let h_wol = host.clone();
+                                let h_edit = host.clone();
+                                let has_vpn = host
+                                    .vpn_hostname
+                                    .as_deref()
+                                    .is_some_and(|v| !v.trim().is_empty());
+                                let has_wol = host
+                                    .mac_address
+                                    .as_deref()
+                                    .is_some_and(|m| !m.trim().is_empty());
+                                let menu_open = open_menu == Some(host_id);
+                                let resolved_icon = host.resolved_icon();
+                                let (badge_bg, badge_fg) =
+                                    host_icon_tint(resolved_icon, theme.is_dark);
+
+                                div()
+                                    .id(("saved-row", id_u64))
+                                    .relative()
+                                    .px(px(14.0))
+                                    .py(px(10.0))
+                                    .when(idx > 0, |el| {
+                                        el.border_t_1().border_color(theme.border_subtle)
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .hover(|s| s.bg(theme.tab_hover_bg))
+                                    // Mac icon + Name + Hostname
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(10.0))
+                                            .child(
+                                                div()
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
+                                                    .rounded(px(8.0))
+                                                    .bg(badge_bg)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(render_icon(
+                                                        host_icon_path(resolved_icon),
+                                                        16.0,
+                                                        badge_fg,
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .child(
+                                                        div()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .text_size(px(13.0))
+                                                            .text_color(theme.text_primary)
+                                                            .child(SharedString::from(
+                                                                host.name.clone(),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .overflow_hidden()
+                                                            .whitespace_nowrap()
+                                                            .truncate()
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_muted)
+                                                            .child(SharedString::from(format!(
+                                                                "{}:{}",
+                                                                host.hostname, host.port
+                                                            ))),
+                                                    ),
+                                            ),
+                                    )
+                                    // Plain calm network text (zero status-dot cliché)
+                                    .child(
+                                        div()
+                                            .w(px(180.0))
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(host_location_text(&host)),
+                                    )
+                                    // Single primary Connect button + `⋯` overflow menu
+                                    .child(
+                                        div()
+                                            .w(px(130.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_end()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id(("row-connect", id_u64))
+                                                    .px(px(12.0))
+                                                    .py(px(5.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.accent)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.accent_fg)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            cx.stop_propagation();
+                                                            this.connect_saved_host(
+                                                                &h_lan, false, false, window, cx,
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child("Connect"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id(("row-more", id_u64))
+                                                    .w(px(28.0))
+                                                    .h(px(28.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(if menu_open {
+                                                        theme.tab_hover_bg
+                                                    } else {
+                                                        gpui::transparent_black()
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(14.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme.tab_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                        cx.stop_propagation()
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        move |this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.open_row_menu = if this
+                                                                .open_row_menu
+                                                                == Some(host_id)
+                                                            {
+                                                                None
+                                                            } else {
+                                                                Some(host_id)
+                                                            };
+                                                            cx.notify();
+                                                        },
+                                                    ))
+                                                    .child("⋯"),
+                                            ),
+                                    )
+                                    // Anchored right-aligned overflow dropdown for this row
+                                    .when(menu_open, |row| {
+                                        row.child(
+                                            div()
+                                                .id(("row-menu-card", id_u64))
+                                                .absolute()
+                                                .top(px(44.0))
+                                                .right(px(14.0))
+                                                .w(px(176.0))
+                                                .p(px(5.0))
+                                                .rounded(px(10.0))
+                                                .bg(theme.card_bg)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(2.0))
+                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                                    cx.stop_propagation()
+                                                })
+                                                .when(has_vpn, |menu| {
+                                                    menu.child(row_menu_item(
+                                                        ("rm-vpn", id_u64),
+                                                        "Connect via VPN",
+                                                        theme,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.open_row_menu = None;
+                                                            this.connect_saved_host(
+                                                                &h_vpn, true, false, window, cx,
+                                                            );
+                                                        }),
+                                                    ))
+                                                })
+                                                .child(row_menu_item(
+                                                    ("rm-observe", id_u64),
+                                                    "Observe Only",
+                                                    theme,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.open_row_menu = None;
+                                                        this.connect_saved_host(
+                                                            &h_obs, false, true, window, cx,
+                                                        );
+                                                    }),
+                                                ))
+                                                .when(has_wol, |menu| {
+                                                    menu.child(row_menu_item(
+                                                        ("rm-wol", id_u64),
+                                                        "Send Wake-on-LAN",
+                                                        theme,
+                                                        cx.listener(move |this, _, _, cx| {
+                                                            this.open_row_menu = None;
+                                                            this.send_wol_for_host(&h_wol, cx);
+                                                        }),
+                                                    ))
+                                                })
+                                                .child(row_menu_item(
+                                                    ("rm-edit", id_u64),
+                                                    "Edit Host…",
+                                                    theme,
+                                                    cx.listener(move |this, _, window, cx| {
+                                                        this.open_row_menu = None;
+                                                        this.open_host_editor(
+                                                            Some(h_edit.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )),
+                                        )
+                                    })
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            // Nearby on this network (Bonjour / mDNS)
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .text_color(theme.text_muted)
+                            .child("NEARBY ON THIS NETWORK"),
+                    )
+                    .child(if nearby.is_empty() {
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("Scanning local network for Macs with Screen Sharing enabled…")
+                            .into_any_element()
+                    } else {
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(8.0))
+                            .children(nearby.into_iter().enumerate().map(|(idx, mac)| {
+                                let addr = mac.preferred_address();
+                                let port = mac.port;
+                                let save_draft = MacHost::new(
+                                    mac.name.clone(),
+                                    mac.hostname.clone(),
+                                    mac.port,
+                                    None,
+                                );
+                                div()
+                                    .id(("home-nearby", idx))
+                                    .px(px(11.0))
+                                    .py(px(7.0))
+                                    .rounded(px(10.0))
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(render_icon(ICON_MAC_MINI, 16.0, theme.text_secondary))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_primary)
+                                            .child(SharedString::from(mac.name)),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(SharedString::from(addr.clone())),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("home-nearby-save", idx))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.surface_bg)
+                                            .border_1()
+                                            .border_color(theme.border)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .cursor_pointer()
+                                            .hover(|s| {
+                                                s.bg(theme.card_hover_bg)
+                                                    .text_color(theme.text_primary)
+                                            })
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_host_editor(
+                                                    Some(save_draft.clone()),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Save"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("home-nearby-conn", idx))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(6.0))
+                                            .bg(theme.accent_soft)
+                                            .text_size(px(11.0))
+                                            .text_color(theme.accent)
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_quick_connect(
+                                                    Some(&addr),
+                                                    Some(port),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                );
+                                            }))
+                                            .child("Connect"),
+                                    )
+                            }))
+                            .into_any_element()
+                    }),
+            )
+            // Recent connections strip
+            .when(!recents.is_empty(), |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("RECENT"),
+                        )
+                        .child(div().flex().flex_wrap().gap(px(8.0)).children(
+                            recents.into_iter().map(|r| {
+                                let host_c = r.host.clone();
+                                let port_c = r.port;
+                                let user_c = r.username.clone();
+                                div()
+                                    .id(("recent-mac", r.id.as_u128() as u64))
+                                    .px(px(11.0))
+                                    .py(px(6.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_secondary)
+                                    .cursor_pointer()
+                                    .hover(|s| {
+                                        s.bg(theme.card_hover_bg).text_color(theme.text_primary)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.open_quick_connect(
+                                            Some(&host_c),
+                                            Some(port_c),
+                                            user_c.as_deref(),
+                                            window,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(SharedString::from(format!("{}:{}", r.host, r.port)))
+                            }),
+                        )),
+                )
+            })
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_session = self.active_session_view();
+        let in_session = active_session.is_some();
+        let hide_titlebar = in_session && window.is_fullscreen();
+        let show_rail = !self.is_standalone_window && self.sidebar_open && !hide_titlebar;
+
+        // Keep native macOS 10-bit EDR sublayers hidden whenever another view is active or any
+        // workspace modal or toast notification covers the session canvas.
+        #[cfg(target_os = "macos")]
+        {
+            let covered = self.modal.is_some() || self.toast.is_some();
+            for tab in &self.tabs {
+                let is_active = self.active_tab == ActiveTab::Session(tab.id);
+                tab.view.update(cx, |v, _| {
+                    v.sync_workspace_visibility(is_active, covered);
+                });
+            }
+        }
+
+        let active_observe = if self.active_tab == ActiveTab::ObserveGrid {
+            self.observe_grid.as_ref().map(|(v, _)| v.clone())
+        } else {
+            None
+        };
+        let active_settings = if self.active_tab == ActiveTab::Settings {
+            self.settings_view.as_ref().map(|(v, _)| v.clone())
+        } else {
+            None
+        };
+        let modal_el = self.modal.as_ref().map(|m| match m {
+            ActiveModal::QuickConnect { view, .. } => view.clone().into_any_element(),
+            ActiveModal::CommandPalette { view, .. } => view.clone().into_any_element(),
+            ActiveModal::HostEditor { view, .. } => view.clone().into_any_element(),
+            ActiveModal::Vault { view, .. } => view.clone().into_any_element(),
+            ActiveModal::FileTransfer { view, .. } => view.clone().into_any_element(),
+        });
+
+        let draw_manual_border =
+            !cfg!(target_os = "macos") && !window.is_fullscreen() && !window.is_maximized();
+        let border_color = self.theme.border;
+
+        div()
+            .id("workspace-root")
+            .key_context("Workspace")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(self.theme.chrome_bg)
+            .when(draw_manual_border, |el| {
+                el.border_1().border_color(border_color).overflow_hidden()
+            })
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    if this.open_row_menu.take().is_some() {
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                    if this.toast.take().is_some() {
+                        cx.notify();
+                        cx.stop_propagation();
+                        return;
+                    }
+                }
+                this.handle_home_key_down(event, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
+                this.open_command_palette(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenObserveGrid, window, cx| {
+                this.open_observe_grid(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &QuickConnect, window, cx| {
+                this.open_quick_connect(None, None, None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &AddHost, window, cx| {
+                this.open_host_editor(None, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                this.open_settings_tab(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CheckForUpdates, window, cx| {
+                let channel = UpdateChannel::from_name(&this.config.update_channel);
+                this.open_settings_tab(window, cx);
+                this.check_for_updates(channel, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                this.toggle_sidebar(cx);
+            }))
+            .on_action(cx.listener(|this, _: &LockVault, _, cx| {
+                this.lock_vault(cx);
+            }))
+            .on_action(cx.listener(|this, _: &CloseTab, window, cx| match this.active_tab {
+                ActiveTab::Session(id) => this.close_tab_by_id(id, window, cx),
+                ActiveTab::ObserveGrid => {
+                    if let Some((grid, _)) = this.observe_grid.take() {
+                        grid.update(cx, |g, _| g.release_gpu_textures(window));
+                    }
+                    this.switch_to_tab(ActiveTab::Home, window, cx);
+                }
+                ActiveTab::Settings => {
+                    this.settings_view = None;
+                    this.switch_to_tab(ActiveTab::Home, window, cx);
+                }
+                ActiveTab::Home => window.remove_window(),
+            }))
+            .on_action(cx.listener(|this, _: &NextTab, window, cx| {
+                this.cycle_tab(true, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PrevTab, window, cx| {
+                this.cycle_tab(false, window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PopOutSession, window, cx| {
+                if !this.is_standalone_window
+                    && let ActiveTab::Session(id) = this.active_tab
+                {
+                    this.pop_out_tab(id, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleScaling, _, cx| {
+                if let Some(view) = this.active_session_view() {
+                    view.update(cx, |v, cx| v.toggle_scaling(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleKeyboardCapture, _, cx| {
+                if let Some(view) = this.active_session_view() {
+                    view.update(cx, |v, cx| v.toggle_keyboard_capture(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleObserveOnly, _, cx| {
+                if let Some(view) = this.active_session_view() {
+                    view.update(cx, |v, cx| v.toggle_observe_only(cx));
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleTheme, window, cx| {
+                this.toggle_theme(window, cx);
+            }))
+            .when(!hide_titlebar, |el| {
+                el.child(self.render_unified_topbar(window, cx))
+            })
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .w_full()
+                    .min_h_0()
+                    .flex()
+                    .bg(self.theme.chrome_bg)
+                    .overflow_hidden()
+                    .when(show_rail, |el| el.child(self.render_c2_rail(cx)))
+                    // Inset stage frame with top-left rounded corner merging cleanly into topbar+rail
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .overflow_hidden()
+                            .bg(self.theme.surface_bg)
+                            .when(!hide_titlebar, |el| {
+                                el.border_t_1().border_color(self.theme.border)
+                            })
+                            .when(show_rail, |el| {
+                                el.border_l_1()
+                                    .border_color(self.theme.border)
+                                    .rounded_tl(px(11.0))
+                            })
+                            .child(if let Some(session_view) = active_session {
+                                session_view.into_any_element()
+                            } else if let Some(observe) = active_observe {
+                                observe.into_any_element()
+                            } else if let Some(settings) = active_settings {
+                                settings.into_any_element()
+                            } else {
+                                self.render_home(cx).into_any_element()
+                            }),
+                    ),
+            )
+            .when_some(modal_el, |el, m| {
+                el.child(
+                    div()
+                        .id("workspace-modal-layer")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(m),
+                )
+            })
+    }
+}
+
+fn c2_rail_item<F>(
+    id: &'static str,
+    icon: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: &Theme,
+    on_click: F,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+{
+    let color = if active {
+        theme.accent
+    } else {
+        theme.text_secondary
+    };
+    div()
+        .id(id)
+        .relative()
+        .w(px(64.0))
+        .px(px(4.0))
+        .py(px(6.0))
+        .rounded(px(10.0))
+        .bg(if active {
+            theme.tab_active_bg
+        } else {
+            gpui::transparent_black()
+        })
+        .border_1()
+        .border_color(if active {
+            theme.border
+        } else {
+            gpui::transparent_black()
+        })
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(3.0))
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.tab_hover_bg))
+        .on_click(on_click)
+        .when(active, |el| {
+            el.child(
+                div()
+                    .absolute()
+                    .left(px(-6.0))
+                    .top(px(10.0))
+                    .bottom(px(10.0))
+                    .w(px(3.0))
+                    .rounded_r(px(3.0))
+                    .bg(theme.accent),
+            )
+        })
+        .child(render_icon(icon, 18.0, color))
+        .child(
+            div()
+                .max_w(px(58.0))
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .truncate()
+                .text_size(px(10.0))
+                .text_color(color)
+                .child(label),
+        )
+}
+
+fn row_menu_item<F>(
+    id: (&'static str, u64),
+    label: &'static str,
+    theme: &Theme,
+    on_click: F,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+{
+    div()
+        .id(id)
+        .w_full()
+        .px(px(10.0))
+        .py(px(7.0))
+        .rounded(px(7.0))
+        .text_size(px(12.0))
+        .text_color(theme.text_primary)
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.tab_hover_bg))
+        .on_click(on_click)
+        .child(label)
+}
+
+fn render_windows_caption_controls(theme: &Theme, window: &Window) -> impl IntoElement {
+    #[derive(Clone, Copy)]
+    enum CaptionGlyph {
+        Minimize,
+        Maximize,
+        Restore,
+        Close,
+    }
+
+    fn caption_glyph_canvas(glyph: CaptionGlyph) -> impl IntoElement {
+        canvas(
+            move |_bounds, _window, _cx| {},
+            move |bounds: Bounds<Pixels>, _, window, _cx| {
+                let color = window.text_style().color;
+                let x0 = f32::from(bounds.origin.x);
+                let y0 = f32::from(bounds.origin.y);
+                let mut pb = PathBuilder::stroke(px(match glyph {
+                    CaptionGlyph::Close => 1.15,
+                    _ => 1.0,
+                }));
+                match glyph {
+                    CaptionGlyph::Minimize => {
+                        pb.move_to(point(px(x0), px(y0 + 5.0)));
+                        pb.line_to(point(px(x0 + 10.0), px(y0 + 5.0)));
+                    }
+                    CaptionGlyph::Maximize => {
+                        pb.move_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                    }
+                    CaptionGlyph::Restore => {
+                        pb.move_to(point(px(x0 + 2.5), px(y0 + 2.5)));
+                        pb.line_to(point(px(x0 + 2.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 7.5)));
+                        pb.line_to(point(px(x0 + 7.5), px(y0 + 7.5)));
+                        pb.move_to(point(px(x0 + 0.5), px(y0 + 2.5)));
+                        pb.line_to(point(px(x0 + 7.5), px(y0 + 2.5)));
+                        pb.line_to(point(px(x0 + 7.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 2.5)));
+                    }
+                    CaptionGlyph::Close => {
+                        pb.move_to(point(px(x0 + 0.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 9.5), px(y0 + 9.5)));
+                        pb.move_to(point(px(x0 + 9.5), px(y0 + 0.5)));
+                        pb.line_to(point(px(x0 + 0.5), px(y0 + 9.5)));
+                    }
+                }
+                if let Ok(path) = pb.build() {
+                    window.paint_path(path, color);
+                }
+            },
+        )
+        .w(px(10.0))
+        .h(px(10.0))
+    }
+
+    let is_maximized = window.is_maximized();
+    let hover_bg: Hsla = if theme.is_dark {
+        rgba(0xffffff1a).into()
+    } else {
+        rgba(0x00000014).into()
+    };
+
+    div()
+        .flex_none()
+        .h_full()
+        .flex()
+        .items_center()
+        .child(
+            div()
+                .id("win-btn-min")
+                .w(px(46.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.text_primary)
+                .hover(move |s| s.bg(hover_bg))
+                .window_control_area(WindowControlArea::Min)
+                .child(caption_glyph_canvas(CaptionGlyph::Minimize)),
+        )
+        .child(
+            div()
+                .id("win-btn-max")
+                .w(px(46.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.text_primary)
+                .hover(move |s| s.bg(hover_bg))
+                .window_control_area(WindowControlArea::Max)
+                .child(caption_glyph_canvas(if is_maximized {
+                    CaptionGlyph::Restore
+                } else {
+                    CaptionGlyph::Maximize
+                })),
+        )
+        .child(
+            div()
+                .id("win-btn-close")
+                .w(px(46.0))
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(theme.text_primary)
+                .hover(|s| s.bg(rgb(0xc42b1c)).text_color(gpui::white()))
+                .window_control_area(WindowControlArea::Close)
+                .child(caption_glyph_canvas(CaptionGlyph::Close)),
+        )
+}

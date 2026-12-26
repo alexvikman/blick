@@ -8,6 +8,7 @@ mod actions;
 mod command_palette;
 mod file_transfer;
 mod host_editor;
+mod icons;
 #[cfg(target_os = "macos")]
 mod macos_audio;
 #[cfg(target_os = "macos")]
@@ -160,7 +161,9 @@ fn main() {
         let _ = url_tx.send(act);
     }
 
-    let app = gpui_platform::application().with_quit_mode(QuitMode::LastWindowClosed);
+    let app = gpui_platform::application()
+        .with_assets(icons::BlickAssets)
+        .with_quit_mode(QuitMode::LastWindowClosed);
     let url_tx_open = url_tx.clone();
     app.on_open_urls(move |urls| {
         for raw in urls {
@@ -234,7 +237,7 @@ pub fn open_main_window(cx: &mut App) {
         titlebar: Some(TitlebarOptions {
             title: Some("Blick".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(13.0), px(12.0))),
+            traffic_light_position: Some(point(px(12.0), px(13.0))),
         }),
         app_owns_titlebar_drag: true,
         focus: true,

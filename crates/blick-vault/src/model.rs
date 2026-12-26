@@ -83,6 +83,42 @@ pub enum VideoCodecPreference {
     H264,
 }
 
+/// Hardware silhouette icon displayed for a saved Mac in the sidebar rail and directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HostIcon {
+    #[default]
+    MacMini,
+    MacBook,
+    MacStudio,
+    Server,
+}
+
+impl HostIcon {
+    pub const ALL: [Self; 4] = [Self::MacMini, Self::MacBook, Self::MacStudio, Self::Server];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::MacMini => "Mac mini",
+            Self::MacBook => "MacBook",
+            Self::MacStudio => "Mac Studio",
+            Self::Server => "Server",
+        }
+    }
+
+    pub fn infer_from_name(name: &str, hostname: &str) -> Self {
+        let lower = format!("{name} {hostname}").to_ascii_lowercase();
+        if lower.contains("book") || lower.contains("mbp") || lower.contains("mba") || lower.contains("laptop") {
+            Self::MacBook
+        } else if lower.contains("studio") {
+            Self::MacStudio
+        } else if lower.contains("server") || lower.contains("ci") || lower.contains("build") || lower.contains("rack") {
+            Self::Server
+        } else {
+            Self::MacMini
+        }
+    }
+}
+
 /// Quality preset trading off bandwidth vs sharpness for LAN and VPN connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum QualityPreset {
@@ -127,6 +163,9 @@ pub struct MacHost {
     pub tags: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Optional hardware silhouette icon shown in the sidebar rail and directory.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon: Option<HostIcon>,
     /// Include this Mac in the live Observe thumbnail grid on the Home dashboard.
     #[serde(default)]
     pub pinned_observe: bool,
@@ -186,6 +225,7 @@ impl MacHost {
             group_id: None,
             tags: Vec::new(),
             color: None,
+            icon: None,
             pinned_observe: false,
             high_performance: false,
             display_mode: None,
@@ -207,6 +247,11 @@ impl MacHost {
         } else {
             default
         }
+    }
+
+    pub fn resolved_icon(&self) -> HostIcon {
+        self.icon
+            .unwrap_or_else(|| HostIcon::infer_from_name(&self.name, &self.hostname))
     }
 
     pub fn display_address(&self, prefer_vpn: bool) -> &str {
@@ -347,6 +392,7 @@ pub struct LocalAppConfig {
     pub default_scaling: ScalingMode,
     pub default_quality: QualityPreset,
     pub default_display_mode: DisplayMode,
+    pub default_hdr: bool,
     pub video_codec: VideoCodecPreference,
     pub windows_modifier_map: WindowsModifierMap,
     pub sync_clipboard: bool,
@@ -360,10 +406,11 @@ impl Default for LocalAppConfig {
     fn default() -> Self {
         Self {
             vault_dir: Self::default_vault_dir(),
-            theme_id: "slate".to_string(),
+            theme_id: "system".to_string(),
             default_scaling: ScalingMode::Fit,
             default_quality: QualityPreset::Auto,
             default_display_mode: DisplayMode::Physical,
+            default_hdr: false,
             video_codec: VideoCodecPreference::Auto,
             windows_modifier_map: WindowsModifierMap::SuperToCommand,
             sync_clipboard: true,
