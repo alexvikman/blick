@@ -217,6 +217,38 @@ impl Workspace {
             px(10.0)
         };
 
+        let rail_toggle_in_left_slot =
+            !cfg!(target_os = "macos") && !self.is_standalone_window && self.sidebar_open;
+
+        let build_rail_toggle = |cx: &mut Context<Self>| {
+            div()
+                .id("titlebar-rail-toggle")
+                .w(px(28.0))
+                .h(px(28.0))
+                .rounded(px(7.0))
+                .bg(if !self.sidebar_open {
+                    theme.accent_soft
+                } else {
+                    gpui::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.tab_hover_bg))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
+                .child(render_icon(
+                    ICON_PANEL_LEFT,
+                    15.0,
+                    if !self.sidebar_open {
+                        theme.accent
+                    } else {
+                        theme.text_secondary
+                    },
+                ))
+        };
+
         // Single continuous 40 px topbar spanning 100% width in `theme.chrome_bg` — no vertical
         // seam splitting macOS traffic lights from the title, and no bottom divider cutting across
         // the C2 sidebar rail.
@@ -228,71 +260,35 @@ impl Workspace {
             .bg(theme.chrome_bg)
             .flex()
             .items_center()
-            // Left 76 px slot aligned over the C2 rail (holds macOS traffic lights or Windows mark)
+            // Left slot: holds macOS traffic lights, or on Windows/Linux aligns the rail toggle
+            // cleanly over the 76 px C2 sidebar rail when open.
             .child(
                 div()
-                    .w(px(if self.is_standalone_window && !cfg!(target_os = "macos") {
+                    .w(px(if cfg!(target_os = "macos") || rail_toggle_in_left_slot {
+                        theme.rail_width
+                    } else if self.is_standalone_window {
                         14.0
                     } else {
-                        theme.rail_width
+                        10.0
                     }))
                     .flex_shrink_0()
                     .h_full()
                     .flex()
                     .items_center()
                     .justify_center()
-                    .when(cfg!(target_os = "windows") && !self.is_standalone_window, |el| {
-                        el.child(
-                            div()
-                                .w(px(20.0))
-                                .h(px(20.0))
-                                .rounded(px(6.0))
-                                .bg(theme.accent)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(11.0))
-                                .text_color(theme.accent_fg)
-                                .child("B"),
-                        )
+                    .when(rail_toggle_in_left_slot, |el| {
+                        el.child(build_rail_toggle(cx))
                     }),
             )
-            // Rail toggle button + clean current view / Mac title
+            // Rail toggle button (macOS / collapsed Windows rail) + clean current view / Mac title
             .child(
                 div()
-                    .pl(px(6.0))
+                    .pl(px(if rail_toggle_in_left_slot { 2.0 } else { 6.0 }))
                     .flex()
                     .items_center()
                     .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .when(!self.is_standalone_window, |el| {
-                        el.child(
-                            div()
-                                .id("titlebar-rail-toggle")
-                                .w(px(28.0))
-                                .h(px(28.0))
-                                .rounded(px(7.0))
-                                .bg(if !self.sidebar_open {
-                                    theme.accent_soft
-                                } else {
-                                    gpui::transparent_black()
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(theme.tab_hover_bg))
-                                .on_click(cx.listener(|this, _, _, cx| this.toggle_sidebar(cx)))
-                                .child(render_icon(
-                                    ICON_PANEL_LEFT,
-                                    15.0,
-                                    if !self.sidebar_open {
-                                        theme.accent
-                                    } else {
-                                        theme.text_secondary
-                                    },
-                                )),
-                        )
+                    .when(!self.is_standalone_window && !rail_toggle_in_left_slot, |el| {
+                        el.child(build_rail_toggle(cx))
                     })
                     .child(
                         div()
