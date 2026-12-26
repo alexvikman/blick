@@ -54,16 +54,80 @@ use crate::actions::{
 use crate::url_handler::{BlickUrlAction, parse_blick_url};
 use crate::workspace::Workspace;
 
-fn main() {
+fn init_logging(cli_args: &[String]) {
+    let is_probe = cli_args.iter().any(|a| a == "--probe");
+    let debug_enabled = !is_probe
+        && (cli_args.iter().any(|a| a == "--debug" || a == "--profile")
+            || std::env::var("BLICK_DEBUG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            || std::env::var("BLICK_PROFILE")
+                .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            || std::env::var("RUST_LOG").is_ok_and(|v| !v.trim().is_empty()));
+
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        if debug_enabled {
+            tracing_subscriber::EnvFilter::new(
+                "blick=debug,blick_rfb=debug,blick_net=debug,blick_vault=debug,warn",
+            )
+        } else {
+            tracing_subscriber::EnvFilter::new("blick=info,warn")
+        }
+    });
+
+    if debug_enabled {
+        let log_dir = dirs::config_dir()
+            .unwrap_or_else(|| std::path::PathBuf::from("."))
+            .join("Blick");
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log_path = log_dir.join("debug.log");
+        if let Ok(file) = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&log_path)
+        {
+            let shared = std::sync::Arc::new(std::sync::Mutex::new(file));
+            tracing_subscriber::fmt()
+                .with_env_filter(env_filter)
+                .with_ansi(false)
+                .with_writer(move || FlushingLogWriter(std::sync::Arc::clone(&shared)))
+                .init();
+            tracing::info!(path = %log_path.display(), "Blick debug log file initialized");
+            return;
+        }
+    }
+
     tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("blick=info,warn")),
-        )
+        .with_env_filter(env_filter)
         .init();
+}
+
+struct FlushingLogWriter(std::sync::Arc<std::sync::Mutex<std::fs::File>>);
+
+impl std::io::Write for FlushingLogWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if let Ok(mut f) = self.0.lock() {
+            let n = f.write(buf)?;
+            let _ = f.flush();
+            Ok(n)
+        } else {
+            Ok(buf.len())
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Ok(mut f) = self.0.lock() {
+            f.flush()
+        } else {
+            Ok(())
+        }
+    }
+}
+
+fn main() {
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    init_logging(&cli_args);
 
     // Headless live probe / profiler mode (`blick-app --probe [options]`).
-    let cli_args: Vec<String> = std::env::args().skip(1).collect();
     if cli_args.iter().any(|a| a == "--probe") {
         let code = probe::run_cli(&cli_args);
         std::process::exit(code);

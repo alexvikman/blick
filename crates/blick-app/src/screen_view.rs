@@ -157,6 +157,7 @@ pub struct ScreenView {
     session: Option<RfbSession>,
     _event_task: Option<Task<()>>,
     _resize_debounce_task: Option<Task<()>>,
+    _reconnect_delay_task: Option<Task<()>>,
     focus_handle: FocusHandle,
     theme: Theme,
     state: ConnectionState,
@@ -222,6 +223,8 @@ pub struct ScreenView {
     secondary_window: Option<gpui::WindowHandle<crate::virtual_display_window::VirtualDisplayWindow>>,
     #[cfg(not(target_os = "macos"))]
     gpu_tiles: HashMap<(u32, u32), TileTexture>,
+    #[cfg(not(target_os = "macos"))]
+    clear_gpu_tiles_pending: bool,
     remote_cursor_gen: u64,
     remote_cursor_style: CursorStyle,
     last_pulled_gen: u64,
@@ -367,6 +370,7 @@ impl ScreenView {
             session: None,
             _event_task: None,
             _resize_debounce_task: None,
+            _reconnect_delay_task: None,
             focus_handle,
             theme,
             state: ConnectionState::Connecting("Connecting…".to_string()),
@@ -428,6 +432,8 @@ impl ScreenView {
             secondary_window: None,
             #[cfg(not(target_os = "macos"))]
             gpu_tiles: HashMap::new(),
+            #[cfg(not(target_os = "macos"))]
+            clear_gpu_tiles_pending: false,
             remote_cursor_gen: 0,
             remote_cursor_style: CursorStyle::Arrow,
             last_pulled_gen: u64::MAX,
@@ -500,8 +506,11 @@ impl ScreenView {
         self.config.virtual_display = !self.config.virtual_display;
         self.config.high_performance = self.config.virtual_display;
         self.last_requested_viewport = None;
+        self.special_keys_open = false;
         cx.emit(ScreenViewEvent::ToolbarStateChanged);
-        self.reconnect(cx);
+        // Give macOS `screensharingd` a brief window to tear down the previous RFB session
+        // cleanly before opening the new display mode connection.
+        self.reconnect_after_delay(Duration::from_millis(350), cx);
     }
 
     /// Toggle High Performance 60 fps hardware video + audio streaming (`1010` / `0x1c`).
@@ -1336,15 +1345,32 @@ impl ScreenView {
         crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
         self.release_all_modifiers();
         self.clear_hp_media_state();
+        self.special_keys_open = false;
         self.server_curtain_active = false;
         self.curtain_active = false;
         self.curtain_message_focused = false;
+        self.received_first_frame = false;
+        self.last_pulled_gen = u64::MAX;
+        self.fb_width = 0;
+        self.fb_height = 0;
+        self.stats = SessionStats::default();
+        #[cfg(target_os = "macos")]
+        {
+            self.metal_surface.clear();
+            self.surface_dirty = true;
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            self.clear_gpu_tiles_pending = true;
+        }
         if let Some(session) = self.session.take() {
             session.disconnect();
         }
         self._ssh_tunnel = None;
         self._event_task = None;
+        self._reconnect_delay_task = None;
         self.state = ConnectionState::Disconnected;
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
     }
 
@@ -1353,6 +1379,24 @@ impl ScreenView {
         self.disconnect(cx);
         self.state = ConnectionState::Connecting(format!("Reconnecting to {}…", self.config.host));
         self.start_connection(cx);
+        cx.notify();
+    }
+
+    fn reconnect_after_delay(&mut self, delay: Duration, cx: &mut Context<Self>) {
+        self.disconnect(cx);
+        self.state = ConnectionState::Connecting(format!("Reconnecting to {}…", self.config.host));
+        self._reconnect_delay_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(delay).await;
+            cx.update(|cx| {
+                if let Some(entity) = weak.upgrade() {
+                    entity.update(cx, |this, cx| {
+                        this._reconnect_delay_task = None;
+                        this.start_connection(cx);
+                        cx.notify();
+                    });
+                }
+            });
+        }));
         cx.notify();
     }
 
@@ -3721,9 +3765,10 @@ impl Render for ScreenView {
                                 .child(self.render_fullscreen_hud(cx)),
                         )
                     })
-                    .when(self.special_keys_open, |el| {
-                        el.child(self.render_session_popover(cx))
-                    })
+                    .when(
+                        self.special_keys_open && self.state == ConnectionState::Connected,
+                        |el| el.child(self.render_session_popover(cx)),
+                    )
                     .when(self.server_curtain_active, |el| {
                         let theme = &self.theme;
                         el.child(
@@ -4074,6 +4119,12 @@ impl Element for ScreenCanvasElement {
 
             #[cfg(not(target_os = "macos"))]
             {
+                if view.clear_gpu_tiles_pending {
+                    view.clear_gpu_tiles_pending = false;
+                    for (_, old) in view.gpu_tiles.drain() {
+                        let _ = window.drop_image(old.image);
+                    }
+                }
                 if view.received_first_frame
                     && let Some(ref session) = view.session
                 {

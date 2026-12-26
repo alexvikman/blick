@@ -639,6 +639,10 @@ fn run_writer_thread(
     while let Ok(msg) = rx.recv() {
         match msg {
             ProfilerMsg::Event(ev) => {
+                let immediate_flush = matches!(
+                    ev,
+                    ProfileEvent::Milestone { .. } | ProfileEvent::Error { .. }
+                );
                 agg.record(&ev);
                 if written < MAX_EVENTS_PER_SESSION
                     && let Some(ref mut w) = writer
@@ -647,7 +651,7 @@ fn run_writer_thread(
                     let _ = writeln!(w, "{line}");
                     written += 1;
                 }
-                if last_flush.elapsed().as_secs() >= 2 {
+                if immediate_flush || last_flush.elapsed().as_secs() >= 2 {
                     if let Some(ref mut w) = writer {
                         let _ = w.flush();
                     }
