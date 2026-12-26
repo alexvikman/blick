@@ -62,13 +62,18 @@ enum MediaWork {
     Shutdown,
 }
 
+#[cfg(target_os = "windows")]
+pub type SecondaryBgraFrame = (u32, u32, u64, Vec<u8>);
+#[cfg(target_os = "windows")]
+type SecondaryBgraSlot = Arc<Mutex<Option<SecondaryBgraFrame>>>;
+
 /// Handle to the per-session off-main-thread hardware video/audio decode worker.
 pub struct MediaDecodeWorker {
     tx: std_mpsc::Sender<MediaWork>,
     #[cfg(target_os = "macos")]
     latest_surfaces: Arc<Mutex<[Option<SendPixelBuffer>; 2]>>,
     #[cfg(target_os = "windows")]
-    secondary_bgra: Arc<Mutex<Option<(u32, u32, u64, Vec<u8>)>>>,
+    secondary_bgra: SecondaryBgraSlot,
     #[cfg(target_os = "windows")]
     secondary_window_open: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -157,8 +162,7 @@ impl MediaDecodeWorker {
         bgra_sink: impl Fn(u32, u32, &[u8]) + Send + 'static,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
-        let secondary_bgra: Arc<Mutex<Option<(u32, u32, u64, Vec<u8>)>>> =
-            Arc::new(Mutex::new(None));
+        let secondary_bgra: SecondaryBgraSlot = Arc::new(Mutex::new(None));
         let secondary_window_open = Arc::new(AtomicBool::new(false));
         let sec_bgra_bg = Arc::clone(&secondary_bgra);
         let sec_open_bg = Arc::clone(&secondary_window_open);
@@ -312,7 +316,7 @@ impl MediaDecodeWorker {
 
     /// Take the latest decoded BGRA frame for Virtual Display #2 on Windows.
     #[cfg(target_os = "windows")]
-    pub fn take_secondary_bgra(&self) -> Option<(u32, u32, u64, Vec<u8>)> {
+    pub fn take_secondary_bgra(&self) -> Option<SecondaryBgraFrame> {
         self.secondary_bgra.lock().ok().and_then(|mut g| g.take())
     }
 
