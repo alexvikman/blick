@@ -1203,6 +1203,36 @@ fn run_synthetic_pipeline_stress(failures: &mut Vec<String>) {
                 "synthetic 3840x1350 sparse 3-tile p95={sp_p95}us exceeds 2.5ms budget"
             ));
         }
+
+        // Measure SRTP AES-256-CM + HMAC-SHA1-80 unprotect throughput on realistic 1350-byte
+        // video RTP payloads (2000 packets ≈ 2.7 MB burst).
+        let master = [0x5au8; 46];
+        let sender = blick_rfb::apple_media::SrtpSender::new(&master);
+        let mut receiver = blick_rfb::apple_media::SrtpReceiver::new(&master);
+        let plain = vec![0x3cu8; 1350];
+        let mut pkts: Vec<Vec<u8>> = (0u16..2000)
+            .map(|seq| sender.protect(123, seq % 50 == 49, seq, u32::from(seq) * 400, 0x1234_5678, 0, &plain))
+            .collect();
+        let t_srtp = Instant::now();
+        let mut srtp_ok = 0usize;
+        for pkt in &mut pkts {
+            if receiver.unprotect(pkt).is_ok() {
+                srtp_ok += 1;
+            }
+        }
+        let srtp_us = t_srtp.elapsed().as_micros() as u64;
+        let srtp_mbps = if srtp_us > 0 {
+            (2000.0 * 1350.0 * 8.0) / (srtp_us as f64)
+        } else {
+            0.0
+        };
+        println!(
+            "  SRTP 2000x1350B decrypt:    {}us ({:.0} Mbps, {}/2000 ok)",
+            srtp_us, srtp_mbps, srtp_ok
+        );
+        if srtp_ok != 2000 {
+            failures.push(format!("synthetic SRTP unprotect failed ({srtp_ok}/2000 ok)"));
+        }
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -1242,6 +1272,17 @@ fn validate_phase_self_check(
                 rep.hp_hw_decode_p95_us
             ));
         }
+        #[cfg(target_os = "windows")]
+        {
+            // Verify zero-reorder-lag decoding (no 9-frame DPB buffering regression).
+            let buffered = rep.hp_video_units.saturating_sub(rep.hp_hw_decoded);
+            if buffered > 2 {
+                failures.push(format!(
+                    "{p}: Windows MFT buffered {buffered} frames (units={} hw_ok={}, expected <= 2)",
+                    rep.hp_video_units, rep.hp_hw_decoded
+                ));
+            }
+        }
     }
     if expect_resize && rep.resize_turnaround_ms.is_none() {
         failures.push(format!("{p}: resize test did not complete"));
@@ -1271,6 +1312,11 @@ fn validate_phase_self_check(
                 && !summary.contains("--- High Performance SRTP Video & Audio ---")
             {
                 failures.push(format!("{p}: latest-summary.txt missing HP SRTP section"));
+            }
+            if rep.high_performance && summary.contains("keyframes=0") {
+                failures.push(format!(
+                    "{p}: latest-summary.txt reported keyframes=0 for active HP stream"
+                ));
             }
             #[cfg(target_os = "windows")]
             if !summary.contains("D3D11 tile upload(us)") {

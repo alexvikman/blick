@@ -575,32 +575,27 @@ fn format_uuid(b: &[u8; 16]) -> String {
 // RFC 3711 SRTP / SRTCP (AES-256-CM + HMAC-SHA1-80)
 // ---------------------------------------------------------------------------
 
-fn hmac_sha1_80(key: &[u8; 20], parts: &[&[u8]]) -> [u8; AUTH_TAG_LEN] {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..20 {
-        ipad[i] ^= key[i];
-        opad[i] ^= key[i];
-    }
-    let mut inner = Sha1::new();
-    inner.update(ipad);
-    for p in parts {
-        inner.update(p);
-    }
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha1::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    let full = outer.finalize();
-    let mut tag = [0u8; AUTH_TAG_LEN];
-    tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
-    tag
-}
-
 fn aes_ctr_xor(cipher: &Aes256, iv: u128, data: &mut [u8]) {
-    for (i, chunk) in data.chunks_mut(16).enumerate() {
-        let mut block = iv.wrapping_add(i as u128).to_be_bytes();
+    use aes::cipher::generic_array::GenericArray;
+
+    let mut ctr = iv;
+    let (chunks8, remainder) = data.as_chunks_mut::<128>(); // 8 × 16-byte AES blocks in parallel
+    for chunk8 in chunks8 {
+        let mut blocks = [GenericArray::default(); 8];
+        for b in &mut blocks {
+            *b = ctr.to_be_bytes().into();
+            ctr = ctr.wrapping_add(1);
+        }
+        cipher.encrypt_blocks(&mut blocks);
+        for (dst16, ks) in chunk8.as_chunks_mut::<16>().0.iter_mut().zip(blocks.iter()) {
+            let d = u128::from_ne_bytes(*dst16);
+            let k = u128::from_ne_bytes(ks.as_slice().try_into().unwrap());
+            *dst16 = (d ^ k).to_ne_bytes();
+        }
+    }
+    for chunk in remainder.chunks_mut(16) {
+        let mut block = ctr.to_be_bytes();
+        ctr = ctr.wrapping_add(1);
         cipher.encrypt_block((&mut block).into());
         for (byte, k) in chunk.iter_mut().zip(block) {
             *byte ^= k;
@@ -610,7 +605,9 @@ fn aes_ctr_xor(cipher: &Aes256, iv: u128, data: &mut [u8]) {
 
 struct SessionKeys {
     cipher: Aes256,
-    auth: [u8; 20],
+    /// Pre-hashed SHA-1 inner/outer HMAC pad states (saves 2 SHA-1 compressions per SRTP packet).
+    hmac_inner: Sha1,
+    hmac_outer: Sha1,
     salt: u128,
 }
 
@@ -641,9 +638,21 @@ impl SessionKeys {
         let mut salt = [0u8; 16];
         salt[2..].copy_from_slice(&derive_label(base + 2, 14));
 
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..20 {
+            ipad[i] ^= auth[i];
+            opad[i] ^= auth[i];
+        }
+        let mut hmac_inner = Sha1::new();
+        hmac_inner.update(ipad);
+        let mut hmac_outer = Sha1::new();
+        hmac_outer.update(opad);
+
         Self {
             cipher: Aes256::new(&key.into()),
-            auth,
+            hmac_inner,
+            hmac_outer,
             salt: u128::from_be_bytes(salt),
         }
     }
@@ -653,7 +662,18 @@ impl SessionKeys {
     }
 
     fn tag(&self, parts: &[&[u8]]) -> [u8; AUTH_TAG_LEN] {
-        hmac_sha1_80(&self.auth, parts)
+        let mut inner = self.hmac_inner.clone();
+        for p in parts {
+            inner.update(p);
+        }
+        let inner_hash = inner.finalize();
+
+        let mut outer = self.hmac_outer.clone();
+        outer.update(inner_hash);
+        let full = outer.finalize();
+        let mut tag = [0u8; AUTH_TAG_LEN];
+        tag.copy_from_slice(&full[..AUTH_TAG_LEN]);
+        tag
     }
 }
 
@@ -1731,6 +1751,9 @@ impl VideoLegState {
                     }
                     DepacketizeOutcome::Lost => {
                         self.need_recovery = true;
+                        // Trigger first PLI/refresh immediately on loss instead of waiting up to
+                        // 50 ms for the periodic RTCP timer.
+                        self.maybe_send_recovery(sock, now).await;
                     }
                     DepacketizeOutcome::Pending => {}
                 }
@@ -1753,13 +1776,9 @@ impl VideoLegState {
         }
     }
 
-    async fn tick_50ms(&mut self, sock: &UdpSocket, now: Instant) {
-        if let Some(rctl) = self.rate_fb.report(self.client_ssrc, now) {
-            let enc = self.srtcp_tx.protect(&rctl);
-            let _ = sock.send(&enc).await;
-        }
+    async fn maybe_send_recovery(&mut self, sock: &UdpSocket, now: Instant) {
         if self.need_recovery
-            && now.duration_since(self.last_recovery_sent) >= Duration::from_millis(500)
+            && now.duration_since(self.last_recovery_sent) >= Duration::from_millis(250)
             && let Some(m_ssrc) = self.media_ssrc
         {
             self.last_recovery_sent = now;
@@ -1776,6 +1795,14 @@ impl VideoLegState {
             };
             let _ = sock.send(&req).await;
         }
+    }
+
+    async fn tick_50ms(&mut self, sock: &UdpSocket, now: Instant) {
+        if let Some(rctl) = self.rate_fb.report(self.client_ssrc, now) {
+            let enc = self.srtcp_tx.protect(&rctl);
+            let _ = sock.send(&enc).await;
+        }
+        self.maybe_send_recovery(sock, now).await;
     }
 
     async fn send_keepalive(&mut self, sock: &UdpSocket) {
@@ -1916,48 +1943,67 @@ pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStream
             "High Performance SRTP UDP media stream started"
         );
 
+        const MAX_UDP_BURST_DRAIN: usize = 64;
         while !stop_bg.load(Ordering::Acquire) {
             tokio::select! {
                 res = video_sock.recv(&mut v1_buf) => {
-                    let Ok(n) = res else { continue };
-                    v1.handle_packet(
-                        &video_sock,
-                        &mut v1_buf[..n],
-                        &event_tx,
-                        &frames_counter,
-                        video_streams,
-                    ).await;
-                }
-                res = recv_opt(video2_sock.as_ref(), &mut v2_buf) => {
-                    let Ok(n) = res else { continue };
-                    if let (Some(sock2), Some(leg2)) = (video2_sock.as_ref(), v2.as_mut()) {
-                        leg2.handle_packet(
-                            sock2,
-                            &mut v2_buf[..n],
+                    let Ok(mut n) = res else { continue };
+                    for _ in 0..MAX_UDP_BURST_DRAIN {
+                        v1.handle_packet(
+                            &video_sock,
+                            &mut v1_buf[..n],
                             &event_tx,
                             &frames_counter,
                             video_streams,
                         ).await;
+                        match video_sock.try_recv(&mut v1_buf) {
+                            Ok(next_n) => n = next_n,
+                            Err(_) => break,
+                        }
+                    }
+                }
+                res = recv_opt(video2_sock.as_ref(), &mut v2_buf) => {
+                    let Ok(mut n) = res else { continue };
+                    if let (Some(sock2), Some(leg2)) = (video2_sock.as_ref(), v2.as_mut()) {
+                        for _ in 0..MAX_UDP_BURST_DRAIN {
+                            leg2.handle_packet(
+                                sock2,
+                                &mut v2_buf[..n],
+                                &event_tx,
+                                &frames_counter,
+                                video_streams,
+                            ).await;
+                            match sock2.try_recv(&mut v2_buf) {
+                                Ok(next_n) => n = next_n,
+                                Err(_) => break,
+                            }
+                        }
                     }
                 }
                 res = audio_sock.recv(&mut a_buf) => {
-                    let Ok(n) = res else { continue };
-                    raw_audio_pkts += 1;
-                    let pkt = &mut a_buf[..n];
-                    match a_srtp.unprotect(pkt) {
-                        Ok(hdr) => {
-                            let payload = pkt[hdr.payload.0..hdr.payload.1].to_vec();
-                            if !payload.is_empty() {
-                                let _ = event_tx.send(RfbEvent::MediaAudioFrame(EncodedAudioFrame {
-                                    timestamp: hdr.timestamp,
-                                    payload,
-                                }));
+                    let Ok(mut n) = res else { continue };
+                    for _ in 0..MAX_UDP_BURST_DRAIN {
+                        raw_audio_pkts += 1;
+                        let pkt = &mut a_buf[..n];
+                        match a_srtp.unprotect(pkt) {
+                            Ok(hdr) => {
+                                let payload = pkt[hdr.payload.0..hdr.payload.1].to_vec();
+                                if !payload.is_empty() {
+                                    let _ = event_tx.send(RfbEvent::MediaAudioFrame(EncodedAudioFrame {
+                                        timestamp: hdr.timestamp,
+                                        payload,
+                                    }));
+                                }
                             }
+                            Err(SrtpError::Rtcp) => {
+                                let _ = a_srtcp_rx.authenticate(pkt);
+                            }
+                            Err(_) => {}
                         }
-                        Err(SrtpError::Rtcp) => {
-                            let _ = a_srtcp_rx.authenticate(pkt);
+                        match audio_sock.try_recv(&mut a_buf) {
+                            Ok(next_n) => n = next_n,
+                            Err(_) => break,
                         }
-                        Err(_) => {}
                     }
                 }
                 _ = tick_50ms.tick() => {
