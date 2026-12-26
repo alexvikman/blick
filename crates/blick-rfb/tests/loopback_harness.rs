@@ -1094,6 +1094,7 @@ async fn loopback_889_dual_virtual_display_hdr_srtp_media_streams() {
     let v1_port = v1_srv.local_addr().unwrap().port();
     let v2_port = v2_srv.local_addr().unwrap().port();
     let a_port = a_srv.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
 
     let server = tokio::spawn(async move {
         let (stream, _) = listener.accept().await.unwrap();
@@ -1182,6 +1183,8 @@ async fn loopback_889_dual_virtual_display_hdr_srtp_media_streams() {
         let pkt2 = s2.protect(100, true, 1, 24_000, 0x2222_2222, 0, &idr_nal_2);
         v1_srv.send_to(&pkt1, v1_cli_addr).await.unwrap();
         v2_srv.send_to(&pkt2, v2_cli_addr).await.unwrap();
+        // Keep TCP connection alive until the client finishes verifying both UDP frames.
+        let _ = done_rx.await;
     });
 
     let mut cfg = ConnectionConfig::new(
@@ -1231,6 +1234,7 @@ async fn loopback_889_dual_virtual_display_hdr_srtp_media_streams() {
         }
     }
     assert!(got_active && got_d0 && got_d1, "got_active={got_active} got_d0={got_d0} got_d1={got_d1}");
+    let _ = done_tx.send(());
     server.await.unwrap();
     session.disconnect();
 }
