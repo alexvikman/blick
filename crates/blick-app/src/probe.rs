@@ -270,7 +270,10 @@ async fn run_phase(
     let mut fc_upload_result: Option<String> = None;
     let mut fc_download_result: Option<String> = None;
     let mut fc_tmp_dir: Option<PathBuf> = None;
-    let fc_payload = b"Blick live RFB 003.889 port-5900 file transfer probe payload!\n";
+    // 512 KiB deterministic multi-chunk payload (exercises >256 KiB uploads across 16x 32 KiB chunks).
+    let fc_payload: Vec<u8> = (0..(512 * 1024))
+        .map(|i| ((i * 31 + (i >> 8) * 17) & 0xff) as u8)
+        .collect();
 
     let deadline = Instant::now() + Duration::from_secs(opts.duration_secs.max(3));
     let resize_at = Instant::now() + Duration::from_secs((opts.duration_secs / 2).max(2));
@@ -310,7 +313,7 @@ async fn run_phase(
             let _ = fs::remove_dir_all(&tmp);
             if fs::create_dir_all(&tmp).is_ok() {
                 let src = tmp.join("blick-probe-test.txt");
-                if fs::write(&src, fc_payload).is_ok() {
+                if fs::write(&src, &fc_payload).is_ok() {
                     let _ = session.upload_path(src, "/tmp");
                     fc_tmp_dir = Some(tmp);
                     fc_upload_started = true;

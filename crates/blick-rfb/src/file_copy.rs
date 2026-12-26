@@ -17,8 +17,13 @@ pub const MSG_FILE_COPY: u8 = 0x22;
 /// Maximum `messageSize` accepted by macOS `screensharingd` (1 MiB).
 pub const MAX_FILE_COPY_PAYLOAD: usize = 0x0010_0000;
 
-/// Chunk size for outbound uncompressed `FileData` packets (256 KiB).
-pub const UPLOAD_CHUNK_SIZE: usize = 256 * 1024;
+/// Chunk size for outbound uncompressed `FileData` packets (32 KiB).
+///
+/// Must stay well below half of `screensharingd`'s 256 KiB decrypted `NetBuffer` (`0x40000`),
+/// because `DecryptNextMessage` pauses decryption once `bytes_available >= free_space` (128 KiB)
+/// and `HandleFileCopyMessage` requires a complete `0x22` message to sit inside that buffer at once.
+/// 32 KiB also fits cleanly inside a single 65,498-byte encrypted RFB record.
+pub const UPLOAD_CHUNK_SIZE: usize = 32 * 1024;
 
 /// File Copy protocol version 1 (used for all standard messages & V1 StartFileReceive/Send).
 pub const FILE_COPY_VERSION_1: u16 = 1;
@@ -960,5 +965,14 @@ mod tests {
         let written = fs::read(rx.root_path.as_ref().unwrap()).unwrap();
         assert_eq!(written, payload);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn upload_chunk_fits_single_encrypted_record_and_server_decrypt_watermark() {
+        // Must fit inside a single 65,498-byte AES-CBC record AND stay well below half of
+        // macOS `screensharingd`'s 256 KiB decrypted NetBuffer (128 KiB watermark).
+        let msg = build_file_data(1, &vec![0u8; UPLOAD_CHUNK_SIZE]).unwrap();
+        assert!(msg.len() <= crate::record::MAX_RECORD_BODY);
+        assert!(msg.len() <= 64 * 1024);
     }
 }
