@@ -66,105 +66,15 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 cp "$BIN_PATH" "$MACOS_DIR/blick-app"
 chmod +x "$MACOS_DIR/blick-app"
 
-# Generate a clean 1024x1024 macOS app icon (slate squircle + dual display frame & lens)
+# Build Blick.icns from the master 1024x1024 transparent PNG in assets/icon.png
 TMP_ICON_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_ICON_DIR"' EXIT
 
-BASE_PNG="$TMP_ICON_DIR/icon_1024.png"
-python3 - "$BASE_PNG" <<'PY'
-import math, struct, sys, zlib
-
-out_path = sys.argv[1]
-size = 1024
-buf = bytearray(size * size * 4)
-
-def clamp(v, lo=0.0, hi=1.0):
-    return lo if v < lo else (hi if v > hi else v)
-
-def smoothstep(e0, e1, x):
-    t = clamp((x - e0) / (e1 - e0))
-    return t * t * (3.0 - 2.0 * t)
-
-def sd_round_rect(px, py, cx, cy, hw, hh, r):
-    dx = abs(px - cx) - (hw - r)
-    dy = abs(py - cy) - (hh - r)
-    return math.hypot(max(dx, 0.0), max(dy, 0.0)) + min(max(dx, dy), 0.0) - r
-
-half = size / 2.0
-r_box = half - 100.0
-corner = 185.0
-
-for y in range(size):
-    row_off = y * size * 4
-    for x in range(size):
-        sd = sd_round_rect(x + 0.5, y + 0.5, half, half, r_box, r_box, corner)
-        if sd > 1.5:
-            continue
-        alpha = clamp(0.5 - sd / 1.5)
-
-        ty = (y - 100.0) / (size - 200.0)
-        br = 12.0 + 12.0 * (1.0 - clamp(ty))
-        bg = 15.0 + 16.0 * (1.0 - clamp(ty))
-        bb = 22.0 + 24.0 * (1.0 - clamp(ty))
-
-        # Subtle cool cobalt ambient glow
-        gx = (x - 512.0) / 420.0
-        gy = (y - 440.0) / 420.0
-        glow = max(0.0, 1.0 - math.hypot(gx, gy)) ** 2.0
-        br += 16.0 * glow
-        bg += 46.0 * glow
-        bb += 92.0 * glow
-
-        # Inner 1px specular rim
-        rim = smoothstep(-6.0, -1.5, sd) * (1.0 - smoothstep(-1.5, 0.5, sd))
-        br += 60.0 * rim
-        bg += 74.0 * rim
-        bb += 96.0 * rim
-
-        # Display bezel outline
-        d_frame = abs(sd_round_rect(x + 0.5, y + 0.5, 512.0, 480.0, 260.0, 185.0, 44.0)) - 18.0
-        frame_a = smoothstep(2.0, -2.0, d_frame)
-        if frame_a > 0.0:
-            br = br * (1.0 - frame_a) + 88.0 * frame_a
-            bg = bg * (1.0 - frame_a) + 166.0 * frame_a
-            bb = bb * (1.0 - frame_a) + 255.0 * frame_a
-
-        # Stand pill beneath display
-        d_stand = sd_round_rect(x + 0.5, y + 0.5, 512.0, 725.0, 96.0, 16.0, 14.0)
-        stand_a = smoothstep(2.0, -2.0, d_stand)
-        if stand_a > 0.0:
-            br = br * (1.0 - stand_a) + 148.0 * stand_a
-            bg = bg * (1.0 - stand_a) + 163.0 * stand_a
-            bb = bb * (1.0 - stand_a) + 184.0 * stand_a
-
-        # Glowing remote focus lens center
-        d_dot = math.hypot(x + 0.5 - 512.0, y + 0.5 - 480.0) - 52.0
-        dot_a = smoothstep(2.0, -2.0, d_dot)
-        if dot_a > 0.0:
-            br = br * (1.0 - dot_a) + 52.0 * dot_a
-            bg = bg * (1.0 - dot_a) + 211.0 * dot_a
-            bb = bb * (1.0 - dot_a) + 153.0 * dot_a
-
-        idx = row_off + x * 4
-        buf[idx] = int(clamp(br / 255.0) * 255.0)
-        buf[idx + 1] = int(clamp(bg / 255.0) * 255.0)
-        buf[idx + 2] = int(clamp(bb / 255.0) * 255.0)
-        buf[idx + 3] = int(alpha * 255.0)
-
-def chunk(tag, data):
-    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
-
-raw_rows = bytearray()
-stride = size * 4
-for y in range(size):
-    raw_rows.append(0)
-    raw_rows.extend(buf[y * stride:(y + 1) * stride])
-
-ihdr = struct.pack(">IIBBBBB", size, size, 8, 6, 0, 0, 0)
-png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", zlib.compress(bytes(raw_rows), 6)) + chunk(b"IEND", b"")
-with open(out_path, "wb") as f:
-    f.write(png)
-PY
+BASE_PNG="$ROOT_DIR/assets/icon.png"
+if [[ ! -f "$BASE_PNG" ]]; then
+    echo "Missing master app icon: $BASE_PNG" >&2
+    exit 1
+fi
 
 ICONSET="$TMP_ICON_DIR/Blick.iconset"
 mkdir -p "$ICONSET"

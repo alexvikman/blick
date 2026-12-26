@@ -577,6 +577,7 @@ dependencies = [
  "blick-rfb",
  "blick-vault",
  "dirs",
+ "embed-resource",
  "gpui",
  "gpui_platform",
  "image",

@@ -58,11 +58,9 @@ if ($BuildMsi) {
         New-Item -ItemType Directory -Force -Path $MsiParent | Out-Null
     }
 
-    $IconPath = Join-Path $RootDir "dist\Blick.ico"
-    Write-Host "==> Generating Windows installer icon: $IconPath..."
-    python (Join-Path $RootDir "scripts\generate-ico.py") $IconPath
-    if ($LASTEXITCODE -ne 0) {
-        throw "generate-ico.py failed with exit code $LASTEXITCODE"
+    $IconPath = Join-Path $RootDir "assets\Blick.ico"
+    if (-not (Test-Path $IconPath)) {
+        throw "Missing Windows app icon: $IconPath"
     }
 
     Write-Host "==> Building Windows MSI installer ($MsiVersion): $MsiOut..."
