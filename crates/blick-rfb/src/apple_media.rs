@@ -711,58 +711,109 @@ fn parse_rtp_header(data: &[u8]) -> Result<RtpHeader, SrtpError> {
     })
 }
 
-/// RFC 3711 SRTP receiver (AES-256-CM + HMAC-SHA1-80, monotonic replay protection).
+/// Per-SSRC RFC 3711 64-packet sliding replay window state.
+#[derive(Debug, Clone, Copy)]
+struct ReplayWindow {
+    ssrc: u32,
+    highest_seq: u16,
+    roc: u32,
+    /// Bit 0 = `highest_index`, bit `k` = `highest_index - k` (`1 <= k < 64`).
+    mask: u64,
+}
+
+impl ReplayWindow {
+    #[inline]
+    fn highest_index(&self) -> u64 {
+        (u64::from(self.roc) << 16) | u64::from(self.highest_seq)
+    }
+}
+
+/// RFC 3711 SRTP receiver (AES-256-CM + HMAC-SHA1-80, 64-packet sliding replay window).
 pub struct SrtpReceiver {
     keys: SessionKeys,
-    last: Vec<(u32, u16, u32)>,
+    windows: Vec<ReplayWindow>,
 }
 
 impl SrtpReceiver {
     pub fn new(master: &MasterKey) -> Self {
         Self {
             keys: SessionKeys::derive(master, 0),
-            last: Vec::with_capacity(4),
+            windows: Vec::with_capacity(4),
         }
     }
 
     fn guess_roc(&self, ssrc: u32, seq: u16) -> u32 {
-        let Some(&(_, last_seq, roc)) = self.last.iter().find(|(s, ..)| *s == ssrc) else {
+        let Some(w) = self.windows.iter().find(|w| w.ssrc == ssrc) else {
             return 0;
         };
-        if last_seq < 0x8000 {
-            if seq.wrapping_sub(last_seq) > 0x8000 && seq > last_seq {
-                roc.wrapping_sub(1)
+        // RFC 3711 Appendix A ROC estimation for out-of-order packets around 16-bit wraparound.
+        if w.highest_seq < 0x8000 {
+            if seq.wrapping_sub(w.highest_seq) > 0x8000 && seq > w.highest_seq {
+                w.roc.wrapping_sub(1)
             } else {
-                roc
+                w.roc
             }
-        } else if seq < last_seq.wrapping_sub(0x8000) {
-            roc.wrapping_add(1)
+        } else if w.highest_seq.wrapping_sub(seq) > 0x8000 && seq < w.highest_seq {
+            w.roc.wrapping_add(1)
         } else {
-            roc
+            w.roc
         }
     }
 
     pub fn unprotect(&mut self, data: &mut [u8]) -> Result<RtpHeader, SrtpError> {
         let header = parse_rtp_header(data)?;
         let roc = self.guess_roc(header.ssrc, header.sequence);
+        let index = (u64::from(roc) << 16) | u64::from(header.sequence);
+
+        // Pre-check replay window before doing SHA-1 / AES work on stale/duplicate packets.
+        if let Some(w) = self.windows.iter().find(|w| w.ssrc == header.ssrc) {
+            let hi = w.highest_index();
+            if index <= hi {
+                let delta = hi - index;
+                if delta >= 64 || ((w.mask >> delta) & 1) != 0 {
+                    return Err(SrtpError::Stale);
+                }
+            }
+        }
+
         let end = header.payload.1;
         let expected_tag = self.keys.tag(&[&data[..end], &roc.to_be_bytes()]);
         if !ct_eq(&expected_tag, &data[end..]) {
             return Err(SrtpError::Forged);
         }
-        let index = (u64::from(roc) << 16) | u64::from(header.sequence);
-        if let Some(pos) = self.last.iter().position(|(s, ..)| *s == header.ssrc) {
-            let (_, last_seq, last_roc) = self.last[pos];
-            if index <= ((u64::from(last_roc) << 16) | u64::from(last_seq)) {
-                return Err(SrtpError::Stale);
-            }
-            self.last.remove(pos);
-        } else if self.last.len() >= 4 {
-            self.last.remove(0);
-        }
+
         let iv = self.keys.iv(header.ssrc, index);
         aes_ctr_xor(&self.keys.cipher, iv, &mut data[header.payload.0..end]);
-        self.last.push((header.ssrc, header.sequence, roc));
+
+        // Advance or mark the 64-packet sliding replay window only AFTER authentication succeeds.
+        if let Some(w) = self.windows.iter_mut().find(|w| w.ssrc == header.ssrc) {
+            let hi = w.highest_index();
+            if index > hi {
+                let delta = index - hi;
+                w.mask = if delta >= 64 {
+                    1
+                } else {
+                    (w.mask << delta) | 1
+                };
+                w.highest_seq = header.sequence;
+                w.roc = roc;
+            } else {
+                let delta = hi - index;
+                if delta < 64 {
+                    w.mask |= 1u64 << delta;
+                }
+            }
+        } else {
+            if self.windows.len() >= 4 {
+                self.windows.remove(0);
+            }
+            self.windows.push(ReplayWindow {
+                ssrc: header.ssrc,
+                highest_seq: header.sequence,
+                roc,
+                mask: 1,
+            });
+        }
         Ok(header)
     }
 }
@@ -1055,7 +1106,13 @@ pub enum DepacketizeOutcome {
     Lost,
 }
 
+/// Maximum number of ahead-of-order RTP packets buffered before declaring packet loss.
+const MAX_REORDER_PKTS: usize = 16;
+
 /// Whole-frame and multi-tile RTP video depacketizer supporting RFC 7798 HEVC and RFC 6184 H.264.
+///
+/// Includes a zero-latency in-order fast path and a small reorder buffer (up to 16 packets) so
+/// minor Wi-Fi/VPN UDP packet reordering does not drop frames or trigger 500 ms PLI stalls.
 ///
 /// When `tiles_per_frame > 1`, reassembles multiple tile sub-access-units sharing the same RTP
 /// timestamp (deduplicating repeated parameter sets across tiles) and emits one unified access unit
@@ -1069,6 +1126,7 @@ pub struct VideoDepacketizer {
     cur_ts: Option<u32>,
     unit: Vec<Vec<u8>>,
     fragment: Option<Vec<u8>>,
+    reorder_buf: Vec<(RtpHeader, Vec<u8>)>,
     damaged: bool,
     refresh: bool,
     synced: bool,
@@ -1090,6 +1148,7 @@ impl VideoDepacketizer {
             cur_ts: None,
             unit: Vec::new(),
             fragment: None,
+            reorder_buf: Vec::new(),
             damaged: false,
             refresh: false,
             synced: false,
@@ -1115,6 +1174,7 @@ impl VideoDepacketizer {
             self.cur_ts = None;
             self.unit.clear();
             self.fragment = None;
+            self.reorder_buf.clear();
             self.damaged = false;
             self.refresh = false;
             self.synced = false;
@@ -1133,6 +1193,7 @@ impl VideoDepacketizer {
         self.completed_tiles = 0;
         self.unit.clear();
         self.fragment = None;
+        self.reorder_buf.clear();
         self.damaged = false;
         self.refresh = false;
         self.synced = false;
@@ -1182,22 +1243,94 @@ impl VideoDepacketizer {
             self.reset_stream(header.ssrc);
         }
 
-        let mut lost = false;
         if let Some(expected) = self.next_seq {
             let diff = header.sequence.wrapping_sub(expected);
             if diff >= 0x8000 {
+                // Late duplicate behind `expected`.
                 return DepacketizeOutcome::Pending;
             }
             if diff > 0 {
-                lost = true;
-                self.unit.clear();
-                self.fragment = None;
-                self.completed_tiles = 0;
-                self.damaged = true;
-                self.resumable |= self.synced && self.codec == MediaCodec::Hevc;
-                self.synced = false;
+                let same_ts = self.cur_ts.is_none_or(|ts| ts == header.timestamp);
+                if same_ts
+                    && usize::from(diff) <= MAX_REORDER_PKTS
+                    && self.reorder_buf.len() < MAX_REORDER_PKTS
+                {
+                    if !self
+                        .reorder_buf
+                        .iter()
+                        .any(|(h, _)| h.sequence == header.sequence)
+                    {
+                        self.reorder_buf.push((*header, payload.to_vec()));
+                    }
+                    return DepacketizeOutcome::Pending;
+                }
+                // Gap too large, new timestamp arrived while missing a packet, or reorder buffer full:
+                // declare loss and skip ahead to the earliest available sequence number.
+                return self.flush_after_gap(header, payload);
             }
         }
+
+        // In-order fast path (zero allocation when `reorder_buf` is empty).
+        let mut last_outcome = self.process_in_order(header, payload, false);
+        while !self.reorder_buf.is_empty() {
+            let Some(exp) = self.next_seq else { break };
+            let Some(pos) = self.reorder_buf.iter().position(|(h, _)| h.sequence == exp) else {
+                break;
+            };
+            let (buffered_hdr, buffered_payload) = self.reorder_buf.swap_remove(pos);
+            let out = self.process_in_order(&buffered_hdr, &buffered_payload, false);
+            if !matches!(out, DepacketizeOutcome::Pending) {
+                last_outcome = out;
+            }
+        }
+        last_outcome
+    }
+
+    fn flush_after_gap(&mut self, header: &RtpHeader, payload: &[u8]) -> DepacketizeOutcome {
+        let mut pending = std::mem::take(&mut self.reorder_buf);
+        if !pending.iter().any(|(h, _)| h.sequence == header.sequence) {
+            pending.push((*header, payload.to_vec()));
+        }
+        let base = self.next_seq.unwrap_or(header.sequence);
+        pending.sort_by_key(|(h, _)| h.sequence.wrapping_sub(base));
+
+        self.unit.clear();
+        self.fragment = None;
+        self.completed_tiles = 0;
+        self.damaged = true;
+        self.resumable |= self.synced && self.codec == MediaCodec::Hevc;
+        self.synced = false;
+
+        let mut last_outcome = DepacketizeOutcome::Lost;
+        let mut iter = pending.into_iter();
+        if let Some((first_hdr, first_payload)) = iter.next() {
+            let out = self.process_in_order(&first_hdr, &first_payload, true);
+            if !matches!(out, DepacketizeOutcome::Pending) {
+                last_outcome = out;
+            }
+            for (next_hdr, next_payload) in iter {
+                if let Some(exp) = self.next_seq {
+                    let d = next_hdr.sequence.wrapping_sub(exp);
+                    if d == 0 {
+                        let out = self.process_in_order(&next_hdr, &next_payload, false);
+                        if !matches!(out, DepacketizeOutcome::Pending) {
+                            last_outcome = out;
+                        }
+                    } else if d < 0x8000 && self.reorder_buf.len() < MAX_REORDER_PKTS {
+                        self.reorder_buf.push((next_hdr, next_payload));
+                    }
+                }
+            }
+        }
+        last_outcome
+    }
+
+    fn process_in_order(
+        &mut self,
+        header: &RtpHeader,
+        payload: &[u8],
+        lost: bool,
+    ) -> DepacketizeOutcome {
         self.next_seq = Some(header.sequence.wrapping_add(1));
 
         let mut flushed_prev: Option<DepacketizeOutcome> = None;
@@ -2093,6 +2226,75 @@ mod tests {
                 assert_eq!(nalus, vec![vps, tile0_idr, tile1_idr]);
             }
             other => panic!("expected multi-tile Unit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn srtp_sliding_replay_window_accepts_reordered_packets_and_rejects_duplicates() {
+        let master: MasterKey = [0x99u8; 46];
+        let tx = SrtpSender::new(&master);
+        let mut rx = SrtpReceiver::new(&master);
+
+        let mut p10 = tx.protect(123, false, 10, 1000, 0x5555, 0, b"pkt-10");
+        let mut p12 = tx.protect(123, false, 12, 1000, 0x5555, 0, b"pkt-12");
+        let mut p11 = tx.protect(123, true, 11, 1000, 0x5555, 0, b"pkt-11");
+        let mut p11_dup = p11.clone();
+
+        // Receive 10, then 12 (out of order), then 11 -> all must decrypt cleanly.
+        assert_eq!(rx.unprotect(&mut p10).unwrap().sequence, 10);
+        assert_eq!(rx.unprotect(&mut p12).unwrap().sequence, 12);
+        let h11 = rx.unprotect(&mut p11).unwrap();
+        assert_eq!(h11.sequence, 11);
+        assert_eq!(&p11[h11.payload.0..h11.payload.1], b"pkt-11");
+
+        // Duplicate of 11 must still be rejected as Stale.
+        assert_eq!(rx.unprotect(&mut p11_dup), Err(SrtpError::Stale));
+
+        // Packet >64 behind highest must be rejected as Stale.
+        let mut p80 = tx.protect(123, false, 80, 2000, 0x5555, 0, b"pkt-80");
+        let mut p15 = tx.protect(123, false, 15, 1000, 0x5555, 0, b"pkt-15");
+        assert_eq!(rx.unprotect(&mut p80).unwrap().sequence, 80);
+        assert_eq!(rx.unprotect(&mut p15), Err(SrtpError::Stale));
+    }
+
+    #[test]
+    fn video_depacketizer_recovers_reordered_packets_without_loss() {
+        let mut depkt = VideoDepacketizer::new(MediaCodec::H264);
+        let base = RtpHeader {
+            payload_type: 123,
+            marker: false,
+            sequence: 100,
+            timestamp: 24_000,
+            ssrc: 42,
+            refresh: false,
+            payload: (0, 0),
+        };
+        // Seq 100: SPS; Seq 101: FU-A start of IDR; Seq 102: FU-A end of IDR (marker=true).
+        let h100 = base;
+        let h101 = RtpHeader {
+            sequence: 101,
+            ..base
+        };
+        let h102 = RtpHeader {
+            sequence: 102,
+            marker: true,
+            ..base
+        };
+
+        // Deliver 100, then 102 BEFORE 101 (single-packet UDP reorder).
+        assert_eq!(depkt.push(&h100, &[0x67, 0xaa]), DepacketizeOutcome::Pending);
+        assert_eq!(
+            depkt.push(&h102, &[0x7c, 0x45, 0x33, 0x44]),
+            DepacketizeOutcome::Pending
+        );
+        match depkt.push(&h101, &[0x7c, 0x85, 0x11, 0x22]) {
+            DepacketizeOutcome::Unit {
+                nalus, is_keyframe, ..
+            } => {
+                assert!(is_keyframe);
+                assert_eq!(nalus, vec![vec![0x67, 0xaa], vec![0x65, 0x11, 0x22, 0x33, 0x44]]);
+            }
+            other => panic!("expected recovered reordered Unit, got {other:?}"),
         }
     }
 }

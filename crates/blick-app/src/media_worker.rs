@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 #[cfg(target_os = "windows")]
-use blick_rfb::{FrameDelta, Framebuffer, RfbSession};
-use blick_rfb::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
+use blick_rfb::{FrameDelta, Framebuffer, FramebufferHandle};
+use blick_rfb::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec, TILE_SIZE};
 use blick_vault::VideoCodecPreference;
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
@@ -86,8 +86,8 @@ pub struct MediaDecodeWorker {
 impl MediaDecodeWorker {
     /// Spawn a background decode worker thread.
     ///
-    /// On Windows, `bgra_sink` writes decoded frames directly into the RFB session's
-    /// diffed 256×256 tile framebuffer off the UI thread.
+    /// On Windows, decoded NV12 frames are diffed per 256×256 tile lock-free and converted
+    /// via AVX2 directly into `primary_fb` (and `secondary_fb` when Display #2 window is open).
     #[cfg(target_os = "macos")]
     pub fn spawn(
         initial_muted: bool,
@@ -171,7 +171,7 @@ impl MediaDecodeWorker {
     pub fn spawn(
         initial_muted: bool,
         notify_tx: tokio_mpsc::UnboundedSender<MediaWorkerEvent>,
-        bgra_sink: impl Fn(u32, u32, &[u8]) + Send + 'static,
+        primary_fb: FramebufferHandle,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
         let secondary_gen = Arc::new(AtomicU64::new(0));
@@ -188,12 +188,16 @@ impl MediaDecodeWorker {
             .name("blick-media-dec".to_string())
             .spawn(move || {
                 let mut decoders: [Option<WindowsVideoDecoder>; 2] = [None, None];
-                let mut last_frames: [Option<(u32, u32, Vec<u8>)>; 2] = [None, None];
+                // Per-display NV12 cache (7.8 MB vs 20.7 MB BGRA) drives lock-free tile diffing
+                // and instant repaint when switching Display 1 <-> Display 2.
+                let mut disp_nv12: [Nv12TileDiffCache; 2] =
+                    [Nv12TileDiffCache::new(), Nv12TileDiffCache::new()];
+                let mut primary_synced_disp: Option<u8> = None;
+                let mut secondary_synced = false;
                 let mut audio: Option<WindowsAudioPlayer> = None;
                 let mut audio_init_failed = false;
                 let mut muted = initial_muted;
                 let mut active_display: u8 = 0;
-                let mut bgra_scratch: Vec<u8> = Vec::new();
                 let mut failed = false;
 
                 while let Ok(work) = rx.recv() {
@@ -221,37 +225,59 @@ impl MediaDecodeWorker {
                                     }
                                 }
                             }
-                            if let Some(ref mut dec) = decoders[idx]
-                                && let WindowsDecodeOutcome::Frame(w, h) =
-                                    dec.decode(&frame, &mut bgra_scratch)
-                            {
-                                let mut emitted = false;
-                                if idx as u8 == active_display {
-                                    bgra_sink(w, h, &bgra_scratch);
-                                    emitted = true;
-                                } else {
-                                    // Keep the newest frame for the inactive display so switching
-                                    // Display 1 <-> Display 2 paints immediately even when static.
-                                    let slot = last_frames[idx]
-                                        .get_or_insert_with(|| (w, h, Vec::new()));
-                                    slot.0 = w;
-                                    slot.1 = h;
-                                    slot.2.clear();
-                                    slot.2.extend_from_slice(&bgra_scratch);
-                                }
-                                if idx == 1 && sec_open_bg.load(Ordering::Relaxed) {
-                                    if let Ok(mut fb) = sec_fb_bg.lock() {
-                                        fb.replace_bgra_diff(w, h, &bgra_scratch);
+                            let Some(ref mut dec) = decoders[idx] else {
+                                continue;
+                            };
+                            let is_primary = idx as u8 == active_display;
+                            let want_secondary =
+                                idx == 1 && sec_open_bg.load(Ordering::Relaxed);
+                            let force_primary_full =
+                                is_primary && primary_synced_disp != Some(idx as u8);
+                            let force_sec_full = want_secondary && !secondary_synced;
+
+                            let outcome = dec.decode_with_nv12(
+                                &frame,
+                                &mut disp_nv12[idx],
+                                |cache, diff| {
+                                    let mut emitted = false;
+                                    if is_primary {
+                                        if force_primary_full {
+                                            cache.write_full_to_handle(&primary_fb);
+                                            primary_synced_disp = Some(idx as u8);
+                                            emitted = true;
+                                        } else if diff.any_changed() {
+                                            cache.apply_diff_to_handle(&primary_fb, diff);
+                                            emitted = true;
+                                        }
                                     }
-                                    emitted = true;
-                                }
-                                if emitted {
-                                    let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
-                                        display_index: idx as u8,
-                                        width: w,
-                                        height: h,
-                                    });
-                                }
+                                    if want_secondary
+                                        && let Ok(mut fb) = sec_fb_bg.lock()
+                                    {
+                                        if force_sec_full {
+                                            cache.write_full_to_fb(&mut fb);
+                                            secondary_synced = true;
+                                            emitted = true;
+                                        } else if diff.any_changed() {
+                                            cache.apply_diff_to_fb(&mut fb, diff);
+                                            emitted = true;
+                                        }
+                                    }
+                                    emitted
+                                },
+                            );
+
+                            if let WindowsDecodeOutcome::Frame {
+                                width: w,
+                                height: h,
+                                ..
+                            } = outcome
+                                && (is_primary || want_secondary)
+                            {
+                                let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
+                                    display_index: idx as u8,
+                                    width: w,
+                                    height: h,
+                                });
                             }
                         }
                         MediaWork::Audio(pkt) => {
@@ -277,12 +303,15 @@ impl MediaDecodeWorker {
                             let next = d.min(1);
                             if next != active_display {
                                 active_display = next;
-                                if let Some((w, h, ref buf)) = last_frames[usize::from(next)] {
-                                    bgra_sink(w, h, buf);
+                                primary_synced_disp = None;
+                                let cache = &disp_nv12[usize::from(next)];
+                                if cache.has_frame() {
+                                    cache.write_full_to_handle(&primary_fb);
+                                    primary_synced_disp = Some(next);
                                     let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
                                         display_index: next,
-                                        width: w,
-                                        height: h,
+                                        width: cache.width as u32,
+                                        height: cache.height as u32,
                                     });
                                 }
                             }
@@ -290,8 +319,10 @@ impl MediaDecodeWorker {
                         MediaWork::Reset => {
                             decoders[0] = None;
                             decoders[1] = None;
-                            last_frames[0] = None;
-                            last_frames[1] = None;
+                            disp_nv12[0].invalidate();
+                            disp_nv12[1].invalidate();
+                            primary_synced_disp = None;
+                            secondary_synced = false;
                             audio = None;
                             audio_init_failed = false;
                             failed = false;
@@ -410,12 +441,6 @@ impl Drop for MediaDecodeWorker {
     }
 }
 
-/// Helper to build a cloneable framebuffer sink on Windows.
-#[cfg(target_os = "windows")]
-pub fn windows_fb_sink(session: &RfbSession) -> impl Fn(u32, u32, &[u8]) + Send + 'static {
-    session.bgra_diff_writer()
-}
-
 /// Returns true if this host has a working HEVC (H.265) decoder (VideoToolbox on macOS,
 /// or an installed synchronous Media Foundation HEVC decoder MFT on Windows).
 pub fn host_supports_hevc_decode() -> bool {
@@ -502,6 +527,337 @@ impl Default for Nv12ColorSpace {
     }
 }
 
+const EDGE_TOP: u8 = 1 << 0;
+const EDGE_BOTTOM: u8 = 1 << 1;
+const EDGE_LEFT: u8 = 1 << 2;
+const EDGE_RIGHT: u8 = 1 << 3;
+
+/// Compact diff result produced by [`Nv12TileDiffCache::diff_nv12`] without locking [`Framebuffer`].
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Default)]
+pub struct Nv12TileDiff {
+    pub full_frame: bool,
+    /// `(tile_x, tile_y, changed_edge_mask)` for every 256×256 tile whose NV12 pixels changed.
+    pub dirty_tiles: Vec<(usize, usize, u8)>,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Nv12TileDiff {
+    #[inline]
+    pub fn any_changed(&self) -> bool {
+        self.full_frame || !self.dirty_tiles.is_empty()
+    }
+}
+
+/// Lock-free per-display NV12 frame cache that detects changed 256×256 tiles on the compact
+/// 12-bpp NV12 planes (7.8 MB for 2880×1800 vs 20.7 MB BGRA) and converts ONLY dirty tiles
+/// via AVX2 directly into [`Framebuffer::pixels`], eliminating the intermediate BGRA scratch
+/// buffer and full-screen BGRA diff pass.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+pub struct Nv12TileDiffCache {
+    pub width: usize,
+    pub height: usize,
+    color: Nv12ColorSpace,
+    y: Vec<u8>,
+    uv: Vec<u8>,
+    scratch_diff: Nv12TileDiff,
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+impl Nv12TileDiffCache {
+    pub fn new() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            color: Nv12ColorSpace::default(),
+            y: Vec::new(),
+            uv: Vec::new(),
+            scratch_diff: Nv12TileDiff::default(),
+        }
+    }
+
+    pub fn has_frame(&self) -> bool {
+        self.width >= 2 && self.height >= 2 && !self.y.is_empty()
+    }
+
+    pub fn invalidate(&mut self) {
+        self.width = 0;
+        self.height = 0;
+    }
+
+    pub fn last_diff(&self) -> &Nv12TileDiff {
+        &self.scratch_diff
+    }
+
+    /// Compare incoming NV12 planes against the cached previous frame per 256×256 tile,
+    /// updating the cache for changed tiles and returning the list of dirty tile coordinates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn diff_nv12(
+        &mut self,
+        y_plane: &[u8],
+        y_stride: usize,
+        uv_plane: &[u8],
+        uv_stride: usize,
+        width: usize,
+        height: usize,
+        color: Nv12ColorSpace,
+    ) -> &Nv12TileDiff {
+        let even_w = width & !1;
+        let even_h = height & !1;
+        self.scratch_diff.dirty_tiles.clear();
+        self.scratch_diff.full_frame = false;
+
+        if even_w < 2 || even_h < 2 {
+            return &self.scratch_diff;
+        }
+
+        let need_full = self.width != even_w || self.height != even_h || self.color != color;
+        if need_full {
+            self.width = even_w;
+            self.height = even_h;
+            self.color = color;
+            self.y.resize(even_w * even_h, 0);
+            self.uv.resize(even_w * (even_h / 2), 0);
+            if y_stride == even_w {
+                self.y.copy_from_slice(&y_plane[..even_w * even_h]);
+            } else {
+                for row in 0..even_h {
+                    self.y[row * even_w..(row + 1) * even_w]
+                        .copy_from_slice(&y_plane[row * y_stride..row * y_stride + even_w]);
+                }
+            }
+            if uv_stride == even_w {
+                self.uv.copy_from_slice(&uv_plane[..even_w * (even_h / 2)]);
+            } else {
+                for row in 0..(even_h / 2) {
+                    self.uv[row * even_w..(row + 1) * even_w]
+                        .copy_from_slice(&uv_plane[row * uv_stride..row * uv_stride + even_w]);
+                }
+            }
+            self.scratch_diff.full_frame = true;
+            return &self.scratch_diff;
+        }
+
+        let tile_sz = TILE_SIZE as usize;
+        let tiles_x = even_w.div_ceil(tile_sz);
+        let tiles_y = even_h.div_ceil(tile_sz);
+        let tight_strides = y_stride == even_w && uv_stride == even_w;
+
+        for ty in 0..tiles_y {
+            let py0 = ty * tile_sz;
+            let th = (even_h - py0).min(tile_sz);
+            let uv_py0 = py0 >> 1;
+            let uv_th = th >> 1;
+
+            // Fast contiguous band check: skip all tiles in this 256-px strip in one SIMD memcmp.
+            if tight_strides
+                && y_plane[py0 * even_w..(py0 + th) * even_w]
+                    == self.y[py0 * even_w..(py0 + th) * even_w]
+                && uv_plane[uv_py0 * even_w..(uv_py0 + uv_th) * even_w]
+                    == self.uv[uv_py0 * even_w..(uv_py0 + uv_th) * even_w]
+            {
+                continue;
+            }
+
+            for tx in 0..tiles_x {
+                let px0 = tx * tile_sz;
+                let tw = (even_w - px0).min(tile_sz);
+                let mut changed = false;
+                let mut edges = 0u8;
+
+                for r in 0..th {
+                    let sy = py0 + r;
+                    let src_row = &y_plane[sy * y_stride + px0..sy * y_stride + px0 + tw];
+                    let dst_row = &mut self.y[sy * even_w + px0..sy * even_w + px0 + tw];
+                    if dst_row != src_row {
+                        changed = true;
+                        if r == 0 {
+                            edges |= EDGE_TOP;
+                        }
+                        if r + 1 == th {
+                            edges |= EDGE_BOTTOM;
+                        }
+                        if dst_row[0] != src_row[0] {
+                            edges |= EDGE_LEFT;
+                        }
+                        if dst_row[tw - 1] != src_row[tw - 1] {
+                            edges |= EDGE_RIGHT;
+                        }
+                        dst_row.copy_from_slice(src_row);
+                    }
+                }
+
+                for ur in 0..uv_th {
+                    let suy = uv_py0 + ur;
+                    let src_uv = &uv_plane[suy * uv_stride + px0..suy * uv_stride + px0 + tw];
+                    let dst_uv = &mut self.uv[suy * even_w + px0..suy * even_w + px0 + tw];
+                    if dst_uv != src_uv {
+                        changed = true;
+                        if ur == 0 {
+                            edges |= EDGE_TOP;
+                        }
+                        if ur + 1 == uv_th {
+                            edges |= EDGE_BOTTOM;
+                        }
+                        if dst_uv[0..2] != src_uv[0..2] {
+                            edges |= EDGE_LEFT;
+                        }
+                        if dst_uv[tw - 2..tw] != src_uv[tw - 2..tw] {
+                            edges |= EDGE_RIGHT;
+                        }
+                        dst_uv.copy_from_slice(src_uv);
+                    }
+                }
+
+                if changed {
+                    self.scratch_diff.dirty_tiles.push((tx, ty, edges));
+                }
+            }
+        }
+
+        &self.scratch_diff
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_tiles_into_slice(
+        &self,
+        pixels: &mut [u8],
+        fb_w: u32,
+        fb_h: u32,
+        dirty_tiles: &mut [bool],
+        tiles_x: u32,
+        tiles_y: u32,
+        fb_resized: bool,
+        diff: Option<&Nv12TileDiff>,
+    ) -> bool {
+        let w = self.width;
+        let h = self.height;
+        if w < 2 || h < 2 || fb_w as usize != w || fb_h as usize != h {
+            return false;
+        }
+        let dst_stride = w * 4;
+        let full = fb_resized || diff.is_none_or(|d| d.full_frame);
+        if full {
+            nv12_to_bgra_subrect(
+                &self.y,
+                w,
+                &self.uv,
+                w,
+                0,
+                0,
+                w,
+                h,
+                self.color,
+                pixels,
+                dst_stride,
+            );
+            dirty_tiles.fill(true);
+            return true;
+        }
+
+        let Some(diff) = diff else {
+            return false;
+        };
+        if diff.dirty_tiles.is_empty() {
+            return false;
+        }
+        let tile_sz = TILE_SIZE as usize;
+        let tx_count = tiles_x as usize;
+        let ty_count = tiles_y as usize;
+        for &(tx, ty, edges) in &diff.dirty_tiles {
+            let px0 = tx * tile_sz;
+            let py0 = ty * tile_sz;
+            let tw = (w - px0).min(tile_sz);
+            let th = (h - py0).min(tile_sz);
+            nv12_to_bgra_subrect(
+                &self.y,
+                w,
+                &self.uv,
+                w,
+                px0,
+                py0,
+                tw,
+                th,
+                self.color,
+                pixels,
+                dst_stride,
+            );
+            dirty_tiles[ty * tx_count + tx] = true;
+            if (edges & EDGE_TOP) != 0 && ty > 0 {
+                dirty_tiles[(ty - 1) * tx_count + tx] = true;
+            }
+            if (edges & EDGE_BOTTOM) != 0 && ty + 1 < ty_count {
+                dirty_tiles[(ty + 1) * tx_count + tx] = true;
+            }
+            if (edges & EDGE_LEFT) != 0 && tx > 0 {
+                dirty_tiles[ty * tx_count + (tx - 1)] = true;
+            }
+            if (edges & EDGE_RIGHT) != 0 && tx + 1 < tx_count {
+                dirty_tiles[ty * tx_count + (tx + 1)] = true;
+            }
+        }
+        true
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn apply_diff_to_handle(&self, handle: &FramebufferHandle, diff: &Nv12TileDiff) -> bool {
+        if !self.has_frame() || !diff.any_changed() {
+            return false;
+        }
+        handle.update_bgra_tiles(
+            self.width as u32,
+            self.height as u32,
+            |pixels, fw, fh, dirty, tx, ty, resized| {
+                self.write_tiles_into_slice(pixels, fw, fh, dirty, tx, ty, resized, Some(diff))
+            },
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn write_full_to_handle(&self, handle: &FramebufferHandle) -> bool {
+        if !self.has_frame() {
+            return false;
+        }
+        handle.update_bgra_tiles(
+            self.width as u32,
+            self.height as u32,
+            |pixels, fw, fh, dirty, tx, ty, resized| {
+                self.write_tiles_into_slice(pixels, fw, fh, dirty, tx, ty, resized, None)
+            },
+        )
+    }
+
+    pub fn apply_diff_to_fb(
+        &self,
+        fb: &mut blick_rfb::Framebuffer,
+        diff: &Nv12TileDiff,
+    ) -> bool {
+        if !self.has_frame() || !diff.any_changed() {
+            return false;
+        }
+        fb.update_bgra_tiles(
+            self.width as u32,
+            self.height as u32,
+            |pixels, fw, fh, dirty, tx, ty, resized| {
+                self.write_tiles_into_slice(pixels, fw, fh, dirty, tx, ty, resized, Some(diff))
+            },
+        )
+    }
+
+    pub fn write_full_to_fb(&self, fb: &mut blick_rfb::Framebuffer) -> bool {
+        if !self.has_frame() {
+            return false;
+        }
+        fb.update_bgra_tiles(
+            self.width as u32,
+            self.height as u32,
+            |pixels, fw, fh, dirty, tx, ty, resized| {
+                self.write_tiles_into_slice(pixels, fw, fh, dirty, tx, ty, resized, None)
+            },
+        )
+    }
+}
+
 #[inline]
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn nv12_color_coeffs(color: Nv12ColorSpace) -> (i32, i32, i32, i32, i32, i32) {
@@ -526,8 +882,7 @@ fn nv12_color_coeffs(color: Nv12ColorSpace) -> (i32, i32, i32, i32, i32, i32) {
 /// Supports both full-range (`0..255`) and limited-range (`16..235`) in BT.709 and BT.601,
 /// uses runtime-dispatched AVX2 SIMD on x86_64 (bit-for-bit identical to scalar), and converts
 /// only `width × height` visible pixels (cropping any macroblock-padded rows below `height`).
-#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
-#[allow(clippy::too_many_arguments)]
+#[allow(dead_code, clippy::too_many_arguments)]
 pub fn nv12_to_bgra(
     y_plane: &[u8],
     y_stride: usize,
@@ -539,40 +894,82 @@ pub fn nv12_to_bgra(
     out: &mut Vec<u8>,
 ) {
     out.resize(width * height * 4, 255);
-    #[cfg(target_arch = "x86_64")]
-    if is_x86_feature_detected!("avx2") {
-        unsafe {
-            nv12_to_bgra_avx2(y_plane, y_stride, uv_plane, uv_stride, width, height, color, out);
-        }
-        return;
-    }
-    nv12_to_bgra_scalar(y_plane, y_stride, uv_plane, uv_stride, width, height, color, out);
+    nv12_to_bgra_subrect(
+        y_plane,
+        y_stride,
+        uv_plane,
+        uv_stride,
+        0,
+        0,
+        width,
+        height,
+        color,
+        out,
+        width * 4,
+    );
 }
 
+/// Convert an even-aligned sub-rectangle `(x0, y0, rect_w, rect_h)` of NV12 planes directly
+/// into a strided BGRA8888 framebuffer slice (`dst_stride` bytes per row).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
-fn nv12_to_bgra_scalar(
+pub fn nv12_to_bgra_subrect(
     y_plane: &[u8],
     y_stride: usize,
     uv_plane: &[u8],
     uv_stride: usize,
-    width: usize,
-    height: usize,
+    x0: usize,
+    y0: usize,
+    rect_w: usize,
+    rect_h: usize,
     color: Nv12ColorSpace,
-    out: &mut [u8],
+    dst: &mut [u8],
+    dst_stride: usize,
 ) {
-    let even_w = width & !1;
-    let even_h = height & !1;
-    let dst_row_bytes = width * 4;
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe {
+            nv12_to_bgra_subrect_avx2(
+                y_plane, y_stride, uv_plane, uv_stride, x0, y0, rect_w, rect_h, color, dst,
+                dst_stride,
+            );
+        }
+        return;
+    }
+    nv12_to_bgra_subrect_scalar(
+        y_plane, y_stride, uv_plane, uv_stride, x0, y0, rect_w, rect_h, color, dst, dst_stride,
+    );
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn nv12_to_bgra_subrect_scalar(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    x0: usize,
+    y0: usize,
+    rect_w: usize,
+    rect_h: usize,
+    color: Nv12ColorSpace,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    let even_w = rect_w & !1;
+    let even_h = rect_h & !1;
     let (y_off, y_mul, r_cr, g_cb, g_cr, b_cb) = nv12_color_coeffs(color);
 
-    let mut row = 0usize;
-    while row < even_h {
-        let y_row0 = &y_plane[row * y_stride..row * y_stride + width];
-        let y_row1 = &y_plane[(row + 1) * y_stride..(row + 1) * y_stride + width];
-        let uv_row = &uv_plane[(row >> 1) * uv_stride..(row >> 1) * uv_stride + even_w];
-        let (dst0, dst1) =
-            out[row * dst_row_bytes..(row + 2) * dst_row_bytes].split_at_mut(dst_row_bytes);
+    let mut r = 0usize;
+    while r < even_h {
+        let sy = y0 + r;
+        let y_row0 = &y_plane[sy * y_stride + x0..sy * y_stride + x0 + even_w];
+        let y_row1 = &y_plane[(sy + 1) * y_stride + x0..(sy + 1) * y_stride + x0 + even_w];
+        let uv_row = &uv_plane[(sy >> 1) * uv_stride + x0..(sy >> 1) * uv_stride + x0 + even_w];
+        let (row0_full, row1_full) =
+            dst[sy * dst_stride..(sy + 2) * dst_stride].split_at_mut(dst_stride);
+        let dst0 = &mut row0_full[x0 * 4..(x0 + even_w) * 4];
+        let dst1 = &mut row1_full[x0 * 4..(x0 + even_w) * 4];
 
         let mut col = 0usize;
         while col < even_w {
@@ -612,29 +1009,31 @@ fn nv12_to_bgra_scalar(
 
             col += 2;
         }
-        row += 2;
+        r += 2;
     }
 }
 
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx2")]
 #[allow(clippy::too_many_arguments)]
-unsafe fn nv12_to_bgra_avx2(
+unsafe fn nv12_to_bgra_subrect_avx2(
     y_plane: &[u8],
     y_stride: usize,
     uv_plane: &[u8],
     uv_stride: usize,
-    width: usize,
-    height: usize,
+    x0: usize,
+    y0: usize,
+    rect_w: usize,
+    rect_h: usize,
     color: Nv12ColorSpace,
-    out: &mut [u8],
+    dst: &mut [u8],
+    dst_stride: usize,
 ) {
     use std::arch::x86_64::*;
 
-    let even_w = width & !1;
-    let even_h = height & !1;
+    let even_w = rect_w & !1;
+    let even_h = rect_h & !1;
     let simd_w = even_w & !7;
-    let dst_row_bytes = width * 4;
     let (y_off, y_mul, r_cr, g_cb, g_cr, b_cb) = nv12_color_coeffs(color);
 
     let v_zero = _mm256_setzero_si256();
@@ -651,13 +1050,16 @@ unsafe fn nv12_to_bgra_avx2(
     let cb_shuf = _mm_setr_epi8(0, 0, 2, 2, 4, 4, 6, 6, -1, -1, -1, -1, -1, -1, -1, -1);
     let cr_shuf = _mm_setr_epi8(1, 1, 3, 3, 5, 5, 7, 7, -1, -1, -1, -1, -1, -1, -1, -1);
 
-    let mut row = 0usize;
-    while row < even_h {
-        let y_row0 = &y_plane[row * y_stride..row * y_stride + width];
-        let y_row1 = &y_plane[(row + 1) * y_stride..(row + 1) * y_stride + width];
-        let uv_row = &uv_plane[(row >> 1) * uv_stride..(row >> 1) * uv_stride + even_w];
-        let (dst0, dst1) =
-            out[row * dst_row_bytes..(row + 2) * dst_row_bytes].split_at_mut(dst_row_bytes);
+    let mut r = 0usize;
+    while r < even_h {
+        let sy = y0 + r;
+        let y_row0 = &y_plane[sy * y_stride + x0..sy * y_stride + x0 + even_w];
+        let y_row1 = &y_plane[(sy + 1) * y_stride + x0..(sy + 1) * y_stride + x0 + even_w];
+        let uv_row = &uv_plane[(sy >> 1) * uv_stride + x0..(sy >> 1) * uv_stride + x0 + even_w];
+        let (row0_full, row1_full) =
+            dst[sy * dst_stride..(sy + 2) * dst_stride].split_at_mut(dst_stride);
+        let dst0 = &mut row0_full[x0 * 4..(x0 + even_w) * 4];
+        let dst1 = &mut row1_full[x0 * 4..(x0 + even_w) * 4];
 
         let y0_ptr = y_row0.as_ptr();
         let y1_ptr = y_row1.as_ptr();
@@ -744,7 +1146,7 @@ unsafe fn nv12_to_bgra_avx2(
 
             col += 2;
         }
-        row += 2;
+        r += 2;
     }
 }
 
@@ -875,18 +1277,74 @@ mod tests {
                 nv12_to_bgra(&y_plane, stride, &uv_plane, stride, width, height, cs, &mut simd_out);
 
                 let mut scalar_out = vec![255u8; width * height * 4];
-                nv12_to_bgra_scalar(
+                nv12_to_bgra_subrect_scalar(
                     &y_plane,
                     stride,
                     &uv_plane,
                     stride,
+                    0,
+                    0,
                     width,
                     height,
                     cs,
                     &mut scalar_out,
+                    width * 4,
                 );
                 assert_eq!(simd_out, scalar_out, "mismatch for {cs:?}");
             }
         }
+    }
+
+    #[test]
+    fn nv12_tile_diff_updates_only_changed_tiles_and_matches_full_conversion() {
+        // 512x512 = 2x2 grid of 256x256 tiles.
+        let w = 512usize;
+        let h = 512usize;
+        let cs = Nv12ColorSpace::default();
+        let mut y = vec![64u8; w * h];
+        let mut uv = vec![128u8; w * (h / 2)];
+        let mut cache = Nv12TileDiffCache::new();
+        let mut fb = blick_rfb::Framebuffer::new(1, 1);
+
+        // 1. Initial full frame marks all 4 tiles dirty.
+        cache.diff_nv12(&y, w, &uv, w, w, h, cs);
+        assert!(cache.last_diff().full_frame);
+        assert!(cache.apply_diff_to_fb(&mut fb, cache.last_diff()));
+        let delta0 = fb.pull_delta();
+        assert_eq!(delta0.dirty_tiles.len(), 4);
+
+        // 2. Identical frame reports zero changes and does not bump generation.
+        let gen_before = fb.generation();
+        cache.diff_nv12(&y, w, &uv, w, w, h, cs);
+        assert!(!cache.last_diff().any_changed());
+        assert!(!cache.apply_diff_to_fb(&mut fb, cache.last_diff()));
+        assert_eq!(fb.generation(), gen_before);
+
+        // 3. Modify interior pixel in tile (1, 1) at (300, 300) -> ONLY tile (1, 1) dirty.
+        y[300 * w + 300] = 240;
+        cache.diff_nv12(&y, w, &uv, w, w, h, cs);
+        assert_eq!(cache.last_diff().dirty_tiles.len(), 1);
+        assert_eq!(cache.last_diff().dirty_tiles[0].0, 1);
+        assert_eq!(cache.last_diff().dirty_tiles[0].1, 1);
+        assert_eq!(cache.last_diff().dirty_tiles[0].2, 0);
+        assert!(cache.apply_diff_to_fb(&mut fb, cache.last_diff()));
+        let delta2 = fb.pull_delta();
+        assert_eq!(delta2.dirty_tiles.len(), 1);
+        assert_eq!((delta2.dirty_tiles[0].tile_x, delta2.dirty_tiles[0].tile_y), (1, 1));
+
+        // 4. Modify left border of tile (1, 0) at (256, 10) -> dirties (1, 0) AND neighbor (0, 0).
+        y[10 * w + 256] = 200;
+        uv[(10 / 2) * w + 256] = 160;
+        cache.diff_nv12(&y, w, &uv, w, w, h, cs);
+        assert_eq!(cache.last_diff().dirty_tiles.len(), 1);
+        assert_ne!(cache.last_diff().dirty_tiles[0].2 & EDGE_LEFT, 0);
+        assert!(cache.apply_diff_to_fb(&mut fb, cache.last_diff()));
+        let delta3 = fb.pull_delta();
+        assert_eq!(delta3.dirty_tiles.len(), 2);
+
+        // 5. Pixel-for-pixel equality with full-frame reference conversion.
+        let mut ref_bgra = Vec::new();
+        nv12_to_bgra(&y, w, &uv, w, w, h, cs, &mut ref_bgra);
+        assert_eq!(fb.pixels(), ref_bgra.as_slice());
     }
 }

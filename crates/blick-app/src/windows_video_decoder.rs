@@ -5,6 +5,7 @@
 #![allow(unsafe_code)]
 
 use std::mem::ManuallyDrop;
+use std::time::Instant;
 
 use blick_rfb::{EncodedVideoFrame, MediaCodec};
 use tracing::{debug, info, warn};
@@ -16,11 +17,12 @@ use windows::Win32::Media::MediaFoundation::{
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
     MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
     MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_COMMAND_FLUSH,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
@@ -28,7 +30,9 @@ use windows::Win32::System::Com::{
 };
 use windows::core::GUID;
 
-use crate::media_worker::{Nv12ColorSpace, build_annex_b_access_unit, nv12_to_bgra};
+use crate::media_worker::{
+    Nv12ColorSpace, Nv12TileDiff, Nv12TileDiffCache, build_annex_b_access_unit,
+};
 
 /// Built-in Windows Microsoft H.264 Video Decoder MFT (`{62CE7E72-4C71-4D20-B15D-452831A87D9D}`).
 const CLSID_CMS_H264_DECODER_MFT: GUID =
@@ -37,8 +41,14 @@ const CLSID_CMS_H264_DECODER_MFT: GUID =
 /// Result of submitting one encoded access unit to [`WindowsVideoDecoder::decode`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WindowsDecodeOutcome {
-    /// A decoded BGRA8888 frame of `(width, height)` was written to `bgra_out`.
-    Frame(u32, u32),
+    /// A decoded BGRA8888 frame of `(width, height)` was written to `bgra_out`, with
+    /// sub-stage timings in microseconds for Media Foundation decode vs NV12->BGRA conversion.
+    Frame {
+        width: u32,
+        height: u32,
+        mft_us: u64,
+        nv12_us: u64,
+    },
     /// The MFT accepted the input and needs more input before producing an output frame
     /// (normal DPB/pipeline warmup or parameter-set-only unit; not an error).
     NeedMoreInput,
@@ -202,6 +212,8 @@ pub struct WindowsVideoDecoder {
     reusable_out_sample: Option<IMFSample>,
     reusable_out_cap: u32,
     _guard: MfComGuard,
+    /// Last requested stream dimensions from `EncodedVideoFrame` (used to flush MFT on resize).
+    stream_dims: (u32, u32),
     /// Coded (macroblock-padded) NV12 buffer width & height from `MF_MT_FRAME_SIZE` (determines UV plane offset).
     coded_width: u32,
     coded_height: u32,
@@ -267,6 +279,7 @@ impl WindowsVideoDecoder {
                 reusable_out_sample: None,
                 reusable_out_cap: 0,
                 _guard: guard,
+                stream_dims: (w, h),
                 coded_width: w,
                 coded_height: h,
                 display_aperture: None,
@@ -454,12 +467,18 @@ impl WindowsVideoDecoder {
         }
     }
 
-    /// Decode an H.264 or HEVC access unit and write BGRA8888 pixels into `bgra_out`.
-    pub fn decode(
+    /// Decode an H.264 or HEVC access unit, diff the decoded NV12 planes per 256×256 tile
+    /// against `nv12_cache` lock-free, and invoke `on_diff(nv12_cache, diff)` to convert ONLY
+    /// changed tiles directly into target framebuffer(s) without an intermediate BGRA buffer.
+    pub fn decode_with_nv12<F>(
         &mut self,
         frame: &EncodedVideoFrame,
-        bgra_out: &mut Vec<u8>,
-    ) -> WindowsDecodeOutcome {
+        nv12_cache: &mut Nv12TileDiffCache,
+        on_diff: F,
+    ) -> WindowsDecodeOutcome
+    where
+        F: FnOnce(&Nv12TileDiffCache, &Nv12TileDiff) -> bool,
+    {
         if frame.codec != self.codec || frame.nalus.is_empty() {
             return WindowsDecodeOutcome::Error;
         }
@@ -470,6 +489,25 @@ impl WindowsVideoDecoder {
         }
 
         unsafe {
+            let t_mft = Instant::now();
+            // Flush stale DPB frames immediately when the remote virtual display resizes so
+            // Media Foundation renegotiates on the very first new-resolution keyframe.
+            if frame.width > 0
+                && frame.height > 0
+                && (frame.width, frame.height) != self.stream_dims
+            {
+                debug!(
+                    codec = ?self.codec,
+                    from = ?self.stream_dims,
+                    to = ?(frame.width, frame.height),
+                    "Flushing Media Foundation decoder on stream resolution change"
+                );
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                self.stream_dims = (frame.width, frame.height);
+            }
+
             let Some(in_sample) = self.prepare_input_sample(self.annex_b.len()) else {
                 return WindowsDecodeOutcome::Error;
             };
@@ -542,6 +580,7 @@ impl WindowsVideoDecoder {
                 }
             }
 
+            let mft_us = t_mft.elapsed().as_micros() as u64;
             let Some(sample) = latest_sample else {
                 return if saw_error {
                     WindowsDecodeOutcome::Error
@@ -550,6 +589,7 @@ impl WindowsVideoDecoder {
                 };
             };
 
+            let t_nv12 = Instant::now();
             let mut decoded: Option<(u32, u32)> = None;
             if let Ok(buf) = sample.ConvertToContiguousBuffer() {
                 let mut data_ptr: *mut u8 = std::ptr::null_mut();
@@ -585,7 +625,7 @@ impl WindowsVideoDecoder {
                         && y_start + (out_h - 1) * stride + out_w <= y_bytes
                         && uv_start + ((out_h / 2) - 1) * stride + out_w <= uv_bytes
                     {
-                        nv12_to_bgra(
+                        let _ = nv12_cache.diff_nv12(
                             &slice[y_start..y_bytes],
                             stride,
                             &slice[y_bytes + uv_start..y_bytes + uv_bytes],
@@ -593,7 +633,6 @@ impl WindowsVideoDecoder {
                             out_w,
                             out_h,
                             self.color_space,
-                            bgra_out,
                         );
                         decoded = Some((out_w as u32, out_h as u32));
                     }
@@ -605,9 +644,20 @@ impl WindowsVideoDecoder {
                 self.reusable_out_sample = Some(sample);
             }
 
-            match decoded {
-                Some((w, h)) => WindowsDecodeOutcome::Frame(w, h),
-                None => WindowsDecodeOutcome::Error,
+            if let Some((width, height)) = decoded {
+                // Invoke callback after unlocking the MFT sample buffer so MFT buffer lock
+                // duration is minimized and `nv12_cache` is immutable for direct tile conversion.
+                let diff_ref = nv12_cache.last_diff();
+                let _ = on_diff(nv12_cache, diff_ref);
+                let nv12_us = t_nv12.elapsed().as_micros() as u64;
+                WindowsDecodeOutcome::Frame {
+                    width,
+                    height,
+                    mft_us,
+                    nv12_us,
+                }
+            } else {
+                WindowsDecodeOutcome::Error
             }
         }
     }

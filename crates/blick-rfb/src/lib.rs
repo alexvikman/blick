@@ -386,6 +386,25 @@ pub enum RfbEvent {
     Disconnected,
 }
 
+/// Cloneable handle for updating a session's [`Framebuffer`] directly from background
+/// hardware video decode threads without exposing internal mutex types.
+#[derive(Clone)]
+pub struct FramebufferHandle {
+    fb: Arc<Mutex<Framebuffer>>,
+}
+
+impl FramebufferHandle {
+    /// Ensure the framebuffer is `(width, height)` and invoke `f` to write dirty BGRA tiles in place.
+    pub fn update_bgra_tiles(
+        &self,
+        width: u32,
+        height: u32,
+        f: impl FnOnce(&mut [u8], u32, u32, &mut [bool], u32, u32, bool) -> bool,
+    ) -> bool {
+        self.fb.lock().update_bgra_tiles(width, height, f)
+    }
+}
+
 /// Handle to a running background RFB session.
 pub struct RfbSession {
     fb: Arc<Mutex<Framebuffer>>,
@@ -531,6 +550,23 @@ impl RfbSession {
     /// 256x256 tiles dirty for minimal GPU uploads.
     pub fn replace_bgra_diff(&self, width: u32, height: u32, bgra: &[u8]) {
         self.fb.lock().replace_bgra_diff(width, height, bgra);
+    }
+
+    /// Directly update changed BGRA tiles inside the framebuffer in place.
+    pub fn update_bgra_tiles(
+        &self,
+        width: u32,
+        height: u32,
+        f: impl FnOnce(&mut [u8], u32, u32, &mut [bool], u32, u32, bool) -> bool,
+    ) -> bool {
+        self.fb.lock().update_bgra_tiles(width, height, f)
+    }
+
+    /// Return a cloneable [`FramebufferHandle`] for zero-copy background tile writers.
+    pub fn framebuffer_handle(&self) -> FramebufferHandle {
+        FramebufferHandle {
+            fb: Arc::clone(&self.fb),
+        }
     }
 
     /// Return a `Send + 'static` closure that writes full-frame BGRA images directly into this

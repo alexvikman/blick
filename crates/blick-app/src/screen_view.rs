@@ -816,11 +816,7 @@ impl ScreenView {
             let Some(ref session) = self.session else {
                 return;
             };
-            MediaDecodeWorker::spawn(
-                self.audio_muted,
-                tx,
-                crate::media_worker::windows_fb_sink(session),
-            )
+            MediaDecodeWorker::spawn(self.audio_muted, tx, session.framebuffer_handle())
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let worker = MediaDecodeWorker::spawn(self.audio_muted, tx);

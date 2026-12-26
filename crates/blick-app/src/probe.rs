@@ -21,6 +21,8 @@ use crate::macos_surface::MetalSurface;
 #[cfg(target_os = "macos")]
 use crate::macos_video_decoder::MacVideoDecoder;
 #[cfg(target_os = "windows")]
+use crate::media_worker::Nv12TileDiffCache;
+#[cfg(target_os = "windows")]
 use crate::windows_video_decoder::{WindowsDecodeOutcome, WindowsVideoDecoder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -77,6 +79,16 @@ struct PhaseReport {
     hp_hw_decode_p50_us: u64,
     hp_hw_decode_p95_us: u64,
     hp_hw_decode_max_us: u64,
+    hp_mft_p50_us: u64,
+    hp_mft_p95_us: u64,
+    hp_nv12_p50_us: u64,
+    hp_nv12_p95_us: u64,
+    hp_diff_p50_us: u64,
+    hp_diff_p95_us: u64,
+    hp_pull_p50_us: u64,
+    hp_pull_p95_us: u64,
+    hp_dirty_tiles_p50: u64,
+    hp_dirty_tiles_p95: u64,
     hp_audio_packets: u64,
     hp_fallback: Option<String>,
     clipboard_png_sent: bool,
@@ -228,7 +240,9 @@ async fn run_phase(
     #[cfg(target_os = "windows")]
     let mut mf_decoder_failed = false;
     #[cfg(target_os = "windows")]
-    let mut bgra_scratch: Vec<u8> = Vec::new();
+    let mut nv12_cache = Nv12TileDiffCache::new();
+    #[cfg(target_os = "windows")]
+    let fb_handle = session.framebuffer_handle();
 
     let mut apple_889 = false;
     let mut encrypted = false;
@@ -258,6 +272,11 @@ async fn run_phase(
     let mut hp_hw_decoded = 0u64;
     let mut hp_hw_failed = 0u64;
     let mut hp_hw_decode_us: Vec<u64> = Vec::new();
+    let mut hp_mft_us: Vec<u64> = Vec::new();
+    let mut hp_nv12_us: Vec<u64> = Vec::new();
+    let mut hp_diff_us: Vec<u64> = Vec::new();
+    let mut hp_pull_us: Vec<u64> = Vec::new();
+    let mut hp_dirty_tiles: Vec<u64> = Vec::new();
     let mut hp_audio_packets = 0u64;
     let mut hp_audio_decoded = 0u64;
     let mut hp_audio_decoder = AacEldDecoder::new().ok();
@@ -525,9 +544,36 @@ async fn run_phase(
                             }
                         }
                         if let Some(ref mut dec) = mf_decoder {
-                            match dec.decode(&frame, &mut bgra_scratch) {
-                                WindowsDecodeOutcome::Frame(w, h) => {
-                                    session.replace_bgra_diff(w, h, &bgra_scratch);
+                            let mut apply_us = 0u64;
+                            match dec.decode_with_nv12(&frame, &mut nv12_cache, |cache, diff| {
+                                let t_apply = Instant::now();
+                                let changed = cache.apply_diff_to_handle(&fb_handle, diff);
+                                apply_us = t_apply.elapsed().as_micros() as u64;
+                                changed
+                            }) {
+                                WindowsDecodeOutcome::Frame {
+                                    width: w,
+                                    height: h,
+                                    mft_us,
+                                    nv12_us,
+                                } => {
+                                    hp_mft_us.push(mft_us);
+                                    // `nv12_us` covers NV12 tile diff + direct AVX2 tile write;
+                                    // `apply_us` isolates the Framebuffer mutex-locked BGRA tile write.
+                                    hp_nv12_us.push(nv12_us.saturating_sub(apply_us));
+                                    hp_diff_us.push(apply_us);
+                                    let t_pull = Instant::now();
+                                    let delta = session.pull_delta();
+                                    hp_pull_us.push(t_pull.elapsed().as_micros() as u64);
+                                    hp_dirty_tiles.push(delta.dirty_tiles.len() as u64);
+                                    if let Some(sent) = resize_sent_at
+                                        && resize_saw_layout
+                                        && resize_turnaround_ms.is_none()
+                                        && (w, h) == (final_w, final_h)
+                                    {
+                                        resize_turnaround_ms =
+                                            Some(sent.elapsed().as_millis() as u64);
+                                    }
                                     Some(true)
                                 }
                                 WindowsDecodeOutcome::NeedMoreInput => None,
@@ -598,6 +644,11 @@ async fn run_phase(
 
     let (rfb_p50, rfb_p95, rfb_max) = percentiles(&mut rfb_present_us);
     let (hp_p50, hp_p95, hp_max) = percentiles(&mut hp_hw_decode_us);
+    let (hp_mft_p50, hp_mft_p95, _) = percentiles(&mut hp_mft_us);
+    let (hp_nv12_p50, hp_nv12_p95, _) = percentiles(&mut hp_nv12_us);
+    let (hp_diff_p50, hp_diff_p95, _) = percentiles(&mut hp_diff_us);
+    let (hp_pull_p50, hp_pull_p95, _) = percentiles(&mut hp_pull_us);
+    let (hp_tiles_p50, hp_tiles_p95, _) = percentiles(&mut hp_dirty_tiles);
 
     let mut diagnostics = Vec::new();
     if let Some(ref err) = error {
@@ -614,7 +665,7 @@ async fn run_phase(
     if first_frame_ms.is_none() && error.is_none() {
         diagnostics.push("FAIL: no video/framebuffer frames received before timeout".to_string());
     }
-    if high_performance {
+    if high_performance && opts.virtual_display {
         if let Some(ref fb) = hp_fallback {
             diagnostics.push(format!("WARN: High Performance fell back to RFB: {fb}"));
         } else if hp_video_units == 0 {
@@ -675,6 +726,16 @@ async fn run_phase(
         hp_hw_decode_p50_us: hp_p50,
         hp_hw_decode_p95_us: hp_p95,
         hp_hw_decode_max_us: hp_max,
+        hp_mft_p50_us: hp_mft_p50,
+        hp_mft_p95_us: hp_mft_p95,
+        hp_nv12_p50_us: hp_nv12_p50,
+        hp_nv12_p95_us: hp_nv12_p95,
+        hp_diff_p50_us: hp_diff_p50,
+        hp_diff_p95_us: hp_diff_p95,
+        hp_pull_p50_us: hp_pull_p50,
+        hp_pull_p95_us: hp_pull_p95,
+        hp_dirty_tiles_p50: hp_tiles_p50,
+        hp_dirty_tiles_p95: hp_tiles_p95,
         hp_audio_packets,
         hp_fallback,
         clipboard_png_sent,
@@ -734,6 +795,21 @@ fn print_phase_report(rep: &PhaseReport) {
             rep.hp_hw_decode_max_us,
             rep.hp_audio_packets
         );
+        if rep.hp_mft_p50_us > 0 || rep.hp_nv12_p50_us > 0 || rep.hp_diff_p50_us > 0 {
+            println!(
+                "  HP Stages:  mft p50={}us p95={}us | nv12_diff p50={}us p95={}us | tile_avx2 p50={}us p95={}us | pull p50={}us p95={}us | dirty_tiles p50={} p95={}",
+                rep.hp_mft_p50_us,
+                rep.hp_mft_p95_us,
+                rep.hp_nv12_p50_us,
+                rep.hp_nv12_p95_us,
+                rep.hp_diff_p50_us,
+                rep.hp_diff_p95_us,
+                rep.hp_pull_p50_us,
+                rep.hp_pull_p95_us,
+                rep.hp_dirty_tiles_p50,
+                rep.hp_dirty_tiles_p95,
+            );
+        }
         if let Some(ref fb) = rep.hp_fallback {
             println!("  HP Fallback: {fb}");
         }

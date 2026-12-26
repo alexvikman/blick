@@ -304,6 +304,43 @@ impl Framebuffer {
         self.bump_gen();
     }
 
+    /// Ensure the framebuffer is `(width, height)` and invoke `f` to write updated BGRA8888
+    /// tiles directly into `self.pixels` and mark `self.dirty_tiles`.
+    ///
+    /// Returns `true` if the framebuffer was resized or `f` reported pixel changes.
+    pub fn update_bgra_tiles(
+        &mut self,
+        width: u32,
+        height: u32,
+        f: impl FnOnce(&mut [u8], u32, u32, &mut [bool], u32, u32, bool) -> bool,
+    ) -> bool {
+        if width == 0 || height == 0 {
+            return false;
+        }
+        let resized = self.width != width || self.height != height;
+        if resized {
+            self.resize(width, height);
+        }
+        let changed = f(
+            &mut self.pixels,
+            self.width,
+            self.height,
+            &mut self.dirty_tiles,
+            self.tiles_x,
+            self.tiles_y,
+            resized,
+        );
+        if changed || resized {
+            for slot in &mut self.surface_dirty {
+                slot.mark_all(self.width, self.height, self.dirty_band_h);
+            }
+            self.bump_gen();
+            true
+        } else {
+            false
+        }
+    }
+
     /// Copy a decoded full-frame BGRA8888 image into the framebuffer, marking ONLY the
     /// 256x256 tiles whose pixels actually changed as dirty (minimizing GPU texture uploads).
     pub fn replace_bgra_diff(&mut self, width: u32, height: u32, bgra: &[u8]) {
@@ -943,28 +980,20 @@ impl Framebuffer {
                 let max_x = (self.width - 1) as isize;
                 let max_y = (self.height - 1) as isize;
 
-                let mut buf = vec![0u8; padded_row_bytes * padded_h];
+                let mut buf = Vec::with_capacity(padded_row_bytes * padded_h);
+                let inner_bytes = (tw as usize) * 4;
+                let left_off = (((px as isize) - 1).clamp(0, max_x) as usize) * 4;
+                let inner_off = (px as usize) * 4;
+                let right_off = (((px + tw) as isize).clamp(0, max_x) as usize) * 4;
+
                 for dst_row in 0..padded_h {
                     let sy = ((py as isize) + (dst_row as isize) - (BORDER as isize)).clamp(0, max_y) as usize;
-                    let src_row_off = sy * stride;
-                    let dst_row_off = dst_row * padded_row_bytes;
+                    let src_row = &self.pixels[sy * stride..(sy + 1) * stride];
 
-                    // Left 1-px neighbor (or clamped edge pixel)
-                    let left_x = ((px as isize) - 1).clamp(0, max_x) as usize;
-                    buf[dst_row_off..dst_row_off + 4]
-                        .copy_from_slice(&self.pixels[src_row_off + left_x * 4..src_row_off + left_x * 4 + 4]);
-
-                    // Interior `tw` pixels (bulk memcpy)
-                    let inner_bytes = (tw as usize) * 4;
-                    let s_inner = src_row_off + (px as usize) * 4;
-                    buf[dst_row_off + 4..dst_row_off + 4 + inner_bytes]
-                        .copy_from_slice(&self.pixels[s_inner..s_inner + inner_bytes]);
-
-                    // Right 1-px neighbor (or clamped edge pixel)
-                    let right_x = ((px + tw) as isize).clamp(0, max_x) as usize;
-                    let r_dst = dst_row_off + 4 + inner_bytes;
-                    buf[r_dst..r_dst + 4]
-                        .copy_from_slice(&self.pixels[src_row_off + right_x * 4..src_row_off + right_x * 4 + 4]);
+                    // Left 1-px neighbor, interior `tw` pixels, and right 1-px neighbor without prior zero-fill.
+                    buf.extend_from_slice(&src_row[left_off..left_off + 4]);
+                    buf.extend_from_slice(&src_row[inner_off..inner_off + inner_bytes]);
+                    buf.extend_from_slice(&src_row[right_off..right_off + 4]);
                 }
 
                 out.push(DirtyTile {
