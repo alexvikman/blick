@@ -21,7 +21,7 @@ use crate::macos_surface::MetalSurface;
 #[cfg(target_os = "macos")]
 use crate::macos_video_decoder::MacVideoDecoder;
 #[cfg(target_os = "windows")]
-use crate::windows_video_decoder::WindowsVideoDecoder;
+use crate::windows_video_decoder::{WindowsDecodeOutcome, WindowsVideoDecoder};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProbeMode {
@@ -126,6 +126,11 @@ pub fn run_cli(args: &[String]) -> i32 {
         opts.mode,
         opts.duration_secs
     );
+    #[cfg(target_os = "windows")]
+    {
+        let hevc_ok = crate::media_worker::host_supports_hevc_decode();
+        println!("Windows MF HEVC MFT available: {hevc_ok}");
+    }
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -220,6 +225,8 @@ async fn run_phase(
     let mut hp_p010_frames = 0u64;
     #[cfg(target_os = "windows")]
     let mut mf_decoder: Option<WindowsVideoDecoder> = None;
+    #[cfg(target_os = "windows")]
+    let mut mf_decoder_failed = false;
     #[cfg(target_os = "windows")]
     let mut bgra_scratch: Vec<u8> = Vec::new();
 
@@ -489,47 +496,65 @@ async fn run_phase(
 
                     let td = Instant::now();
                     #[cfg(target_os = "macos")]
-                    let ok = if let Some(buf) = vt_decoder.decode(&frame) {
+                    let decode_res: Option<bool> = if let Some(buf) = vt_decoder.decode(&frame) {
                         if crate::macos_video_decoder::is_hdr_p010(&buf) {
                             hp_p010_frames += 1;
                         }
-                        true
+                        Some(true)
                     } else {
-                        false
+                        Some(false)
                     };
                     #[cfg(target_os = "windows")]
-                    let ok = {
-                        if mf_decoder
-                            .as_ref()
-                            .is_none_or(|d| d.codec() != frame.codec)
+                    let decode_res: Option<bool> = {
+                        if !mf_decoder_failed
+                            && mf_decoder
+                                .as_ref()
+                                .is_none_or(|d| d.codec() != frame.codec)
                         {
-                            mf_decoder =
-                                WindowsVideoDecoder::new(frame.codec, frame.width, frame.height)
-                                    .ok();
+                            match WindowsVideoDecoder::new(frame.codec, frame.width, frame.height) {
+                                Ok(dec) => mf_decoder = Some(dec),
+                                Err(err) => {
+                                    tracing::warn!(
+                                        codec = ?frame.codec,
+                                        error = %err,
+                                        "Windows Media Foundation decoder initialization failed"
+                                    );
+                                    mf_decoder = None;
+                                    mf_decoder_failed = true;
+                                }
+                            }
                         }
                         if let Some(ref mut dec) = mf_decoder {
-                            if let Some((w, h)) = dec.decode(&frame, &mut bgra_scratch) {
-                                session.replace_bgra_diff(w, h, &bgra_scratch);
-                                true
-                            } else {
-                                false
+                            match dec.decode(&frame, &mut bgra_scratch) {
+                                WindowsDecodeOutcome::Frame(w, h) => {
+                                    session.replace_bgra_diff(w, h, &bgra_scratch);
+                                    Some(true)
+                                }
+                                WindowsDecodeOutcome::NeedMoreInput => None,
+                                WindowsDecodeOutcome::Error => Some(false),
                             }
                         } else {
-                            false
+                            Some(false)
                         }
                     };
                     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-                    let ok = false;
+                    let decode_res: Option<bool> = Some(false);
 
                     let us = td.elapsed().as_micros() as u64;
-                    if ok {
-                        hp_hw_decoded += 1;
-                        hp_hw_decode_us.push(us);
-                        if hp_first_hw_frame_ms.is_none() {
-                            hp_first_hw_frame_ms = Some(t0.elapsed().as_millis() as u64);
+                    match decode_res {
+                        Some(true) => {
+                            hp_hw_decoded += 1;
+                            hp_hw_decode_us.push(us);
+                            if hp_first_hw_frame_ms.is_none() {
+                                hp_first_hw_frame_ms = Some(t0.elapsed().as_millis() as u64);
+                            }
                         }
-                    } else {
-                        hp_hw_failed += 1;
+                        Some(false) => {
+                            hp_hw_failed += 1;
+                        }
+                        None => {
+                            // Normal MFT DPB/warmup buffering (`MF_E_TRANSFORM_NEED_MORE_INPUT`).
+                        }
                     }
                 }
                 RfbEvent::MediaAudioFrame(audio) => {

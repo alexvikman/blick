@@ -15,7 +15,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 #[cfg(target_os = "windows")]
-use blick_rfb::RfbSession;
+use blick_rfb::{FrameDelta, Framebuffer, RfbSession};
 use blick_rfb::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
 use blick_vault::VideoCodecPreference;
 #[cfg(target_os = "macos")]
@@ -31,7 +31,7 @@ use crate::macos_video_decoder::MacVideoDecoder;
 #[cfg(target_os = "windows")]
 use crate::windows_audio::WindowsAudioPlayer;
 #[cfg(target_os = "windows")]
-use crate::windows_video_decoder::WindowsVideoDecoder;
+use crate::windows_video_decoder::{WindowsDecodeOutcome, WindowsVideoDecoder};
 
 /// Thread-safe wrapper for passing a retained CoreVideo `CVPixelBuffer` (`IOSurface`)
 /// from the VideoToolbox decode thread to the Metal presentation thread.
@@ -67,11 +67,6 @@ enum MediaWork {
 #[cfg(target_os = "macos")]
 type MacSurfaceSlot = Option<(SendPixelBuffer, u64)>;
 
-#[cfg(target_os = "windows")]
-pub type SecondaryBgraFrame = (u32, u32, u64, Vec<u8>);
-#[cfg(target_os = "windows")]
-type SecondaryBgraSlot = Arc<Mutex<Option<SecondaryBgraFrame>>>;
-
 /// Handle to the per-session off-main-thread hardware video/audio decode worker.
 pub struct MediaDecodeWorker {
     tx: std_mpsc::Sender<MediaWork>,
@@ -80,7 +75,9 @@ pub struct MediaDecodeWorker {
     #[cfg(target_os = "macos")]
     prefer_edr: AtomicBool,
     #[cfg(target_os = "windows")]
-    secondary_bgra: SecondaryBgraSlot,
+    secondary_fb: Arc<Mutex<Framebuffer>>,
+    #[cfg(target_os = "windows")]
+    secondary_gen: Arc<AtomicU64>,
     #[cfg(target_os = "windows")]
     secondary_window_open: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
@@ -177,22 +174,27 @@ impl MediaDecodeWorker {
         bgra_sink: impl Fn(u32, u32, &[u8]) + Send + 'static,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
-        let secondary_bgra: SecondaryBgraSlot = Arc::new(Mutex::new(None));
+        let secondary_gen = Arc::new(AtomicU64::new(0));
+        let secondary_fb = Arc::new(Mutex::new(Framebuffer::with_shared_gen(
+            1,
+            1,
+            Arc::clone(&secondary_gen),
+        )));
         let secondary_window_open = Arc::new(AtomicBool::new(false));
-        let sec_bgra_bg = Arc::clone(&secondary_bgra);
+        let sec_fb_bg = Arc::clone(&secondary_fb);
         let sec_open_bg = Arc::clone(&secondary_window_open);
 
         let join = std::thread::Builder::new()
             .name("blick-media-dec".to_string())
             .spawn(move || {
                 let mut decoders: [Option<WindowsVideoDecoder>; 2] = [None, None];
+                let mut last_frames: [Option<(u32, u32, Vec<u8>)>; 2] = [None, None];
                 let mut audio: Option<WindowsAudioPlayer> = None;
                 let mut audio_init_failed = false;
                 let mut muted = initial_muted;
                 let mut active_display: u8 = 0;
                 let mut bgra_scratch: Vec<u8> = Vec::new();
                 let mut failed = false;
-                let sec_gen = AtomicU64::new(1);
 
                 while let Ok(work) = rx.recv() {
                     match work {
@@ -220,17 +222,26 @@ impl MediaDecodeWorker {
                                 }
                             }
                             if let Some(ref mut dec) = decoders[idx]
-                                && let Some((w, h)) = dec.decode(&frame, &mut bgra_scratch)
+                                && let WindowsDecodeOutcome::Frame(w, h) =
+                                    dec.decode(&frame, &mut bgra_scratch)
                             {
                                 let mut emitted = false;
                                 if idx as u8 == active_display {
                                     bgra_sink(w, h, &bgra_scratch);
                                     emitted = true;
+                                } else {
+                                    // Keep the newest frame for the inactive display so switching
+                                    // Display 1 <-> Display 2 paints immediately even when static.
+                                    let slot = last_frames[idx]
+                                        .get_or_insert_with(|| (w, h, Vec::new()));
+                                    slot.0 = w;
+                                    slot.1 = h;
+                                    slot.2.clear();
+                                    slot.2.extend_from_slice(&bgra_scratch);
                                 }
                                 if idx == 1 && sec_open_bg.load(Ordering::Relaxed) {
-                                    let g = sec_gen.fetch_add(1, Ordering::Relaxed);
-                                    if let Ok(mut guard) = sec_bgra_bg.lock() {
-                                        *guard = Some((w, h, g, bgra_scratch.clone()));
+                                    if let Ok(mut fb) = sec_fb_bg.lock() {
+                                        fb.replace_bgra_diff(w, h, &bgra_scratch);
                                     }
                                     emitted = true;
                                 }
@@ -263,16 +274,29 @@ impl MediaDecodeWorker {
                             }
                         }
                         MediaWork::SetActiveDisplay(d) => {
-                            active_display = d.min(1);
+                            let next = d.min(1);
+                            if next != active_display {
+                                active_display = next;
+                                if let Some((w, h, ref buf)) = last_frames[usize::from(next)] {
+                                    bgra_sink(w, h, buf);
+                                    let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
+                                        display_index: next,
+                                        width: w,
+                                        height: h,
+                                    });
+                                }
+                            }
                         }
                         MediaWork::Reset => {
                             decoders[0] = None;
                             decoders[1] = None;
+                            last_frames[0] = None;
+                            last_frames[1] = None;
                             audio = None;
                             audio_init_failed = false;
                             failed = false;
-                            if let Ok(mut guard) = sec_bgra_bg.lock() {
-                                *guard = None;
+                            if let Ok(mut fb) = sec_fb_bg.lock() {
+                                fb.resize(1, 1);
                             }
                         }
                         MediaWork::Shutdown => break,
@@ -283,7 +307,8 @@ impl MediaDecodeWorker {
 
         Self {
             tx,
-            secondary_bgra,
+            secondary_fb,
+            secondary_gen,
             secondary_window_open,
             join,
         }
@@ -326,13 +351,24 @@ impl MediaDecodeWorker {
     /// Notify the worker whether a dedicated Virtual Display #2 window is currently open.
     pub fn set_secondary_window_open(&self, _open: bool) {
         #[cfg(target_os = "windows")]
-        self.secondary_window_open.store(_open, Ordering::Relaxed);
+        {
+            self.secondary_window_open.store(_open, Ordering::Relaxed);
+            if _open && let Ok(mut fb) = self.secondary_fb.lock() {
+                fb.mark_all_dirty();
+            }
+        }
     }
 
-    /// Take the latest decoded BGRA frame for Virtual Display #2 on Windows.
+    /// Current generation counter of Virtual Display #2's diffed tile framebuffer on Windows.
     #[cfg(target_os = "windows")]
-    pub fn take_secondary_bgra(&self) -> Option<SecondaryBgraFrame> {
-        self.secondary_bgra.lock().ok().and_then(|mut g| g.take())
+    pub fn secondary_generation(&self) -> u64 {
+        self.secondary_gen.load(Ordering::Acquire)
+    }
+
+    /// Pull incremental 256×256 dirty tiles for Virtual Display #2 on Windows.
+    #[cfg(target_os = "windows")]
+    pub fn pull_secondary_delta(&self) -> Option<FrameDelta> {
+        self.secondary_fb.lock().ok().map(|mut fb| fb.pull_delta())
     }
 
     /// Enable or disable native 10-bit `P010` (`x420`) output for macOS EDR presentation.
@@ -466,11 +502,30 @@ impl Default for Nv12ColorSpace {
     }
 }
 
+#[inline]
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn nv12_color_coeffs(color: Nv12ColorSpace) -> (i32, i32, i32, i32, i32, i32) {
+    // Fixed-point 8-bit fractional coefficients:
+    //   R = (y_term + r_cr * cr + 128) >> 8
+    //   G = (y_term + g_cb * cb + g_cr * cr + 128) >> 8
+    //   B = (y_term + b_cb * cb + 128) >> 8
+    match (color.full_range, color.bt601) {
+        // Full-range BT.709: R=Y+1.5748*Cr, G=Y-0.1873*Cb-0.4681*Cr, B=Y+1.8556*Cb
+        (true, false) => (0, 256, 403, -48, -120, 475),
+        // Full-range BT.601: R=Y+1.4020*Cr, G=Y-0.3441*Cb-0.7141*Cr, B=Y+1.7720*Cb
+        (true, true) => (0, 256, 359, -88, -183, 454),
+        // Limited-range BT.709: C=(Y-16)*1.1644
+        (false, false) => (16, 298, 459, -55, -136, 541),
+        // Limited-range BT.601: C=(Y-16)*1.1644
+        (false, true) => (16, 298, 409, -100, -208, 516),
+    }
+}
+
 /// Convert NV12 (`Y` + interleaved `CbCr`) planes to tightly packed BGRA8888 pixels.
 ///
 /// Supports both full-range (`0..255`) and limited-range (`16..235`) in BT.709 and BT.601,
-/// and converts only `width × height` visible pixels (cropping any macroblock-padded rows below
-/// `height` while the caller indexes `uv_plane` starting at `y_stride * coded_height`).
+/// uses runtime-dispatched AVX2 SIMD on x86_64 (bit-for-bit identical to scalar), and converts
+/// only `width × height` visible pixels (cropping any macroblock-padded rows below `height`).
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 #[allow(clippy::too_many_arguments)]
 pub fn nv12_to_bgra(
@@ -484,25 +539,32 @@ pub fn nv12_to_bgra(
     out: &mut Vec<u8>,
 ) {
     out.resize(width * height * 4, 255);
+    #[cfg(target_arch = "x86_64")]
+    if is_x86_feature_detected!("avx2") {
+        unsafe {
+            nv12_to_bgra_avx2(y_plane, y_stride, uv_plane, uv_stride, width, height, color, out);
+        }
+        return;
+    }
+    nv12_to_bgra_scalar(y_plane, y_stride, uv_plane, uv_stride, width, height, color, out);
+}
+
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+fn nv12_to_bgra_scalar(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    color: Nv12ColorSpace,
+    out: &mut [u8],
+) {
     let even_w = width & !1;
     let even_h = height & !1;
     let dst_row_bytes = width * 4;
-
-    // Fixed-point 8-bit fractional coefficients:
-    //   R = (y_term + r_cr * cr + 128) >> 8
-    //   G = (y_term + g_cb * cb + g_cr * cr + 128) >> 8
-    //   B = (y_term + b_cb * cb + 128) >> 8
-    let (y_off, y_mul, r_cr, g_cb, g_cr, b_cb): (i32, i32, i32, i32, i32, i32) =
-        match (color.full_range, color.bt601) {
-            // Full-range BT.709: R=Y+1.5748*Cr, G=Y-0.1873*Cb-0.4681*Cr, B=Y+1.8556*Cb
-            (true, false) => (0, 256, 403, -48, -120, 475),
-            // Full-range BT.601: R=Y+1.4020*Cr, G=Y-0.3441*Cb-0.7141*Cr, B=Y+1.7720*Cb
-            (true, true) => (0, 256, 359, -88, -183, 454),
-            // Limited-range BT.709: C=(Y-16)*1.1644
-            (false, false) => (16, 298, 459, -55, -136, 541),
-            // Limited-range BT.601: C=(Y-16)*1.1644
-            (false, true) => (16, 298, 409, -100, -208, 516),
-        };
+    let (y_off, y_mul, r_cr, g_cb, g_cr, b_cb) = nv12_color_coeffs(color);
 
     let mut row = 0usize;
     while row < even_h {
@@ -513,6 +575,138 @@ pub fn nv12_to_bgra(
             out[row * dst_row_bytes..(row + 2) * dst_row_bytes].split_at_mut(dst_row_bytes);
 
         let mut col = 0usize;
+        while col < even_w {
+            let cb = i32::from(uv_row[col]) - 128;
+            let cr = i32::from(uv_row[col + 1]) - 128;
+
+            let r_c = r_cr * cr + 128;
+            let g_c = g_cb * cb + g_cr * cr + 128;
+            let b_c = b_cb * cb + 128;
+
+            let o0 = col * 4;
+            let o1 = o0 + 4;
+
+            let c00 = (i32::from(y_row0[col]) - y_off).max(0) * y_mul;
+            dst0[o0] = ((c00 + b_c) >> 8).clamp(0, 255) as u8;
+            dst0[o0 + 1] = ((c00 + g_c) >> 8).clamp(0, 255) as u8;
+            dst0[o0 + 2] = ((c00 + r_c) >> 8).clamp(0, 255) as u8;
+            dst0[o0 + 3] = 255;
+
+            let c01 = (i32::from(y_row0[col + 1]) - y_off).max(0) * y_mul;
+            dst0[o1] = ((c01 + b_c) >> 8).clamp(0, 255) as u8;
+            dst0[o1 + 1] = ((c01 + g_c) >> 8).clamp(0, 255) as u8;
+            dst0[o1 + 2] = ((c01 + r_c) >> 8).clamp(0, 255) as u8;
+            dst0[o1 + 3] = 255;
+
+            let c10 = (i32::from(y_row1[col]) - y_off).max(0) * y_mul;
+            dst1[o0] = ((c10 + b_c) >> 8).clamp(0, 255) as u8;
+            dst1[o0 + 1] = ((c10 + g_c) >> 8).clamp(0, 255) as u8;
+            dst1[o0 + 2] = ((c10 + r_c) >> 8).clamp(0, 255) as u8;
+            dst1[o0 + 3] = 255;
+
+            let c11 = (i32::from(y_row1[col + 1]) - y_off).max(0) * y_mul;
+            dst1[o1] = ((c11 + b_c) >> 8).clamp(0, 255) as u8;
+            dst1[o1 + 1] = ((c11 + g_c) >> 8).clamp(0, 255) as u8;
+            dst1[o1 + 2] = ((c11 + r_c) >> 8).clamp(0, 255) as u8;
+            dst1[o1 + 3] = 255;
+
+            col += 2;
+        }
+        row += 2;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn nv12_to_bgra_avx2(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    color: Nv12ColorSpace,
+    out: &mut [u8],
+) {
+    use std::arch::x86_64::*;
+
+    let even_w = width & !1;
+    let even_h = height & !1;
+    let simd_w = even_w & !7;
+    let dst_row_bytes = width * 4;
+    let (y_off, y_mul, r_cr, g_cb, g_cr, b_cb) = nv12_color_coeffs(color);
+
+    let v_zero = _mm256_setzero_si256();
+    let v_128 = _mm256_set1_epi32(128);
+    let v_255 = _mm256_set1_epi32(255);
+    let v_alpha = _mm256_set1_epi32(0xff00_0000u32 as i32);
+    let v_y_off = _mm256_set1_epi32(y_off);
+    let v_y_mul = _mm256_set1_epi32(y_mul);
+    let v_r_cr = _mm256_set1_epi32(r_cr);
+    let v_g_cb = _mm256_set1_epi32(g_cb);
+    let v_g_cr = _mm256_set1_epi32(g_cr);
+    let v_b_cb = _mm256_set1_epi32(b_cb);
+    // Duplicate each Cb/Cr pair across 2 adjacent luma columns: [0,0,2,2,4,4,6,6] & [1,1,3,3,5,5,7,7]
+    let cb_shuf = _mm_setr_epi8(0, 0, 2, 2, 4, 4, 6, 6, -1, -1, -1, -1, -1, -1, -1, -1);
+    let cr_shuf = _mm_setr_epi8(1, 1, 3, 3, 5, 5, 7, 7, -1, -1, -1, -1, -1, -1, -1, -1);
+
+    let mut row = 0usize;
+    while row < even_h {
+        let y_row0 = &y_plane[row * y_stride..row * y_stride + width];
+        let y_row1 = &y_plane[(row + 1) * y_stride..(row + 1) * y_stride + width];
+        let uv_row = &uv_plane[(row >> 1) * uv_stride..(row >> 1) * uv_stride + even_w];
+        let (dst0, dst1) =
+            out[row * dst_row_bytes..(row + 2) * dst_row_bytes].split_at_mut(dst_row_bytes);
+
+        let y0_ptr = y_row0.as_ptr();
+        let y1_ptr = y_row1.as_ptr();
+        let uv_ptr = uv_row.as_ptr();
+        let dst0_ptr = dst0.as_mut_ptr();
+        let dst1_ptr = dst1.as_mut_ptr();
+
+        let mut col = 0usize;
+        while col < simd_w {
+            unsafe {
+                let uv8 = _mm_loadl_epi64(uv_ptr.add(col).cast());
+                let cb = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_shuffle_epi8(uv8, cb_shuf)), v_128);
+                let cr = _mm256_sub_epi32(_mm256_cvtepu8_epi32(_mm_shuffle_epi8(uv8, cr_shuf)), v_128);
+
+                let r_c = _mm256_add_epi32(_mm256_mullo_epi32(cr, v_r_cr), v_128);
+                let g_c = _mm256_add_epi32(
+                    _mm256_add_epi32(_mm256_mullo_epi32(cb, v_g_cb), _mm256_mullo_epi32(cr, v_g_cr)),
+                    v_128,
+                );
+                let b_c = _mm256_add_epi32(_mm256_mullo_epi32(cb, v_b_cb), v_128);
+
+                // Row 0 (8 pixels)
+                let y0_raw = _mm256_cvtepu8_epi32(_mm_loadl_epi64(y0_ptr.add(col).cast()));
+                let c0 = _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(y0_raw, v_y_off), v_zero), v_y_mul);
+                let b0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(c0, b_c), 8), v_zero), v_255);
+                let g0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(c0, g_c), 8), v_zero), v_255);
+                let r0 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(c0, r_c), 8), v_zero), v_255);
+                let bgra0 = _mm256_or_si256(
+                    _mm256_or_si256(b0, _mm256_slli_epi32(g0, 8)),
+                    _mm256_or_si256(_mm256_slli_epi32(r0, 16), v_alpha),
+                );
+                _mm256_storeu_si256(dst0_ptr.add(col * 4).cast(), bgra0);
+
+                // Row 1 (8 pixels)
+                let y1_raw = _mm256_cvtepu8_epi32(_mm_loadl_epi64(y1_ptr.add(col).cast()));
+                let c1 = _mm256_mullo_epi32(_mm256_max_epi32(_mm256_sub_epi32(y1_raw, v_y_off), v_zero), v_y_mul);
+                let b1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(c1, b_c), 8), v_zero), v_255);
+                let g1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(c1, g_c), 8), v_zero), v_255);
+                let r1 = _mm256_min_epi32(_mm256_max_epi32(_mm256_srai_epi32(_mm256_add_epi32(c1, r_c), 8), v_zero), v_255);
+                let bgra1 = _mm256_or_si256(
+                    _mm256_or_si256(b1, _mm256_slli_epi32(g1, 8)),
+                    _mm256_or_si256(_mm256_slli_epi32(r1, 16), v_alpha),
+                );
+                _mm256_storeu_si256(dst1_ptr.add(col * 4).cast(), bgra1);
+            }
+            col += 8;
+        }
+
+        // Scalar tail for remaining <8 columns
         while col < even_w {
             let cb = i32::from(uv_row[col]) - 128;
             let cr = i32::from(uv_row[col + 1]) - 128;
@@ -657,5 +851,42 @@ mod tests {
         );
         assert_eq!(&out[0..4], &[0, 0, 0, 255]);
         assert_eq!(&out[4..8], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn nv12_simd_matches_scalar_bit_for_bit_across_all_color_spaces_and_tail_widths() {
+        // 30x6 exercises multiple 8-px AVX2 chunks plus a 6-px scalar tail and stride > width.
+        let width = 30usize;
+        let height = 6usize;
+        let stride = 32usize;
+        let mut y_plane = vec![0u8; stride * height];
+        let mut uv_plane = vec![0u8; stride * (height / 2)];
+        for (i, b) in y_plane.iter_mut().enumerate() {
+            *b = ((i * 37 + 13) & 0xff) as u8;
+        }
+        for (i, b) in uv_plane.iter_mut().enumerate() {
+            *b = ((i * 53 + 71) & 0xff) as u8;
+        }
+
+        for full_range in [false, true] {
+            for bt601 in [false, true] {
+                let cs = Nv12ColorSpace { full_range, bt601 };
+                let mut simd_out = Vec::new();
+                nv12_to_bgra(&y_plane, stride, &uv_plane, stride, width, height, cs, &mut simd_out);
+
+                let mut scalar_out = vec![255u8; width * height * 4];
+                nv12_to_bgra_scalar(
+                    &y_plane,
+                    stride,
+                    &uv_plane,
+                    stride,
+                    width,
+                    height,
+                    cs,
+                    &mut scalar_out,
+                );
+                assert_eq!(simd_out, scalar_out, "mismatch for {cs:?}");
+            }
+        }
     }
 }

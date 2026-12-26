@@ -237,6 +237,9 @@ pub struct ScreenView {
     last_pointer_sent: Instant,
     last_local_modifiers: ModifierState,
     remote_modifiers: ModifierState,
+    /// Set while a Windows `AltGr` (`Ctrl+Alt`) chord just produced a printable glyph so
+    /// releasing the character key before `AltGr` does not briefly re-press `Ctrl+Alt` on macOS.
+    windows_altgr_suppressed: bool,
     /// Exact `(keysym, mac_keycode)` sent on `key_down` per logical key so `key_up` and
     /// Command-up flush always release the matching event (preventing stuck keys on Shift release
     /// or macOS withheld keyup during Command chords).
@@ -300,7 +303,7 @@ impl ScreenView {
             config.initial_viewport = Some((w_pts, h_pts, window.scale_factor()));
         }
         let initial_viewport_key = config.initial_viewport.map(|(w, h, s)| {
-            let d: u8 = if s >= 1.2 { 2 } else { 1 };
+            let d: u8 = if s >= 1.5 { 2 } else { 1 };
             (w, h, d)
         });
 
@@ -444,6 +447,7 @@ impl ScreenView {
             last_pointer_sent: Instant::now() - Duration::from_secs(1),
             last_local_modifiers: ModifierState::default(),
             remote_modifiers: ModifierState::default(),
+            windows_altgr_suppressed: false,
             pressed_keys: HashMap::new(),
             last_synced_clipboard: None,
             last_sent_png_fp: None,
@@ -658,10 +662,47 @@ impl ScreenView {
     }
 
     #[cfg(target_os = "windows")]
-    pub fn take_secondary_bgra(&self) -> Option<(u32, u32, u64, Vec<u8>)> {
+    pub fn secondary_generation(&self) -> u64 {
         self.media_worker
             .as_ref()
-            .and_then(|w| w.take_secondary_bgra())
+            .map(|w| w.secondary_generation())
+            .unwrap_or(0)
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn pull_secondary_delta(&self) -> Option<blick_rfb::FrameDelta> {
+        self.media_worker
+            .as_ref()
+            .and_then(|w| w.pull_secondary_delta())
+    }
+
+    pub fn sync_secondary_key_capture(
+        &self,
+        owner_id_mac: u64,
+        owner_id_win: u64,
+        window: &Window,
+        focused: bool,
+    ) {
+        let should_capture = !self.observe_only
+            && self.session.is_some()
+            && self.state == ConnectionState::Connected
+            && (self.keyboard_capture || window.is_fullscreen())
+            && window.is_window_active()
+            && focused;
+        if cfg!(target_os = "macos") {
+            if should_capture {
+                crate::macos_hotkeys::activate(owner_id_mac);
+            } else {
+                crate::macos_hotkeys::deactivate_if_owner(owner_id_mac);
+            }
+        }
+        if cfg!(target_os = "windows") {
+            if should_capture {
+                crate::windows_keyboard_hook::activate(owner_id_win, self.win_hook_tx.clone());
+            } else {
+                crate::windows_keyboard_hook::deactivate_if_owner(owner_id_win);
+            }
+        }
     }
 
     #[cfg(target_os = "macos")]
@@ -1157,7 +1198,7 @@ impl ScreenView {
         scale_factor: f32,
         cx: &mut Context<Self>,
     ) {
-        let density_key: u8 = if scale_factor >= 1.2 { 2 } else { 1 };
+        let density_key: u8 = if scale_factor >= 1.5 { 2 } else { 1 };
         let clamped_w = width_pts.clamp(800, 3840);
         let clamped_h = height_pts.clamp(600, 2160);
         if let Some((pw, ph, pd)) = self.last_requested_viewport
@@ -1991,16 +2032,27 @@ impl ScreenView {
     }
 
     fn sync_modifiers(&mut self, raw: gpui::Modifiers) {
+        let mut control = raw.control;
+        let mut alt = raw.alt;
+        if self.windows_altgr_suppressed {
+            if control && alt {
+                control = false;
+                alt = false;
+            } else {
+                self.windows_altgr_suppressed = false;
+            }
+        }
         let local = ModifierState {
             shift: raw.shift,
-            control: raw.control,
-            alt: raw.alt,
+            control,
+            alt,
             super_key: raw.platform || crate::windows_keyboard_hook::is_win_held(),
         };
         self.sync_local_modifiers(local);
     }
 
     fn release_all_modifiers(&mut self) {
+        self.windows_altgr_suppressed = false;
         self.flush_pressed_keys();
         if let Some(ref session) = self.session {
             for (ks, down) in
@@ -2314,6 +2366,7 @@ impl ScreenView {
 
         let shortcut_chord = (effective_platform || mods.control) && !is_windows_altgr_char;
         if is_windows_altgr_char {
+            self.windows_altgr_suppressed = true;
             self.sync_local_modifiers(ModifierState {
                 shift: mods.shift,
                 control: false,
@@ -2321,6 +2374,7 @@ impl ScreenView {
                 super_key: false,
             });
         } else {
+            self.windows_altgr_suppressed = false;
             self.sync_modifiers(mods);
         }
 
@@ -3984,6 +4038,7 @@ struct ScreenCanvasElement {
 }
 
 struct ScreenCanvasPrepaint {
+    #[cfg(target_os = "macos")]
     viewport: Bounds<Pixels>,
     hitbox: Hitbox,
     cursor_style: CursorStyle,
@@ -4204,6 +4259,7 @@ impl Element for ScreenCanvasElement {
                 // each tile's 1-px neighbor gutter outside `tile_bounds` so D3D11 bilinear
                 // filtering samples adjacent real pixels instead of transparent atlas padding.
                 let sf = window.scale_factor().max(1.0);
+                let visible_clip = viewport.intersect(&bounds);
                 let mut tiles = Vec::with_capacity(view.gpu_tiles.len());
                 for tile in view.gpu_tiles.values() {
                     let x0 = ((origin_x + ((tile.pixel_x as f32) - _src_x) * scale) * sf).round() / sf;
@@ -4212,13 +4268,17 @@ impl Element for ScreenCanvasElement {
                     let y1 = ((origin_y + (((tile.pixel_y + tile.height) as f32) - _src_y) * scale) * sf).round() / sf;
                     let tw = (x1 - x0).max(0.0);
                     let th = (y1 - y0).max(0.0);
-                    let pad = (tile.border as f32) * scale;
                     let tile_bounds = Bounds::new(point(px(x0), px(y0)), size(px(tw), px(th)));
+                    let tile_clip = tile_bounds.intersect(&visible_clip);
+                    if tile_clip.size.width <= px(0.0) || tile_clip.size.height <= px(0.0) {
+                        continue;
+                    }
+                    let pad = (tile.border as f32) * scale;
                     let image_bounds = Bounds::new(
                         point(px(x0 - pad), px(y0 - pad)),
                         size(px(tw + 2.0 * pad), px(th + 2.0 * pad)),
                     );
-                    tiles.push((tile_bounds, image_bounds, Arc::clone(&tile.image)));
+                    tiles.push((tile_clip, image_bounds, Arc::clone(&tile.image)));
                 }
                 tiles
             };
@@ -4258,6 +4318,7 @@ impl Element for ScreenCanvasElement {
             };
 
             ScreenCanvasPrepaint {
+                #[cfg(target_os = "macos")]
                 viewport,
                 hitbox,
                 cursor_style: view.remote_cursor_style,
@@ -4288,12 +4349,10 @@ impl Element for ScreenCanvasElement {
             window.paint_surface(prepaint.viewport, surface.clone());
         }
 
-        let clip = prepaint.viewport.intersect(&bounds);
         #[cfg(not(target_os = "macos"))]
-        for (tile_bounds, image_bounds, img) in &prepaint.tiles {
-            let tile_clip = tile_bounds.intersect(&clip);
+        for (tile_clip, image_bounds, img) in &prepaint.tiles {
             let _ = window.paint_image(
-                tile_clip,
+                *tile_clip,
                 *image_bounds,
                 Corners::default(),
                 Arc::clone(img),
@@ -4301,7 +4360,6 @@ impl Element for ScreenCanvasElement {
                 false,
             );
         }
-        let _ = clip;
     }
 }
 

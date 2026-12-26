@@ -9,21 +9,22 @@ use std::mem::ManuallyDrop;
 use blick_rfb::{EncodedVideoFrame, MediaCodec};
 use tracing::{debug, info, warn};
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVLowLatencyMode, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
+    CODECAPI_AVLowLatencyMode, IMFActivate, IMFMediaBuffer, IMFMediaType, IMFSample, IMFTransform,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
     MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_VERSION, MFCreateMediaType,
     MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
-    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
-    MFT_ENUM_FLAG, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
-    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
-    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
-    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFVideoTransferMatrix_BT601,
+    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG,
+    MFT_ENUM_FLAG_ASYNCMFT, MFT_ENUM_FLAG_HARDWARE, MFT_ENUM_FLAG_LOCALMFT,
+    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
+    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    MFVideoInterlace_Progressive, MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+    CoUninitialize,
 };
 use windows::core::GUID;
 
@@ -33,21 +34,112 @@ use crate::media_worker::{Nv12ColorSpace, build_annex_b_access_unit, nv12_to_bgr
 const CLSID_CMS_H264_DECODER_MFT: GUID =
     GUID::from_u128(0x62ce7e72_4c71_4d20_b15d_452831a87d9d);
 
+/// Result of submitting one encoded access unit to [`WindowsVideoDecoder::decode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WindowsDecodeOutcome {
+    /// A decoded BGRA8888 frame of `(width, height)` was written to `bgra_out`.
+    Frame(u32, u32),
+    /// The MFT accepted the input and needs more input before producing an output frame
+    /// (normal DPB/pipeline warmup or parameter-set-only unit; not an error).
+    NeedMoreInput,
+    /// An actual decode or MFT error occurred.
+    Error,
+}
+
+/// RAII guard ensuring `MFShutdown` and matching `CoUninitialize` always run on error or drop.
+struct MfComGuard {
+    com_initialized: bool,
+    mf_started: bool,
+}
+
+impl MfComGuard {
+    unsafe fn start() -> Result<Self, String> {
+        unsafe {
+            // COM may already be initialized as STA by GPUI; RPC_E_CHANGED_MODE returns Err
+            // and must NOT be paired with CoUninitialize.
+            let com_initialized = CoInitializeEx(None, COINIT_MULTITHREADED).is_ok();
+            if let Err(e) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                if com_initialized {
+                    CoUninitialize();
+                }
+                return Err(format!("MFStartup failed: {e}"));
+            }
+            Ok(Self {
+                com_initialized,
+                mf_started: true,
+            })
+        }
+    }
+}
+
+impl Drop for MfComGuard {
+    fn drop(&mut self) {
+        unsafe {
+            if self.mf_started {
+                let _ = MFShutdown();
+            }
+            if self.com_initialized {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
 /// Probe Windows Media Foundation via `MFTEnumEx` for a synchronous HEVC (H.265) video decoder MFT.
 pub fn probe_hevc_mft_available() -> bool {
     unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        if MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET).is_err() {
+        let Ok(_guard) = MfComGuard::start() else {
             return false;
-        }
-        let available = activate_hevc_mft().is_ok();
-        let _ = MFShutdown();
+        };
+        let sync_res = activate_hevc_mft();
+        let available = sync_res.is_ok();
+        let async_or_hw_count = if available {
+            0
+        } else {
+            count_async_or_hw_hevc_mfts()
+        };
         info!(
             hevc_mft_available = available,
+            async_or_hw_hevc_mfts = async_or_hw_count,
+            reason = sync_res.err().as_deref().unwrap_or("ok"),
             "Probed Windows Media Foundation HEVC decoder availability"
         );
         available
     }
+}
+
+unsafe fn count_async_or_hw_hevc_mfts() -> u32 {
+    let input_info = MFT_REGISTER_TYPE_INFO {
+        guidMajorType: MFMediaType_Video,
+        guidSubtype: MFVideoFormat_HEVC,
+    };
+    let flags = MFT_ENUM_FLAG(
+        MFT_ENUM_FLAG_ASYNCMFT.0 | MFT_ENUM_FLAG_HARDWARE.0 | MFT_ENUM_FLAG_SORTANDFILTER.0,
+    );
+    let mut activates_ptr: *mut Option<IMFActivate> = std::ptr::null_mut();
+    let mut count: u32 = 0;
+    unsafe {
+        if MFTEnumEx(
+            MFT_CATEGORY_VIDEO_DECODER,
+            flags,
+            Some(&input_info),
+            None,
+            &mut activates_ptr,
+            &mut count,
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        if !activates_ptr.is_null() {
+            let slice = std::slice::from_raw_parts_mut(activates_ptr, count as usize);
+            for slot in slice.iter_mut() {
+                let _ = slot.take();
+            }
+            CoTaskMemFree(Some(activates_ptr.cast()));
+        }
+    }
+    count
 }
 
 unsafe fn activate_hevc_mft() -> Result<IMFTransform, String> {
@@ -101,13 +193,20 @@ unsafe fn activate_hevc_mft() -> Result<IMFTransform, String> {
 /// Stateful Media Foundation H.264 / HEVC decoder for Windows High Performance remote sessions.
 pub struct WindowsVideoDecoder {
     codec: MediaCodec,
+    // Declare `transform` and cached COM buffers BEFORE `_guard` so COM objects are released
+    // before `MFShutdown` / `CoUninitialize` run in `MfComGuard::drop`.
     transform: IMFTransform,
-    mf_started: bool,
+    reusable_in_buf: Option<IMFMediaBuffer>,
+    reusable_in_sample: Option<IMFSample>,
+    reusable_in_cap: usize,
+    reusable_out_sample: Option<IMFSample>,
+    reusable_out_cap: u32,
+    _guard: MfComGuard,
     /// Coded (macroblock-padded) NV12 buffer width & height from `MF_MT_FRAME_SIZE` (determines UV plane offset).
     coded_width: u32,
     coded_height: u32,
-    /// Visible cropped display aperture from `MF_MT_MINIMUM_DISPLAY_APERTURE` (if advertised by MFT).
-    display_aperture: Option<(u32, u32)>,
+    /// Visible cropped display aperture `(offset_x, offset_y, width, height)` from `MF_MT_MINIMUM_DISPLAY_APERTURE`.
+    display_aperture: Option<(u32, u32, u32, u32)>,
     color_space: Nv12ColorSpace,
     stride: usize,
     mft_provides_samples: bool,
@@ -118,10 +217,7 @@ pub struct WindowsVideoDecoder {
 impl WindowsVideoDecoder {
     pub fn new(codec: MediaCodec, initial_width: u32, initial_height: u32) -> Result<Self, String> {
         unsafe {
-            // COM may already be initialized as STA by GPUI; RPC_E_CHANGED_MODE is fine.
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-                .map_err(|e| format!("MFStartup failed: {e}"))?;
+            let guard = MfComGuard::start()?;
 
             let transform: IMFTransform = match codec {
                 MediaCodec::H264 => CoCreateInstance(
@@ -131,10 +227,7 @@ impl WindowsVideoDecoder {
                 )
                 .map_err(|e| format!("Failed to create H.264 MFT: {e}")),
                 MediaCodec::Hevc => activate_hevc_mft(),
-            }
-            .inspect_err(|_| {
-                let _ = MFShutdown();
-            })?;
+            }?;
 
             if let Ok(attrs) = transform.GetAttributes() {
                 let _ = attrs.SetUINT32(&CODECAPI_AVLowLatencyMode, 1);
@@ -147,10 +240,8 @@ impl WindowsVideoDecoder {
                 MediaCodec::Hevc => MFVideoFormat_HEVC,
             };
 
-            let input_type = MFCreateMediaType().map_err(|e| {
-                let _ = MFShutdown();
-                format!("MFCreateMediaType failed: {e}")
-            })?;
+            let input_type = MFCreateMediaType()
+                .map_err(|e| format!("MFCreateMediaType failed: {e}"))?;
             input_type
                 .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| format!("SetGUID major failed: {e}"))?;
@@ -170,7 +261,12 @@ impl WindowsVideoDecoder {
             let mut decoder = Self {
                 codec,
                 transform,
-                mf_started: true,
+                reusable_in_buf: None,
+                reusable_in_sample: None,
+                reusable_in_cap: 0,
+                reusable_out_sample: None,
+                reusable_out_cap: 0,
+                _guard: guard,
                 coded_width: w,
                 coded_height: h,
                 display_aperture: None,
@@ -233,13 +329,17 @@ impl WindowsVideoDecoder {
                 }
             }
 
-            // Read H.264/HEVC SPS display crop (`MFVideoArea` = 16 bytes: OffsetX, OffsetY, SIZE{cx, cy})
+            // Read H.264/HEVC SPS display crop (`MFVideoArea` = 16 bytes:
+            //   OffsetX { fract: u16, value: i16 }, OffsetY { fract: u16, value: i16 },
+            //   Area { cx: i32, cy: i32 })
             // so 16-px macroblock padding rows are cropped cleanly instead of showing green bars.
             let mut area_blob = [0u8; 16];
             self.display_aperture = if cur
                 .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area_blob, None)
                 .is_ok()
             {
+                let ox_i = i16::from_le_bytes([area_blob[2], area_blob[3]]);
+                let oy_i = i16::from_le_bytes([area_blob[6], area_blob[7]]);
                 let cx = i32::from_le_bytes([
                     area_blob[8],
                     area_blob[9],
@@ -253,10 +353,15 @@ impl WindowsVideoDecoder {
                     area_blob[15],
                 ]);
                 if cx > 0 && cy > 0 {
-                    Some((
-                        (cx as u32).min(self.coded_width),
-                        (cy as u32).min(self.coded_height),
-                    ))
+                    let ox = ((ox_i.max(0) as u32) & !1).min(self.coded_width.saturating_sub(2));
+                    let oy = ((oy_i.max(0) as u32) & !1).min(self.coded_height.saturating_sub(2));
+                    let aw = (cx as u32).min(self.coded_width.saturating_sub(ox));
+                    let ah = (cy as u32).min(self.coded_height.saturating_sub(oy));
+                    if aw >= 2 && ah >= 2 {
+                        Some((ox, oy, aw, ah))
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
@@ -287,7 +392,11 @@ impl WindowsVideoDecoder {
                     != 0;
                 self.output_sample_size = info
                     .cbSize
-                    .max(self.coded_width * self.coded_height * 3 / 2);
+                    .max((self.stride as u32) * self.coded_height * 3 / 2);
+            }
+            if self.reusable_out_cap < self.output_sample_size {
+                self.reusable_out_sample = None;
+                self.reusable_out_cap = 0;
             }
             debug!(
                 codec = ?self.codec,
@@ -299,51 +408,91 @@ impl WindowsVideoDecoder {
                 yuv_matrix_raw,
                 full_range,
                 bt601,
+                mft_provides_samples = self.mft_provides_samples,
                 "Windows Media Foundation NV12 output format negotiated"
             );
             Ok(())
         }
     }
 
-    /// Decode an H.264 or HEVC access unit and write BGRA8888 pixels into `bgra_out`, returning `(w, h)`.
+    unsafe fn prepare_input_sample(&mut self, len: usize) -> Option<IMFSample> {
+        unsafe {
+            if self.reusable_in_buf.is_none() || self.reusable_in_cap < len {
+                let alloc_cap = len.next_power_of_two().max(256 * 1024);
+                let buf = MFCreateMemoryBuffer(alloc_cap as u32).ok()?;
+                let sample = MFCreateSample().ok()?;
+                sample.AddBuffer(&buf).ok()?;
+                self.reusable_in_buf = Some(buf);
+                self.reusable_in_sample = Some(sample);
+                self.reusable_in_cap = alloc_cap;
+            }
+            let buf = self.reusable_in_buf.as_ref()?;
+            let mut ptr_raw: *mut u8 = std::ptr::null_mut();
+            buf.Lock(&mut ptr_raw, None, None).ok()?;
+            std::ptr::copy_nonoverlapping(self.annex_b.as_ptr(), ptr_raw, len);
+            let _ = buf.Unlock();
+            buf.SetCurrentLength(len as u32).ok()?;
+            self.reusable_in_sample.clone()
+        }
+    }
+
+    unsafe fn take_or_create_output_sample(&mut self) -> Option<IMFSample> {
+        unsafe {
+            if let Some(sample) = self.reusable_out_sample.take() {
+                let _ = sample.DeleteAllItems();
+                if let Ok(buf) = sample.GetBufferByIndex(0)
+                    && buf.SetCurrentLength(0).is_ok()
+                {
+                    return Some(sample);
+                }
+            }
+            let s = MFCreateSample().ok()?;
+            let b = MFCreateMemoryBuffer(self.output_sample_size).ok()?;
+            s.AddBuffer(&b).ok()?;
+            self.reusable_out_cap = self.output_sample_size;
+            Some(s)
+        }
+    }
+
+    /// Decode an H.264 or HEVC access unit and write BGRA8888 pixels into `bgra_out`.
     pub fn decode(
         &mut self,
         frame: &EncodedVideoFrame,
         bgra_out: &mut Vec<u8>,
-    ) -> Option<(u32, u32)> {
+    ) -> WindowsDecodeOutcome {
         if frame.codec != self.codec || frame.nalus.is_empty() {
-            return None;
+            return WindowsDecodeOutcome::Error;
         }
 
         build_annex_b_access_unit(frame.codec, &frame.nalus, &mut self.annex_b);
         if self.annex_b.is_empty() {
-            return None;
+            return WindowsDecodeOutcome::Error;
         }
 
         unsafe {
-            let in_buf = MFCreateMemoryBuffer(self.annex_b.len() as u32).ok()?;
-            let mut ptr_raw: *mut u8 = std::ptr::null_mut();
-            in_buf.Lock(&mut ptr_raw, None, None).ok()?;
-            std::ptr::copy_nonoverlapping(self.annex_b.as_ptr(), ptr_raw, self.annex_b.len());
-            let _ = in_buf.Unlock();
-            in_buf.SetCurrentLength(self.annex_b.len() as u32).ok()?;
-
-            let in_sample = MFCreateSample().ok()?;
-            in_sample.AddBuffer(&in_buf).ok()?;
+            let Some(in_sample) = self.prepare_input_sample(self.annex_b.len()) else {
+                return WindowsDecodeOutcome::Error;
+            };
             if let Err(err) = self.transform.ProcessInput(0, &in_sample, 0) {
                 debug!(codec = ?self.codec, error = %err, "MFT ProcessInput error");
-                return None;
+                return WindowsDecodeOutcome::Error;
             }
 
-            let mut decoded: Option<(u32, u32)> = None;
+            // Drain all ready output samples first and convert only the newest one to BGRA,
+            // avoiding redundant 20 MB NV12->BGRA passes when multiple frames drain together.
+            let mut latest_sample: Option<IMFSample> = None;
+            let mut saw_error = false;
             for _ in 0..4 {
                 let sample_opt = if self.mft_provides_samples {
                     None
                 } else {
-                    let s = MFCreateSample().ok()?;
-                    let b = MFCreateMemoryBuffer(self.output_sample_size).ok()?;
-                    s.AddBuffer(&b).ok()?;
-                    Some(s)
+                    match self.take_or_create_output_sample() {
+                        Some(s) => Some(s),
+                        None => {
+                            saw_error = true;
+                            break;
+                        }
+                    }
                 };
 
                 let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER {
@@ -360,77 +509,105 @@ impl WindowsVideoDecoder {
                 match res {
                     Ok(()) => {
                         if let Some(sample) = out_sample
-                            && let Ok(buf) = sample.ConvertToContiguousBuffer()
+                            && let Some(prev) = latest_sample.replace(sample)
+                            && !self.mft_provides_samples
                         {
-                            let mut data_ptr: *mut u8 = std::ptr::null_mut();
-                            let mut cur_len: u32 = 0;
-                            if buf.Lock(&mut data_ptr, None, Some(&mut cur_len)).is_ok() {
-                                let slice =
-                                    std::slice::from_raw_parts(data_ptr, cur_len as usize);
-                                let coded_w = self.coded_width as usize;
-                                let coded_h = self.coded_height as usize;
-                                let (vis_w, vis_h) = if let Some((aw, ah)) = self.display_aperture {
-                                    (aw as usize, ah as usize)
-                                } else {
-                                    let fw = if frame.width > 0 {
-                                        (frame.width as usize).min(coded_w)
-                                    } else {
-                                        coded_w
-                                    };
-                                    let fh = if frame.height > 0 {
-                                        (frame.height as usize).min(coded_h)
-                                    } else {
-                                        coded_h
-                                    };
-                                    (fw, fh)
-                                };
-                                let out_w = (vis_w & !1).max(2);
-                                let out_h = (vis_h & !1).max(2);
-                                let stride = self.stride.max(coded_w);
-                                let y_bytes = stride * coded_h;
-                                let uv_bytes = stride * (coded_h / 2);
-                                if slice.len() >= y_bytes + uv_bytes {
-                                    nv12_to_bgra(
-                                        &slice[..y_bytes],
-                                        stride,
-                                        &slice[y_bytes..y_bytes + uv_bytes],
-                                        stride,
-                                        out_w,
-                                        out_h,
-                                        self.color_space,
-                                        bgra_out,
-                                    );
-                                    decoded = Some((out_w as u32, out_h as u32));
-                                }
-                                let _ = buf.Unlock();
-                            }
+                            self.reusable_out_sample = Some(prev);
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        if !self.mft_provides_samples && out_sample.is_some() {
+                            self.reusable_out_sample = out_sample;
+                        }
                         if let Err(err) = self.select_nv12_output() {
                             warn!(codec = ?self.codec, error = %err, "Failed to renegotiate NV12 output after stream change");
+                            saw_error = true;
                             break;
                         }
                     }
                     Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => {
+                        if !self.mft_provides_samples && out_sample.is_some() {
+                            self.reusable_out_sample = out_sample;
+                        }
                         break;
                     }
                     Err(e) => {
+                        if !self.mft_provides_samples && out_sample.is_some() {
+                            self.reusable_out_sample = out_sample;
+                        }
                         debug!(codec = ?self.codec, error = %e, "MFT ProcessOutput error");
+                        saw_error = true;
                         break;
                     }
                 }
             }
-            decoded
-        }
-    }
-}
 
-impl Drop for WindowsVideoDecoder {
-    fn drop(&mut self) {
-        if self.mf_started {
-            unsafe {
-                let _ = MFShutdown();
+            let Some(sample) = latest_sample else {
+                return if saw_error {
+                    WindowsDecodeOutcome::Error
+                } else {
+                    WindowsDecodeOutcome::NeedMoreInput
+                };
+            };
+
+            let mut decoded: Option<(u32, u32)> = None;
+            if let Ok(buf) = sample.ConvertToContiguousBuffer() {
+                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                let mut cur_len: u32 = 0;
+                if buf.Lock(&mut data_ptr, None, Some(&mut cur_len)).is_ok() {
+                    let slice = std::slice::from_raw_parts(data_ptr, cur_len as usize);
+                    let coded_w = self.coded_width as usize;
+                    let coded_h = self.coded_height as usize;
+                    let (off_x, off_y, vis_w, vis_h) =
+                        if let Some((ox, oy, aw, ah)) = self.display_aperture {
+                            (ox as usize, oy as usize, aw as usize, ah as usize)
+                        } else {
+                            let fw = if frame.width > 0 {
+                                (frame.width as usize).min(coded_w)
+                            } else {
+                                coded_w
+                            };
+                            let fh = if frame.height > 0 {
+                                (frame.height as usize).min(coded_h)
+                            } else {
+                                coded_h
+                            };
+                            (0, 0, fw, fh)
+                        };
+                    let out_w = (vis_w & !1).max(2);
+                    let out_h = (vis_h & !1).max(2);
+                    let stride = self.stride.max(coded_w);
+                    let y_bytes = stride * coded_h;
+                    let uv_bytes = stride * (coded_h / 2);
+                    let y_start = off_y * stride + off_x;
+                    let uv_start = (off_y / 2) * stride + off_x;
+                    if slice.len() >= y_bytes + uv_bytes
+                        && y_start + (out_h - 1) * stride + out_w <= y_bytes
+                        && uv_start + ((out_h / 2) - 1) * stride + out_w <= uv_bytes
+                    {
+                        nv12_to_bgra(
+                            &slice[y_start..y_bytes],
+                            stride,
+                            &slice[y_bytes + uv_start..y_bytes + uv_bytes],
+                            stride,
+                            out_w,
+                            out_h,
+                            self.color_space,
+                            bgra_out,
+                        );
+                        decoded = Some((out_w as u32, out_h as u32));
+                    }
+                    let _ = buf.Unlock();
+                }
+            }
+
+            if !self.mft_provides_samples && self.reusable_out_sample.is_none() {
+                self.reusable_out_sample = Some(sample);
+            }
+
+            match decoded {
+                Some((w, h)) => WindowsDecodeOutcome::Frame(w, h),
+                None => WindowsDecodeOutcome::Error,
             }
         }
     }

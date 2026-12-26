@@ -85,13 +85,14 @@ const MODE_ENTRY: usize = 0x1c;
 /// Compute a macOS-safe virtual display mode from window logical points and display scale factor.
 ///
 /// Enforces integer density (`1x` or `2x` only — macOS does not round fractional scales),
-/// minimum 800x600 points, even backing dimensions, and the 3840x2160 backing ceiling.
+/// engaging `2x` Retina HiDPI at `scale_factor >= 1.5` (avoiding 2.56× oversampling at 125%
+/// Windows scaling), minimum 800x600 points, even backing dimensions, and the 3840x2160 ceiling.
 pub fn compute_virtual_display_mode(
     width_points: u16,
     height_points: u16,
     scale_factor: f32,
 ) -> VirtualDisplayMode {
-    let density: u32 = if scale_factor >= 1.2 { 2 } else { 1 };
+    let density: u32 = if scale_factor >= 1.5 { 2 } else { 1 };
     let req_w = u32::from(width_points.max(DYNAMIC_MIN_POINTS_W));
     let req_h = u32::from(height_points.max(DYNAMIC_MIN_POINTS_H));
 
@@ -1521,6 +1522,15 @@ mod tests {
         let mode = compute_virtual_display_mode(1512, 944, 2.0);
         assert_eq!(mode.pixels, (3024, 1888));
         assert_eq!(mode.scaled, (1512, 944));
+
+        // Fractional Windows DPI: 125% stays 1x (no 2.56x oversampling); 150%+ engages 2x Retina.
+        let mode_125 = compute_virtual_display_mode(1536, 864, 1.25);
+        assert_eq!(mode_125.pixels, (1536, 864));
+        assert_eq!(mode_125.scaled, (1536, 864));
+
+        let mode_150 = compute_virtual_display_mode(1440, 900, 1.5);
+        assert_eq!(mode_150.pixels, (2880, 1800));
+        assert_eq!(mode_150.scaled, (1440, 900));
 
         let msg = set_display_configuration(mode, true);
         assert_eq!(msg[0], cli_msg::SET_DISPLAY_CONFIGURATION);

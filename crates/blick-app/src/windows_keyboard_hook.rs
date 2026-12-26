@@ -12,7 +12,7 @@
 mod imp {
     use std::ffi::c_void;
     use std::ptr;
-    use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
     use std::sync::{Mutex, Once};
 
     use tokio::sync::mpsc::UnboundedSender;
@@ -35,6 +35,9 @@ mod imp {
     const VK_LWIN: u32 = 0x5B;
     const VK_RWIN: u32 = 0x5C;
     const LLKHF_INJECTED: u32 = 0x10;
+
+    const BIT_LWIN: u8 = 1 << 0;
+    const BIT_RWIN: u8 = 1 << 1;
 
     #[allow(dead_code)]
     #[repr(C)]
@@ -72,6 +75,7 @@ mod imp {
             hmod: Hinstance,
             dw_thread_id: Dword,
         ) -> Hhook;
+        fn UnhookWindowsHookEx(hhk: Hhook) -> Bool;
         fn CallNextHookEx(hhk: Hhook, n_code: i32, wparam: Wparam, lparam: Lparam) -> Lresult;
         fn GetForegroundWindow() -> Hwnd;
         fn GetWindowThreadProcessId(hwnd: Hwnd, lpdw_process_id: *mut Dword) -> Dword;
@@ -94,7 +98,12 @@ mod imp {
     static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
     static ACTIVE_OWNER_ID: AtomicU64 = AtomicU64::new(0);
     static CAPTURE_ACTIVE: AtomicBool = AtomicBool::new(false);
-    static WIN_HELD: AtomicBool = AtomicBool::new(false);
+    /// Bitmask of Win keys currently held *for the active remote session* (`BIT_LWIN | BIT_RWIN`).
+    static WIN_HELD_MASK: AtomicU8 = AtomicU8::new(0);
+    /// Bitmask of physical Win keys whose `WM_KEYDOWN` was swallowed by our hook.
+    /// Kept across focus loss so the matching `WM_KEYUP` is still swallowed instead of
+    /// leaking an orphan Win key-up to the Windows Shell (which would open the Start Menu).
+    static SWALLOWED_DOWN_MASK: AtomicU8 = AtomicU8::new(0);
     static OUR_PID: AtomicU32 = AtomicU32::new(0);
     static HOOK_INIT: Once = Once::new();
     static ACTIVE_TX: Mutex<Option<UnboundedSender<bool>>> = Mutex::new(None);
@@ -104,7 +113,7 @@ mod imp {
     }
 
     pub fn is_win_held() -> bool {
-        WIN_HELD.load(Ordering::Acquire)
+        WIN_HELD_MASK.load(Ordering::Acquire) != 0
     }
 
     pub fn activate(owner_id: u64, tx: UnboundedSender<bool>) {
@@ -119,7 +128,7 @@ mod imp {
     pub fn deactivate_if_owner(owner_id: u64) {
         if ACTIVE_OWNER_ID.load(Ordering::Acquire) == owner_id {
             CAPTURE_ACTIVE.store(false, Ordering::Release);
-            WIN_HELD.store(false, Ordering::Release);
+            WIN_HELD_MASK.store(0, Ordering::Release);
             ACTIVE_OWNER_ID.store(0, Ordering::Release);
             if let Ok(mut guard) = ACTIVE_TX.lock() {
                 *guard = None;
@@ -152,6 +161,7 @@ mod imp {
                         let _ = TranslateMessage(&msg);
                         let _ = DispatchMessageW(&msg);
                     }
+                    let _ = UnhookWindowsHookEx(hook);
                 });
         });
     }
@@ -169,11 +179,58 @@ mod imp {
 
     #[inline]
     fn notify_win_state(down: bool) {
-        if let Ok(guard) = ACTIVE_TX.try_lock()
+        // Lock hold time in `activate`/`deactivate_if_owner` is a single pointer swap (~5 ns),
+        // so blocking lock avoids dropping a Win-release event under transient contention.
+        if let Ok(guard) = ACTIVE_TX.lock()
             && let Some(ref tx) = *guard
         {
             let _ = tx.send(down);
         }
+    }
+
+    #[inline]
+    fn win_bit_for_vk(vk_code: u32) -> u8 {
+        match vk_code {
+            VK_LWIN => BIT_LWIN,
+            VK_RWIN => BIT_RWIN,
+            _ => 0,
+        }
+    }
+
+    /// Pure state transition helper (also unit-tested directly) returning
+    /// `(swallow_event, notify_remote_opt)`.
+    #[inline]
+    pub(super) fn process_win_key_transition(
+        bit: u8,
+        is_down: bool,
+        is_up: bool,
+        capture_active: bool,
+        our_foreground: bool,
+        held_mask: &AtomicU8,
+        swallowed_mask: &AtomicU8,
+    ) -> (bool, Option<bool>) {
+        if bit == 0 {
+            return (false, None);
+        }
+        if is_up {
+            let prev_swallowed = swallowed_mask.fetch_and(!bit, Ordering::AcqRel);
+            let prev_held = held_mask.fetch_and(!bit, Ordering::AcqRel);
+            let now_held = prev_held & !bit;
+            let notify = if prev_held != 0 && now_held == 0 {
+                Some(false)
+            } else {
+                None
+            };
+            let swallow = (prev_swallowed & bit) != 0 || (prev_held & bit) != 0;
+            return (swallow, notify);
+        }
+        if is_down && capture_active && our_foreground {
+            swallowed_mask.fetch_or(bit, Ordering::AcqRel);
+            let prev_held = held_mask.fetch_or(bit, Ordering::AcqRel);
+            let notify = if prev_held == 0 { Some(true) } else { None };
+            return (true, notify);
+        }
+        (false, None)
     }
 
     unsafe extern "system" fn ll_keyboard_proc(
@@ -183,30 +240,90 @@ mod imp {
     ) -> Lresult {
         if code >= 0 && lparam != 0 {
             let kb = unsafe { &*(lparam as *const KbdLlHookStruct) };
-            let is_win_key = kb.vk_code == VK_LWIN || kb.vk_code == VK_RWIN;
+            let bit = win_bit_for_vk(kb.vk_code);
             let injected = (kb.flags & LLKHF_INJECTED) != 0;
 
-            if is_win_key && !injected {
+            if bit != 0 && !injected {
                 let is_down = wparam == WM_KEYDOWN || wparam == WM_SYSKEYDOWN;
                 let is_up = wparam == WM_KEYUP || wparam == WM_SYSKEYUP;
-
-                if is_up && WIN_HELD.swap(false, Ordering::AcqRel) {
-                    notify_win_state(false);
-                    return 1;
+                let (swallow, notify) = process_win_key_transition(
+                    bit,
+                    is_down,
+                    is_up,
+                    CAPTURE_ACTIVE.load(Ordering::Acquire),
+                    is_down && is_our_window_foreground(),
+                    &WIN_HELD_MASK,
+                    &SWALLOWED_DOWN_MASK,
+                );
+                if let Some(down) = notify {
+                    notify_win_state(down);
                 }
-
-                if is_down
-                    && CAPTURE_ACTIVE.load(Ordering::Acquire)
-                    && is_our_window_foreground()
-                {
-                    if !WIN_HELD.swap(true, Ordering::AcqRel) {
-                        notify_win_state(true);
-                    }
+                if swallow {
                     return 1;
                 }
             }
         }
         unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn focus_loss_while_holding_win_still_swallows_orphan_keyup() {
+            let held = AtomicU8::new(0);
+            let swallowed = AtomicU8::new(0);
+
+            // Press LWin while capturing in foreground -> swallowed + notifies remote true.
+            assert_eq!(
+                process_win_key_transition(BIT_LWIN, true, false, true, true, &held, &swallowed),
+                (true, Some(true))
+            );
+            assert_eq!(held.load(Ordering::Acquire), BIT_LWIN);
+
+            // Simulate focus loss (`deactivate_if_owner` clears `held`, keeps `swallowed`).
+            held.store(0, Ordering::Release);
+
+            // Releasing LWin after focus loss must STILL swallow the orphan KEYUP (no Start Menu)
+            // without sending a duplicate remote notification.
+            assert_eq!(
+                process_win_key_transition(BIT_LWIN, false, true, false, false, &held, &swallowed),
+                (true, None)
+            );
+            assert_eq!(swallowed.load(Ordering::Acquire), 0);
+        }
+
+        #[test]
+        fn simultaneous_lwin_and_rwin_track_independently() {
+            let held = AtomicU8::new(0);
+            let swallowed = AtomicU8::new(0);
+
+            // Press LWin, then RWin.
+            assert_eq!(
+                process_win_key_transition(BIT_LWIN, true, false, true, true, &held, &swallowed),
+                (true, Some(true))
+            );
+            assert_eq!(
+                process_win_key_transition(BIT_RWIN, true, false, true, true, &held, &swallowed),
+                (true, None)
+            );
+
+            // Release LWin while RWin is still down: swallowed, remote stays held.
+            assert_eq!(
+                process_win_key_transition(BIT_LWIN, false, true, true, true, &held, &swallowed),
+                (true, None)
+            );
+            assert_eq!(held.load(Ordering::Acquire), BIT_RWIN);
+
+            // Release RWin: swallowed AND notifies remote false.
+            assert_eq!(
+                process_win_key_transition(BIT_RWIN, false, true, true, true, &held, &swallowed),
+                (true, Some(false))
+            );
+            assert_eq!(held.load(Ordering::Acquire), 0);
+            assert_eq!(swallowed.load(Ordering::Acquire), 0);
+        }
     }
 }
 

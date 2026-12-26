@@ -5,6 +5,8 @@
 //! Display #2's virtual-desktop origin offset (`screens[1].x, screens[1].y`).
 
 #[cfg(not(target_os = "macos"))]
+use std::collections::HashMap;
+#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -13,7 +15,7 @@ use blick_rfb::{
     apple_proto::{gesture_phase, scroll_phase},
 };
 #[cfg(not(target_os = "macos"))]
-use gpui::RenderImage;
+use gpui::{Corners, RenderImage};
 use gpui::{
     App, Bounds, Context, CursorStyle, Element, ElementId, Entity, FocusHandle, Focusable,
     GlobalElementId, Hitbox, HitboxBehavior, KeyDownEvent, KeyUpEvent, LayoutId,
@@ -31,6 +33,16 @@ use objc2_core_video::CVPixelBuffer;
 use crate::macos_surface::MetalSurface;
 use crate::screen_view::ScreenView;
 use crate::theme::Theme;
+
+#[cfg(not(target_os = "macos"))]
+struct SecondaryTileTexture {
+    pixel_x: u32,
+    pixel_y: u32,
+    width: u32,
+    height: u32,
+    border: u32,
+    image: Arc<RenderImage>,
+}
 
 /// Resolve Display #2's source rectangle `(x, y, width, height)` inside the remote Mac's
 /// composite virtual framebuffer.
@@ -109,12 +121,27 @@ pub struct VirtualDisplayWindow {
     viewport_bounds: Bounds<Pixels>,
     mouse_buttons: u8,
     last_pointer_sent: Instant,
+    macos_hotkey_owner_id: u64,
+    win_hook_owner_id: u64,
     #[cfg(target_os = "macos")]
     metal_surface: MetalSurface,
     #[cfg(target_os = "macos")]
     last_rfb_gen: u64,
     #[cfg(not(target_os = "macos"))]
-    secondary_image: Option<(u64, u32, u32, Arc<RenderImage>)>,
+    gpu_tiles: HashMap<(u32, u32), SecondaryTileTexture>,
+    #[cfg(not(target_os = "macos"))]
+    last_sec_gen: u64,
+    #[cfg(not(target_os = "macos"))]
+    sec_fb_w: u32,
+    #[cfg(not(target_os = "macos"))]
+    sec_fb_h: u32,
+}
+
+impl Drop for VirtualDisplayWindow {
+    fn drop(&mut self) {
+        crate::macos_hotkeys::deactivate_if_owner(self.macos_hotkey_owner_id);
+        crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
+    }
 }
 
 impl Focusable for VirtualDisplayWindow {
@@ -153,6 +180,36 @@ impl VirtualDisplayWindow {
             let view = cx.new(|cx| {
                 let focus_handle = cx.focus_handle();
                 focus_handle.focus(window, cx);
+                let macos_hotkey_owner_id = crate::macos_hotkeys::next_owner_id();
+                let win_hook_owner_id = crate::windows_keyboard_hook::next_owner_id();
+
+                cx.on_blur(&focus_handle, window, |this: &mut Self, _window, cx| {
+                    crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
+                    crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
+                    if let Some(primary) = this.primary.upgrade() {
+                        primary.update(cx, |screen, _cx| screen.release_all_input());
+                    }
+                })
+                .detach();
+
+                cx.on_focus(&focus_handle, window, |this: &mut Self, window, cx| {
+                    this.sync_key_capture(window, cx);
+                })
+                .detach();
+
+                cx.observe_window_activation(window, |this: &mut Self, window, cx| {
+                    if window.is_window_active() {
+                        this.sync_key_capture(window, cx);
+                    } else {
+                        crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
+                        crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
+                        if let Some(primary) = this.primary.upgrade() {
+                            primary.update(cx, |screen, _cx| screen.release_all_input());
+                        }
+                    }
+                })
+                .detach();
+
                 Self {
                     primary: weak.clone(),
                     focus_handle,
@@ -161,15 +218,46 @@ impl VirtualDisplayWindow {
                     viewport_bounds: Bounds::default(),
                     mouse_buttons: 0,
                     last_pointer_sent: Instant::now() - Duration::from_secs(1),
+                    macos_hotkey_owner_id,
+                    win_hook_owner_id,
                     #[cfg(target_os = "macos")]
                     metal_surface: MetalSurface::new(),
                     #[cfg(target_os = "macos")]
                     last_rfb_gen: 0,
                     #[cfg(not(target_os = "macos"))]
-                    secondary_image: None,
+                    gpu_tiles: HashMap::new(),
+                    #[cfg(not(target_os = "macos"))]
+                    last_sec_gen: u64::MAX,
+                    #[cfg(not(target_os = "macos"))]
+                    sec_fb_w: 0,
+                    #[cfg(not(target_os = "macos"))]
+                    sec_fb_h: 0,
                 }
             });
-            window.on_window_should_close(cx, move |_window, cx| {
+            let view_for_close = view.downgrade();
+            window.on_window_should_close(cx, move |window, cx| {
+                #[cfg(not(target_os = "macos"))]
+                if let Some(v) = view_for_close.upgrade() {
+                    v.update(cx, |this, _cx| {
+                        crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
+                        crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
+                        for (_, tile) in this.gpu_tiles.drain() {
+                            let _ = window.drop_image(tile.image);
+                        }
+                    });
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = window;
+                    if let Some(v) = view_for_close.upgrade() {
+                        v.update(cx, |this, _cx| {
+                            crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
+                            crate::windows_keyboard_hook::deactivate_if_owner(
+                                this.win_hook_owner_id,
+                            );
+                        });
+                    }
+                }
                 if let Some(primary) = weak_for_release.upgrade() {
                     primary.update(cx, |screen, _cx| {
                         screen.on_secondary_window_closed();
@@ -191,6 +279,21 @@ impl VirtualDisplayWindow {
             }
         })
         .detach();
+    }
+
+    fn sync_key_capture(&self, window: &Window, cx: &App) {
+        if let Some(primary) = self.primary.upgrade() {
+            let focused = self.focus_handle.is_focused(window);
+            primary.read(cx).sync_secondary_key_capture(
+                self.macos_hotkey_owner_id,
+                self.win_hook_owner_id,
+                window,
+                focused,
+            );
+        } else {
+            crate::macos_hotkeys::deactivate_if_owner(self.macos_hotkey_owner_id);
+            crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
+        }
     }
 
     pub fn mark_frame_ready(&mut self, cx: &mut Context<Self>) {
@@ -371,6 +474,7 @@ impl VirtualDisplayWindow {
 
 impl Render for VirtualDisplayWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_key_capture(window, cx);
         let theme = &self.theme;
         let is_fullscreen = window.is_fullscreen();
         let left_inset = if cfg!(target_os = "macos") && !is_fullscreen {
@@ -445,13 +549,14 @@ struct VirtualDisplayCanvasElement {
 }
 
 struct VirtualDisplayCanvasPrepaint {
+    #[cfg(target_os = "macos")]
     viewport: Bounds<Pixels>,
     hitbox: Hitbox,
     cursor_style: CursorStyle,
     #[cfg(target_os = "macos")]
     surface: Option<CFRetained<CVPixelBuffer>>,
     #[cfg(not(target_os = "macos"))]
-    image: Option<Arc<RenderImage>>,
+    tiles: Vec<(Bounds<Pixels>, Bounds<Pixels>, Arc<RenderImage>)>,
     bg_color: gpui::Hsla,
 }
 
@@ -527,41 +632,60 @@ impl Element for VirtualDisplayCanvasElement {
             };
 
             #[cfg(target_os = "windows")]
-            let (img_w, img_h, image) = {
-                if let Some(ref primary) = primary_opt
-                    && let Some((w, h, g, bgra)) = primary.read(cx).take_secondary_bgra()
-                    && this.secondary_image.as_ref().map(|x| x.0) != Some(g)
-                {
-                    if let Some((_, _, _, old_img)) = this.secondary_image.take() {
-                        let _ = window.drop_image(old_img);
-                    }
-                    if let Some(buf) = image::RgbaImage::from_raw(w, h, bgra) {
-                        let frame = image::Frame::new(buf);
-                        let render_img = Arc::new(RenderImage::new(vec![frame]));
-                        this.secondary_image = Some((g, w, h, render_img));
+            if let Some(ref primary) = primary_opt {
+                let cur_gen = primary.read(cx).secondary_generation();
+                if cur_gen != 0 && cur_gen != this.last_sec_gen {
+                    this.last_sec_gen = cur_gen;
+                    if let Some(delta) = primary.read(cx).pull_secondary_delta() {
+                        if delta.resized {
+                            for (_, old) in this.gpu_tiles.drain() {
+                                let _ = window.drop_image(old.image);
+                            }
+                            this.sec_fb_w = delta.fb_width;
+                            this.sec_fb_h = delta.fb_height;
+                        }
+                        for tile in delta.dirty_tiles {
+                            let padded_w = tile.width + tile.border * 2;
+                            let padded_h = tile.height + tile.border * 2;
+                            if let Some(buf) =
+                                image::RgbaImage::from_raw(padded_w, padded_h, tile.bgra)
+                            {
+                                let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
+                                if let Some(old) = this.gpu_tiles.insert(
+                                    (tile.tile_x, tile.tile_y),
+                                    SecondaryTileTexture {
+                                        pixel_x: tile.pixel_x,
+                                        pixel_y: tile.pixel_y,
+                                        width: tile.width,
+                                        height: tile.height,
+                                        border: tile.border,
+                                        image: img,
+                                    },
+                                ) {
+                                    let _ = window.drop_image(old.image);
+                                }
+                            }
+                        }
                     }
                 }
-                match &this.secondary_image {
-                    Some((_, w, h, img)) => (*w as f32, *h as f32, Some(Arc::clone(img))),
-                    None => (sw, sh, None),
-                }
-            };
-
-            #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-            let (img_w, img_h, image): (f32, f32, Option<Arc<RenderImage>>) = (sw, sh, None);
+            }
 
             #[cfg(target_os = "macos")]
             let (src_w, src_h) = (sw.max(1.0), sh.max(1.0));
             #[cfg(not(target_os = "macos"))]
-            let (src_w, src_h) = (img_w.max(1.0), img_h.max(1.0));
+            let (src_w, src_h) = if this.sec_fb_w > 1 && this.sec_fb_h > 1 {
+                (this.sec_fb_w as f32, this.sec_fb_h as f32)
+            } else {
+                (sw.max(1.0), sh.max(1.0))
+            };
 
             let avail_w = f32::from(bounds.size.width).max(1.0);
             let avail_h = f32::from(bounds.size.height).max(1.0);
             let scale = (avail_w / src_w).min(avail_h / src_h).max(0.05);
-            let draw_w = (src_w * scale).round();
-            let draw_h = (src_h * scale).round();
-            let off_x = f32::from(bounds.origin.x) + ((avail_w - draw_w) * 0.5).floor();
-            let off_y = f32::from(bounds.origin.y) + ((avail_h - draw_h) * 0.5).floor();
+            let draw_w = src_w * scale;
+            let draw_h = src_h * scale;
+            let off_x = f32::from(bounds.origin.x) + ((avail_w - draw_w) * 0.5).max(0.0);
+            let off_y = f32::from(bounds.origin.y) + ((avail_h - draw_h) * 0.5).max(0.0);
             let viewport = Bounds {
                 origin: point(px(off_x), px(off_y)),
                 size: size(px(draw_w), px(draw_h)),
@@ -569,14 +693,44 @@ impl Element for VirtualDisplayCanvasElement {
             this.viewport_bounds = viewport;
             let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
+            #[cfg(not(target_os = "macos"))]
+            let tiles = {
+                let sf = window.scale_factor().max(1.0);
+                let visible_clip = viewport.intersect(&bounds);
+                let mut tiles = Vec::with_capacity(this.gpu_tiles.len());
+                for tile in this.gpu_tiles.values() {
+                    let x0 = ((off_x + (tile.pixel_x as f32) * scale) * sf).round() / sf;
+                    let y0 = ((off_y + (tile.pixel_y as f32) * scale) * sf).round() / sf;
+                    let x1 =
+                        ((off_x + ((tile.pixel_x + tile.width) as f32) * scale) * sf).round() / sf;
+                    let y1 =
+                        ((off_y + ((tile.pixel_y + tile.height) as f32) * scale) * sf).round() / sf;
+                    let tw = (x1 - x0).max(0.0);
+                    let th = (y1 - y0).max(0.0);
+                    let tile_bounds = Bounds::new(point(px(x0), px(y0)), size(px(tw), px(th)));
+                    let tile_clip = tile_bounds.intersect(&visible_clip);
+                    if tile_clip.size.width <= px(0.0) || tile_clip.size.height <= px(0.0) {
+                        continue;
+                    }
+                    let pad = (tile.border as f32) * scale;
+                    let image_bounds = Bounds::new(
+                        point(px(x0 - pad), px(y0 - pad)),
+                        size(px(tw + 2.0 * pad), px(th + 2.0 * pad)),
+                    );
+                    tiles.push((tile_clip, image_bounds, Arc::clone(&tile.image)));
+                }
+                tiles
+            };
+
             VirtualDisplayCanvasPrepaint {
+                #[cfg(target_os = "macos")]
                 viewport,
                 hitbox,
                 cursor_style,
                 #[cfg(target_os = "macos")]
                 surface,
                 #[cfg(not(target_os = "macos"))]
-                image,
+                tiles,
                 bg_color: this.theme.canvas_bg,
             }
         })
@@ -603,11 +757,11 @@ impl Element for VirtualDisplayCanvasElement {
         }
 
         #[cfg(not(target_os = "macos"))]
-        if let Some(ref img) = prepaint.image {
+        for (tile_clip, image_bounds, img) in &prepaint.tiles {
             let _ = window.paint_image(
-                prepaint.viewport,
-                prepaint.viewport,
-                gpui::Corners::default(),
+                *tile_clip,
+                *image_bounds,
+                Corners::default(),
                 Arc::clone(img),
                 0,
                 false,
