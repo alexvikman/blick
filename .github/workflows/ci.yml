@@ -53,9 +53,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             target/
-          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            cargo-${{ runner.os }}-${{ runner.arch }}-
       - name: Clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - name: Test
@@ -90,9 +91,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             target/release/
-          key: nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            nightly-macos-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            nightly-macos-${{ runner.arch }}-
       - name: Build Blick.app, DMG installer, and app archive
         env:
           BLICK_NIGHTLY_COMMIT: ${{ github.sha }}
@@ -135,9 +137,10 @@ jobs:
             ~/.cargo/registry/index/
             ~/.cargo/registry/cache/
             target/release/
-          key: nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          key: nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: |
-            nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml') }}-
+            nightly-windows-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/config.toml') }}-
+            nightly-windows-${{ runner.arch }}-
       - name: Build Windows portable archive
         shell: pwsh
         env:
