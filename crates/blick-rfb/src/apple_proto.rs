@@ -37,6 +37,7 @@ pub mod cli_msg {
     pub const AUTO_PASTEBOARD: u8 = 0x15;
     pub const ASSIST_CURSOR: u8 = 0x16;
     pub const INPUT_EVENT_2: u8 = 0x17;
+    pub const MODIFY_SESSION: u8 = 0x19;
     pub const SET_KEYBOARD_INPUT_SOURCE: u8 = 0x1a;
     pub const SET_DISPLAY_CONFIGURATION: u8 = 0x1d;
     pub const PASTEBOARD_DATA: u8 = 0x1f;
@@ -465,6 +466,21 @@ pub fn file_url_to_posix_path(url: &str) -> Option<String> {
         return None;
     }
     Some(path)
+}
+
+/// Build an Apple `0x19` (`ModifySession`, v2) 18-byte control packet.
+///
+/// Note: Modern macOS `screensharingd` parses and drains this packet (`HandleModifySession`)
+/// as a compatibility no-op stub.
+pub fn modify_session_v2(flags: u32, property: u32, value: u32) -> [u8; 18] {
+    let mut msg = [0u8; 18];
+    msg[0] = cli_msg::MODIFY_SESSION;
+    msg[2..4].copy_from_slice(&14u16.to_be_bytes());
+    msg[4..6].copy_from_slice(&2u16.to_be_bytes());
+    msg[6..10].copy_from_slice(&flags.to_be_bytes());
+    msg[10..14].copy_from_slice(&property.to_be_bytes());
+    msg[14..18].copy_from_slice(&value.to_be_bytes());
+    msg
 }
 
 /// Build an Apple `0x26` (`HIDReport`) client message carrying a raw HID report payload
@@ -1664,6 +1680,17 @@ mod tests {
             u32::from_be_bytes(msg[d2_mode0_flags_off..d2_mode0_flags_off + 4].try_into().unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn modify_session_v2_encodes_exact_18_byte_wire_layout() {
+        let pkt = modify_session_v2(0x1, 0x0000_0002, 42);
+        assert_eq!(pkt[0], cli_msg::MODIFY_SESSION);
+        assert_eq!(u16::from_be_bytes([pkt[2], pkt[3]]), 14);
+        assert_eq!(u16::from_be_bytes([pkt[4], pkt[5]]), 2);
+        assert_eq!(u32::from_be_bytes([pkt[6], pkt[7], pkt[8], pkt[9]]), 1);
+        assert_eq!(u32::from_be_bytes([pkt[10], pkt[11], pkt[12], pkt[13]]), 2);
+        assert_eq!(u32::from_be_bytes([pkt[14], pkt[15], pkt[16], pkt[17]]), 42);
     }
 
     #[test]
