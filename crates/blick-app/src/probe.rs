@@ -477,8 +477,13 @@ async fn run_phase(
                     let ok = vt_decoder.decode(&frame).is_some();
                     #[cfg(target_os = "windows")]
                     let ok = {
-                        if mf_decoder.is_none() {
-                            mf_decoder = WindowsVideoDecoder::new(frame.width, frame.height).ok();
+                        if mf_decoder
+                            .as_ref()
+                            .is_none_or(|d| d.codec() != frame.codec)
+                        {
+                            mf_decoder =
+                                WindowsVideoDecoder::new(frame.codec, frame.width, frame.height)
+                                    .ok();
                         }
                         if let Some(ref mut dec) = mf_decoder {
                             if let Some((w, h)) = dec.decode(&frame, &mut bgra_scratch) {

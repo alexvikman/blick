@@ -604,6 +604,7 @@ impl Element for VirtualDisplayCanvasElement {
         if let Some(ref img) = prepaint.image {
             let _ = window.paint_image(
                 prepaint.viewport,
+                prepaint.viewport,
                 gpui::Corners::default(),
                 Arc::clone(img),
                 0,
