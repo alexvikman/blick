@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 
 /// GitHub repository serving Blick releases.
 pub const REPOSITORY: &str = "alexvikman/blick";
+#[cfg(any(target_os = "macos", test))]
 const EXPECTED_BUNDLE_ID: &str = "io.github.alexvikman.blick";
 const MAX_FEED_BYTES: usize = 4 * 1024 * 1024;
 const MAX_ETAG_BYTES: usize = 256;
