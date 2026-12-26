@@ -1544,3 +1544,324 @@ async fn loopback_889_drag_and_drop_roundtrip() {
     server.await.unwrap();
     session.disconnect();
 }
+
+#[tokio::test]
+async fn loopback_889_rsa_srp_type33_auth_and_encrypted_session() {
+    use blick_rfb::rsa_auth::{
+        SEC_APPLE_RSA_SRP, decrypt_pkcs1_v15_for_test, encode_pkcs1_public_key_der,
+        encode_rsa_key_reply_for_test, encode_rsa_srp_reply_for_test, test_rsa_1024_keypair,
+    };
+    use blick_rfb::srp::{
+        RFC5054_1024_N_HEX, SrpServerVerify, SrpTestServer, encode_srp_step1_challenge,
+        encode_srp_step2_verify, parse_srp_step1_request, parse_srp_step2_response,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = SessionReader::new(read_half);
+        let mut writer = SessionWriter::new(write_half);
+
+        writer.write_all(b"RFB 003.889\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let mut cli_banner = [0u8; 12];
+        reader.read_exact(&mut cli_banner).await.unwrap();
+        assert_eq!(&cli_banner, b"RFB 003.889\n");
+
+        // Advertise Type 30, 36, and 33 — Blick must prefer Type 33 (RSA-SRP).
+        writer.write_all(&[3, 30, 36, SEC_APPLE_RSA_SRP]).await.unwrap();
+        writer.flush().await.unwrap();
+        let chosen = reader.read_u8().await.unwrap();
+        assert_eq!(chosen, SEC_APPLE_RSA_SRP);
+
+        // Step 0: Client RSA key request (opcode 0)
+        let kreq_len = reader.read_u32().await.unwrap() as usize;
+        assert_eq!(kreq_len, 10);
+        let mut kreq = vec![0u8; kreq_len];
+        reader.read_exact(&mut kreq).await.unwrap();
+        assert_eq!(&kreq[2..6], b"RSA1");
+        assert_eq!(u16::from_be_bytes([kreq[6], kreq[7]]), 0);
+
+        let (rsa_n, rsa_e, rsa_d) = test_rsa_1024_keypair();
+        let pub_der = encode_pkcs1_public_key_der(&rsa_n, &rsa_e);
+        let key_reply = encode_rsa_key_reply_for_test(&pub_der);
+        writer.write_all(&key_reply).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // Step 1: Client RSA-encrypted SRP Step 1 (opcode 2)
+        let s1_len = reader.read_u32().await.unwrap() as usize;
+        let mut s1_pkt = vec![0u8; s1_len];
+        reader.read_exact(&mut s1_pkt).await.unwrap();
+        assert_eq!(&s1_pkt[2..6], b"RSA1");
+        assert_eq!(u16::from_be_bytes([s1_pkt[6], s1_pkt[7]]), 2);
+        let ct_len = u16::from_be_bytes([s1_pkt[8], s1_pkt[9]]) as usize;
+        let decrypted_step1 =
+            decrypt_pkcs1_v15_for_test(&s1_pkt[10..10 + ct_len], &rsa_d, &rsa_n).unwrap();
+        let (_, authcid, _, _) = parse_srp_step1_request(&decrypted_step1).unwrap();
+        assert_eq!(authcid, "alex");
+
+        let n_bytes: Vec<u8> = RFC5054_1024_N_HEX
+            .as_bytes()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| u8::from_str_radix(std::str::from_utf8(c).unwrap(), 16).unwrap())
+            .collect();
+        let srp_srv = SrpTestServer::new(
+            BigUint::from_bytes_be(&n_bytes),
+            BigUint::from(2u8),
+            vec![0x73u8; 32],
+            32,
+            "rsa-srp-pass",
+            &[0x44u8; 32],
+        );
+        let ch_framed = encode_srp_step1_challenge(&srp_srv.challenge()).unwrap();
+        let ch_reply = encode_rsa_srp_reply_for_test(&ch_framed[4..]);
+        writer.write_all(&ch_reply).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // Step 2: Client plaintext SRP Step 2 inside RSA1 opcode=2
+        let s2_len = reader.read_u32().await.unwrap() as usize;
+        let mut s2_pkt = vec![0u8; s2_len];
+        reader.read_exact(&mut s2_pkt).await.unwrap();
+        assert_eq!(&s2_pkt[2..6], b"RSA1");
+        assert_eq!(u16::from_be_bytes([s2_pkt[6], s2_pkt[7]]), 2);
+        let d2_len = u16::from_be_bytes([s2_pkt[8], s2_pkt[9]]) as usize;
+        let (a_pub, m1, _, _) = parse_srp_step2_response(&s2_pkt[10..10 + d2_len]).unwrap();
+        let (m2, wrap_key) = srp_srv.verify_client(&a_pub, &m1).unwrap();
+
+        let verify_framed = encode_srp_step2_verify(&SrpServerVerify {
+            m2: m2.to_vec(),
+            server_iv: vec![0x99u8; 16],
+            session_id: String::new(),
+            ttl: 0,
+        })
+        .unwrap();
+        let verify_reply = encode_rsa_srp_reply_for_test(&verify_framed[4..]);
+        writer.write_all(&verify_reply).await.unwrap();
+        writer.write_all(&0u32.to_be_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+
+        assert_eq!(reader.read_u8().await.unwrap(), 0x81);
+        let ext_name = build_extended_server_init("RSA-SRP Mac");
+        let mut init = Vec::new();
+        init.extend_from_slice(&64u16.to_be_bytes());
+        init.extend_from_slice(&64u16.to_be_bytes());
+        init.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+        init.extend_from_slice(&(ext_name.len() as u32).to_be_bytes());
+        init.extend_from_slice(&ext_name);
+        writer.write_all(&init).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut prelude = [0u8; 66 + 4 + 8 + 12 + 8];
+        reader.read_exact(&mut prelude).await.unwrap();
+        assert_eq!(prelude[0], cli_msg::VIEWER_INFO);
+        assert_eq!(prelude[78], cli_msg::SET_ENCRYPTION);
+        writer
+            .write_all(&build_rekey_fbu(&wrap_key, &TEST_SESSION_KEY, &TEST_SESSION_IV))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        reader.enable_encryption(&TEST_SESSION_KEY, TEST_SESSION_IV);
+        writer.enable_encryption(&TEST_SESSION_KEY, TEST_SESSION_IV);
+
+        for _ in 0..4 {
+            let _ = read_one_client_msg(&mut reader).await;
+        }
+        writer
+            .write_all(&build_raw_solid_fbu(64, 64, [0x22, 0x66, 0xaa, 0xff]))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let _ = done_rx.await;
+    });
+
+    let cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("rsa-srp-pass".to_string()),
+    );
+    let (session, mut rx) = RfbSession::connect(cfg);
+    let mut got_connected = false;
+    let mut got_frame = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(got_connected && got_frame) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    desktop_name,
+                    apple_889,
+                    encrypted,
+                    ..
+                } => {
+                    assert_eq!(desktop_name, "RSA-SRP Mac");
+                    assert!(apple_889);
+                    assert!(encrypted);
+                    got_connected = true;
+                }
+                RfbEvent::FrameUpdated => {
+                    let delta = session.pull_delta();
+                    assert_eq!(&delta.dirty_tiles[0].bgra[..4], &[0x22, 0x66, 0xaa, 0xff]);
+                    got_frame = true;
+                }
+                RfbEvent::Error(e) => panic!("unexpected RSA-SRP error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_connected && got_frame);
+    let _ = done_tx.send(());
+    server.await.unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_ask_for_permission_type32_and_encrypted_session() {
+    use blick_rfb::rsa_auth::{SEC_APPLE_ASK_CONTROL, SEC_APPLE_ASK_OBSERVE};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = SessionReader::new(read_half);
+        let mut writer = SessionWriter::new(write_half);
+
+        writer.write_all(b"RFB 003.889\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let mut cli_banner = [0u8; 12];
+        reader.read_exact(&mut cli_banner).await.unwrap();
+        assert_eq!(&cli_banner, b"RFB 003.889\n");
+
+        // Advertise Ask-for-Permission Observe (31) and Control (32) alongside Type 30.
+        writer
+            .write_all(&[3, 30, SEC_APPLE_ASK_OBSERVE, SEC_APPLE_ASK_CONTROL])
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let chosen = reader.read_u8().await.unwrap();
+        assert_eq!(chosen, SEC_APPLE_ASK_CONTROL);
+
+        // Send DH challenge (identical framing to Type 30).
+        let prime_bytes: [u8; 16] = [
+            0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        let generator: u16 = 5;
+        let server_priv_bytes: [u8; 16] = [
+            0x13, 0x37, 0x42, 0x01, 0xaa, 0xbb, 0xcc, 0xdd, 0x10, 0x20, 0x30, 0x40, 0x50, 0x60,
+            0x70, 0x80,
+        ];
+        let prime = BigUint::from_bytes_be(&prime_bytes);
+        let server_priv = BigUint::from_bytes_be(&server_priv_bytes);
+        let server_pub = BigUint::from(generator).modpow(&server_priv, &prime);
+        let server_pub_bytes = to_padded_be(&server_pub, 16);
+
+        writer.write_all(&generator.to_be_bytes()).await.unwrap();
+        writer.write_all(&16u16.to_be_bytes()).await.unwrap();
+        writer.write_all(&prime_bytes).await.unwrap();
+        writer.write_all(&server_pub_bytes).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut enc_creds = [0u8; 128];
+        let mut client_pub_bytes = [0u8; 16];
+        reader.read_exact(&mut enc_creds).await.unwrap();
+        reader.read_exact(&mut client_pub_bytes).await.unwrap();
+
+        let shared = BigUint::from_bytes_be(&client_pub_bytes).modpow(&server_priv, &prime);
+        let wrap_key: [u8; 16] = Md5::digest(to_padded_be(&shared, 16)).into();
+        let aes = Aes128::new(GenericArray::from_slice(&wrap_key));
+        for block in enc_creds.as_chunks_mut::<16>().0 {
+            aes.decrypt_block(GenericArray::from_mut_slice(block));
+        }
+        let name_end = enc_creds[..64].iter().position(|&b| b == 0).unwrap();
+        assert_eq!(&enc_creds[..name_end], b"Alexander Guest");
+
+        // Simulate user approving the request -> SecurityResult = 0.
+        writer.write_all(&0u32.to_be_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+
+        assert_eq!(reader.read_u8().await.unwrap(), 0x81);
+        let ext_name = build_extended_server_init("Guest Mac");
+        let mut init = Vec::new();
+        init.extend_from_slice(&64u16.to_be_bytes());
+        init.extend_from_slice(&64u16.to_be_bytes());
+        init.extend_from_slice(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0]);
+        init.extend_from_slice(&(ext_name.len() as u32).to_be_bytes());
+        init.extend_from_slice(&ext_name);
+        writer.write_all(&init).await.unwrap();
+        writer.flush().await.unwrap();
+
+        let mut prelude = [0u8; 66 + 4 + 8 + 12 + 8];
+        reader.read_exact(&mut prelude).await.unwrap();
+        assert_eq!(prelude[0], cli_msg::VIEWER_INFO);
+        assert_eq!(prelude[78], cli_msg::SET_ENCRYPTION);
+        writer
+            .write_all(&build_rekey_fbu(&wrap_key, &TEST_SESSION_KEY, &TEST_SESSION_IV))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        reader.enable_encryption(&TEST_SESSION_KEY, TEST_SESSION_IV);
+        writer.enable_encryption(&TEST_SESSION_KEY, TEST_SESSION_IV);
+
+        for _ in 0..4 {
+            let _ = read_one_client_msg(&mut reader).await;
+        }
+        writer
+            .write_all(&build_raw_solid_fbu(64, 64, [0x33, 0x77, 0xbb, 0xff]))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+
+        let _ = done_rx.await;
+    });
+
+    let mut cfg = ConnectionConfig::new("127.0.0.1", port, None, None);
+    cfg.ask_for_permission = true;
+    cfg.requester_name = Some("Alexander Guest".to_string());
+    let (session, mut rx) = RfbSession::connect(cfg);
+
+    let mut got_waiting_status = false;
+    let mut got_connected = false;
+    let mut got_frame = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !(got_connected && got_frame) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Status(s) if s.contains("Waiting for user on remote Mac") => {
+                    got_waiting_status = true;
+                }
+                RfbEvent::Connected {
+                    desktop_name,
+                    apple_889,
+                    encrypted,
+                    ..
+                } => {
+                    assert_eq!(desktop_name, "Guest Mac");
+                    assert!(apple_889);
+                    assert!(encrypted);
+                    got_connected = true;
+                }
+                RfbEvent::FrameUpdated => {
+                    let delta = session.pull_delta();
+                    assert_eq!(&delta.dirty_tiles[0].bgra[..4], &[0x33, 0x77, 0xbb, 0xff]);
+                    got_frame = true;
+                }
+                RfbEvent::Error(e) => panic!("unexpected Ask-for-Permission error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_waiting_status && got_connected && got_frame);
+    let _ = done_tx.send(());
+    server.await.unwrap();
+    session.disconnect();
+}

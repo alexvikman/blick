@@ -124,6 +124,9 @@ pub struct MacHost {
     /// Optional per-Mac display mode override (`None` inherits `LocalAppConfig::default_display_mode`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_mode: Option<DisplayMode>,
+    /// Use Ask-for-Permission guest access (`DHAskUser` Type 31/32) instead of password auth.
+    #[serde(default)]
+    pub ask_for_permission: bool,
     #[serde(default)]
     pub default_quality: QualityPreset,
     #[serde(default)]
@@ -170,6 +173,7 @@ impl MacHost {
             pinned_observe: false,
             high_performance: false,
             display_mode: None,
+            ask_for_permission: false,
             default_quality: QualityPreset::Auto,
             default_scaling: ScalingMode::Fit,
             notes: String::new(),

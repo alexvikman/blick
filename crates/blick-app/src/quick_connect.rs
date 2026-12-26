@@ -60,6 +60,7 @@ pub struct QuickConnectModal {
     quality: QualityProfile,
     display_mode: DisplayMode,
     observe_only: bool,
+    ask_for_permission: bool,
     open_in_new_window: bool,
     error: Option<String>,
 }
@@ -107,6 +108,7 @@ impl QuickConnectModal {
             quality: QualityProfile::Auto,
             display_mode: default_display_mode,
             observe_only: false,
+            ask_for_permission: false,
             open_in_new_window: false,
             error: None,
         }
@@ -170,11 +172,15 @@ impl QuickConnectModal {
             }
         };
 
-        let mut config = ConnectionConfig::new(host, port, username, password);
+        let mut config = ConnectionConfig::new(host, port, username.clone(), password);
         config.quality = self.quality;
         config.virtual_display = self.display_mode.is_virtual_hp();
         config.high_performance = self.display_mode.is_virtual_hp();
         config.observe_only = self.observe_only;
+        config.ask_for_permission = self.ask_for_permission;
+        if self.ask_for_permission {
+            config.requester_name = username;
+        }
 
         self.error = None;
         cx.emit(QuickConnectEvent::Connect {
@@ -265,7 +271,7 @@ impl Render for QuickConnectModal {
                                         div()
                                             .text_size(px(12.0))
                                             .text_color(theme.text_muted)
-                                            .child("Apple Remote Desktop (ARD Type 30) & VNC"),
+                                            .child("Apple Remote Desktop (RSA-SRP / SRP / DH / Ask Permission) & VNC"),
                                     ),
                             )
                             .child(
@@ -351,36 +357,46 @@ impl Render for QuickConnectModal {
                                 div()
                                     .text_size(px(11.0))
                                     .text_color(theme.text_secondary)
-                                    .child("macOS Username (leave blank for legacy VNC password)"),
+                                    .child(if self.ask_for_permission {
+                                        "Your Display Name (optional, shown on remote Mac)"
+                                    } else {
+                                        "macOS Username (leave blank for legacy VNC password)"
+                                    }),
                             )
                             .child(self.username.render(
-                                "e.g. alex",
+                                if self.ask_for_permission {
+                                    "e.g. Alexander (optional)"
+                                } else {
+                                    "e.g. alex"
+                                },
                                 active == ActiveField::Username,
                                 theme,
                             )),
                     )
-                    .child(
-                        div()
-                            .id("qc-field-pass")
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.active_field = ActiveField::Password;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Password"),
-                            )
-                            .child(self.password.render(
-                                "macOS account or VNC password",
-                                active == ActiveField::Password,
-                                theme,
-                            )),
-                    )
+                    .when(!self.ask_for_permission, |el| {
+                        el.child(
+                            div()
+                                .id("qc-field-pass")
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.active_field = ActiveField::Password;
+                                    cx.notify();
+                                }))
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(theme.text_secondary)
+                                        .child("Password"),
+                                )
+                                .child(self.password.render(
+                                    "macOS account or VNC password",
+                                    active == ActiveField::Password,
+                                    theme,
+                                )),
+                        )
+                    })
                     // Options row
                     .child(
                         div()
@@ -426,6 +442,25 @@ impl Render for QuickConnectModal {
                                 theme,
                                 cx.listener(|this, _, _, cx| {
                                     this.observe_only = !this.observe_only;
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(option_chip(
+                                "qc-opt-ask",
+                                if self.ask_for_permission {
+                                    "Auth: Ask Permission".to_string()
+                                } else {
+                                    "Auth: Password".to_string()
+                                },
+                                self.ask_for_permission,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.ask_for_permission = !this.ask_for_permission;
+                                    if this.ask_for_permission
+                                        && this.active_field == ActiveField::Password
+                                    {
+                                        this.active_field = ActiveField::Username;
+                                    }
                                     cx.notify();
                                 }),
                             ))

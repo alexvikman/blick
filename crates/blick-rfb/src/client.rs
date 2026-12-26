@@ -39,6 +39,10 @@ use crate::file_copy::{
 use crate::framebuffer::Framebuffer;
 use crate::profiler::SessionProfiler;
 use crate::record::{SessionReader, SessionWriter, unwrap_rekey};
+use crate::rsa_auth::{
+    MAX_RSA_MESSAGE_BYTES, SEC_APPLE_ASK_CONTROL, SEC_APPLE_ASK_OBSERVE, SEC_APPLE_RSA_SRP,
+    encode_rsa_key_request, encode_rsa_srp_packet, parse_rsa_key_reply, parse_rsa_srp_reply,
+};
 use crate::srp::{
     self, MAX_SRP_MESSAGE_BYTES, SEC_APPLE_SRP, compute_srp_client_response,
     encode_srp_step1_request, parse_srp_step1_challenge, parse_srp_step2_verify,
@@ -162,8 +166,9 @@ async fn run_session_inner(
         .as_deref()
         .is_some_and(|p| !p.is_empty());
 
-    // Negotiate Apple RFB 003.889 whenever talking to a Mac with macOS credentials (Type 30 ARD).
-    let mut apple_889 = server_is_apple && has_user && has_pass;
+    // Negotiate Apple RFB 003.889 whenever talking to a Mac with macOS credentials or
+    // Ask-for-Permission guest access (`DHAskUser` 31/32).
+    let mut apple_889 = server_is_apple && (config.ask_for_permission || (has_user && has_pass));
     debug!(
         banner = %banner_str.trim(),
         server_is_apple,
@@ -193,7 +198,24 @@ async fn run_session_inner(
     reader.read_exact(&mut offered).await?;
     debug!(?offered, "Server offered RFB security types");
 
-    let chosen = if has_user && has_pass && offered.contains(&SEC_APPLE_SRP) {
+    let chosen = if config.ask_for_permission {
+        if config.observe_only && offered.contains(&SEC_APPLE_ASK_OBSERVE) {
+            SEC_APPLE_ASK_OBSERVE
+        } else if !config.observe_only && offered.contains(&SEC_APPLE_ASK_CONTROL) {
+            SEC_APPLE_ASK_CONTROL
+        } else if offered.contains(&SEC_APPLE_ASK_OBSERVE) {
+            SEC_APPLE_ASK_OBSERVE
+        } else if offered.contains(&SEC_APPLE_ASK_CONTROL) {
+            SEC_APPLE_ASK_CONTROL
+        } else {
+            return Err(RfbError::AuthFailed(
+                "Remote Mac does not allow Ask-for-Permission guest access (enable 'Anyone may request permission to control screen' in macOS Screen Sharing settings)."
+                    .to_string(),
+            ));
+        }
+    } else if has_user && has_pass && offered.contains(&SEC_APPLE_RSA_SRP) {
+        SEC_APPLE_RSA_SRP
+    } else if has_user && has_pass && offered.contains(&SEC_APPLE_SRP) {
         SEC_APPLE_SRP
     } else if has_user && has_pass && offered.contains(&SEC_APPLE_DH) {
         SEC_APPLE_DH
@@ -201,9 +223,13 @@ async fn run_session_inner(
         SEC_VNC_AUTH
     } else if config.allow_no_auth && offered.contains(&SEC_NONE) {
         SEC_NONE
-    } else if offered.contains(&SEC_APPLE_SRP) || offered.contains(&SEC_APPLE_DH) {
+    } else if offered.contains(&SEC_APPLE_RSA_SRP)
+        || offered.contains(&SEC_APPLE_SRP)
+        || offered.contains(&SEC_APPLE_DH)
+    {
         return Err(RfbError::AuthFailed(
-            "This Mac requires a macOS username and password (ARD authentication).".to_string(),
+            "This Mac requires a macOS username and password (or enable Ask for Permission)."
+                .to_string(),
         ));
     } else if offered.contains(&SEC_VNC_AUTH) {
         return Err(RfbError::AuthFailed(
@@ -215,7 +241,14 @@ async fn run_session_inner(
         )));
     };
 
-    if chosen != SEC_APPLE_SRP && chosen != SEC_APPLE_DH {
+    if !matches!(
+        chosen,
+        SEC_APPLE_RSA_SRP
+            | SEC_APPLE_SRP
+            | SEC_APPLE_DH
+            | SEC_APPLE_ASK_OBSERVE
+            | SEC_APPLE_ASK_CONTROL
+    ) {
         apple_889 = false;
     }
 
@@ -223,6 +256,7 @@ async fn run_session_inner(
     writer.flush().await?;
 
     let mut ard_wrap_key: Option<Zeroizing<[u8; 16]>> = None;
+    let mut waiting_for_permission = false;
     match chosen {
         SEC_NONE => {}
         SEC_VNC_AUTH => {
@@ -232,6 +266,99 @@ async fn run_session_inner(
             let resp = compute_vnc_des_response(&challenge, pass);
             writer.write_all(&resp).await?;
             writer.flush().await?;
+        }
+        SEC_APPLE_RSA_SRP => {
+            let user = config.username.as_deref().unwrap_or_default();
+            let pass = Zeroizing::new(config.password.as_deref().unwrap_or_default().to_string());
+
+            // Step 0: fetch the remote Mac's RSA host public key.
+            let key_req = encode_rsa_key_request();
+            writer.write_all(&key_req).await?;
+            writer.flush().await?;
+
+            let key_reply_len = reader.read_u32().await? as usize;
+            if !(7..=MAX_RSA_MESSAGE_BYTES).contains(&key_reply_len) {
+                return Err(RfbError::Protocol(format!(
+                    "invalid RSA key reply length ({key_reply_len} bytes)"
+                )));
+            }
+            let mut key_reply_buf = vec![0u8; key_reply_len];
+            reader.read_exact(&mut key_reply_buf).await?;
+            let host_rsa_key = parse_rsa_key_reply(&key_reply_buf)?;
+            debug!(
+                rsa_bits = host_rsa_key.n.bits(),
+                fingerprint = %host_rsa_key.fingerprint_colon_hex(),
+                "Received RFB 003.889 RSA host public key (Type 33)"
+            );
+
+            // Step 1: RSAES-PKCS1-v1_5 encrypt the SASL-SRP Step 1 request body (hiding username).
+            let step1_framed = encode_srp_step1_request(user)?;
+            let step1_body = &step1_framed[4..];
+            let step1_ct = host_rsa_key.encrypt_pkcs1_v15(step1_body)?;
+            let step1_pkt = encode_rsa_srp_packet(&step1_ct)?;
+            writer.write_all(&step1_pkt).await?;
+            writer.flush().await?;
+
+            // Step 1 reply: read server SendLengthDataResponse containing SRP Step 1 challenge.
+            let ch_reply_len = reader.read_u32().await? as usize;
+            if !(6..=MAX_RSA_MESSAGE_BYTES).contains(&ch_reply_len) {
+                return Err(RfbError::Protocol(format!(
+                    "invalid RSA-SRP challenge reply length ({ch_reply_len} bytes)"
+                )));
+            }
+            let mut ch_reply_buf = vec![0u8; ch_reply_len];
+            reader.read_exact(&mut ch_reply_buf).await?;
+            let ch_srp = parse_rsa_srp_reply(&ch_reply_buf)?;
+            let challenge = parse_srp_step1_challenge(ch_srp)?;
+            debug!(
+                prime_bits = challenge.n.bits(),
+                salt_len = challenge.salt.len(),
+                iterations = challenge.iterations,
+                options = %challenge.server_options,
+                "Received RFB 003.889 RSA-SRP Type 33 challenge"
+            );
+
+            // Offload PBKDF2-HMAC-SHA512 + 4096-bit SRP-6a math to a blocking thread.
+            let (step2_framed, pending_verify) = tokio::task::spawn_blocking(move || {
+                compute_srp_client_response(&challenge, &pass)
+            })
+            .await
+            .map_err(|e| RfbError::Crypto(format!("RSA-SRP worker task failed: {e}")))??;
+
+            // Step 2: send plaintext SASL-SRP Step 2 body inside RSA1 opcode=2 packet.
+            let step2_pkt = encode_rsa_srp_packet(&step2_framed[4..])?;
+            writer.write_all(&step2_pkt).await?;
+            writer.flush().await?;
+
+            // Step 2 reply: read server SendLengthDataResponse containing SRP Step 2 verify.
+            let v_reply_len = reader.read_u32().await? as usize;
+            if v_reply_len == 1 {
+                return Err(RfbError::AuthFailed(
+                    "Authentication rejected by remote Mac (check credentials and Screen Sharing / Remote Management permissions)".to_string(),
+                ));
+            }
+            if !(6..=MAX_RSA_MESSAGE_BYTES).contains(&v_reply_len) {
+                return Err(RfbError::Protocol(format!(
+                    "invalid RSA-SRP verification reply length ({v_reply_len} bytes)"
+                )));
+            }
+            let mut v_reply_buf = vec![0u8; v_reply_len];
+            reader.read_exact(&mut v_reply_buf).await?;
+            let v_srp = parse_rsa_srp_reply(&v_reply_buf)?;
+            if v_srp.is_empty() {
+                // Server sends an empty opcode=2 reply immediately before SecurityResult=1 on bad password.
+                let _ = reader.read_u32().await;
+                return Err(RfbError::AuthFailed(
+                    "Authentication rejected by remote Mac (check credentials and Screen Sharing / Remote Management permissions)".to_string(),
+                ));
+            }
+            let server_verify = parse_srp_step2_verify(v_srp)?;
+            let wrap_key = pending_verify.verify_server(&server_verify)?;
+            debug!(
+                ttl = server_verify.ttl,
+                "RFB 003.889 RSA-SRP Type 33 mutual authentication verified"
+            );
+            ard_wrap_key = Some(wrap_key);
         }
         SEC_APPLE_SRP => {
             let user = config.username.as_deref().unwrap_or_default();
@@ -295,7 +422,7 @@ async fn run_session_inner(
             let _ = srp::SEC_APPLE_SRP;
             ard_wrap_key = Some(wrap_key);
         }
-        SEC_APPLE_DH => {
+        SEC_APPLE_DH | SEC_APPLE_ASK_OBSERVE | SEC_APPLE_ASK_CONTROL => {
             let generator = reader.read_u16().await?;
             let key_len = reader.read_u16().await? as usize;
             if !(16..=1024).contains(&key_len) {
@@ -308,22 +435,61 @@ async fn run_session_inner(
             reader.read_exact(&mut prime).await?;
             reader.read_exact(&mut server_pub).await?;
 
-            let user = config.username.as_deref().unwrap_or_default();
-            let pass = config.password.as_deref().unwrap_or_default();
+            let (user, pass) = if chosen == SEC_APPLE_DH {
+                (
+                    config.username.as_deref().unwrap_or_default(),
+                    config.password.as_deref().unwrap_or_default(),
+                )
+            } else {
+                waiting_for_permission = true;
+                let requester = config
+                    .requester_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| config.username.as_deref().filter(|s| !s.trim().is_empty()))
+                    .unwrap_or("Blick");
+                (requester, "")
+            };
             let ard = compute_ard_auth(generator, &prime, &server_pub, user, pass)?;
 
             writer.write_all(&ard.encrypted_credentials).await?;
             writer.write_all(&ard.client_public_key).await?;
             writer.flush().await?;
             ard_wrap_key = Some(ard.wrap_key);
+
+            if waiting_for_permission {
+                let mode_label = if chosen == SEC_APPLE_ASK_OBSERVE {
+                    "observe"
+                } else {
+                    "control"
+                };
+                let _ = event_tx.send(RfbEvent::Status(format!(
+                    "Waiting for user on remote Mac to accept {mode_label} request…"
+                )));
+            }
         }
         _ => unreachable!(),
     }
 
-    // SecurityResult
-    let sec_result = reader.read_u32().await?;
+    // SecurityResult (cancelable while waiting for Ask-for-Permission approval on remote Mac)
+    let sec_result = if waiting_for_permission {
+        tokio::select! {
+            res = reader.read_u32() => res?,
+            cmd = cmd_rx.recv() => {
+                if matches!(cmd, None | Some(RfbCommand::Disconnect)) {
+                    return Ok(());
+                }
+                reader.read_u32().await?
+            }
+        }
+    } else {
+        reader.read_u32().await?
+    };
     if sec_result != 0 {
-        let reason = if apple_889 {
+        let reason = if waiting_for_permission {
+            "Screen sharing permission request was declined or timed out on the remote Mac."
+                .to_string()
+        } else if apple_889 {
             "Authentication rejected by remote Mac (check credentials and Screen Sharing / Remote Management permissions)".to_string()
         } else {
             read_rfb_string(&mut reader)

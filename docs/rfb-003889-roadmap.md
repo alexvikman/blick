@@ -15,7 +15,7 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 | 5 | High Performance Media Parity (Windows AAC-ELD Audio, Multi-Virtual-Display `video2_port`, HDR 10-bit HEVC, Multi-Tile Decode) | **Done** | `blick-rfb`, `blick-app` |
 | 6 | Modern SRP Authentication (Security Type `36`) | **Done** | `blick-rfb` |
 | 7 | Window-Aware Drag & Drop (`DragEvent` / `DropEvent` / `0x20` `ServerSentDrag`) | **Done** | `blick-rfb`, `blick-app` |
-| 8 | RSA-Protected SRP & Ask-for-Permission (Security Type `35` + `DHAskUser` `31`/`32`) | Planned | `blick-rfb`, `blick-app` |
+| 8 | RSA-Protected SRP & Ask-for-Permission (Security Type `33` + `DHAskUser` `31`/`32`) | **Done** | `blick-rfb`, `blick-vault`, `blick-app` |
 | 9 | Dedicated Pop-Out Window for Virtual Display #2 (`video2_port`) | Planned | `blick-app` |
 | 10 | Observe-Mode Assist Cursor (`AssistCursor`) | Planned | `blick-rfb`, `blick-app` |
 | 11 | Windows Optional Hardware HEVC (H.265) Decoder | Planned | `blick-app`, `blick-rfb` |
@@ -139,17 +139,17 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 
 ---
 
-## 8. RSA-Protected SRP & Ask-for-Permission (Security Type `35` + `DHAskUser` `31`/`32`)
+## 8. RSA-Protected SRP & Ask-for-Permission (Security Type `33` + `DHAskUser` `31`/`32`)
 
-**Goal:** Encrypt the initial SRP identity exchange (username) using the server's RSA public key via Security Type `35`, and support interactive "Ask for permission" guest access (`31`/`32`) without a password.
+**Goal:** Encrypt the initial SRP identity exchange (username) using the server's RSA public key via Security Type `33` (`0x21`, `RSA1`), and support interactive "Ask for permission" guest access (`31`/`32`) without a password.
 
 ### Scope
-- Reverse-engineer Security Type `35` (`SendRSAResponse` / `SendRSAResponseSRPAuthentication`) RSA public-key fetch, OAEP/PKCS1 padding, and SRP handoff, plus `DHAskUser` (`31`/`32`) status/decision flow.
-- Implement pure-Rust RSA encryption inside `blick-rfb` (`#![forbid(unsafe_code)]`) with host public-key caching / TOFU verification and seamless fallback to Type `36` -> Type `30` -> Type `2`.
+- Reverse-engineer Security Type `33` (`SendRSAResponse` / `SendRSAResponseSRPAuthentication`) RSA public-key fetch, PKCS#1 v1.5 encryption, and SRP handoff, plus `DHAskUser` (`31`/`32`) status/decision flow.
+- Implement pure-Rust ASN.1 DER RSA public-key parsing (PKCS#1 & X.509 SPKI) and RSAES-PKCS1-v1_5 encryption inside `blick-rfb` (`#![forbid(unsafe_code)]`) with SHA-256 host key fingerprinting and seamless fallback to Type `36` -> Type `30` -> Type `2`.
 - Surface an "Ask for permission" connect option in Blick's Quick Connect / Host Editor when connecting without a password.
 
 ### Verification
-- Unit tests + encrypted loopback handshake tests for Type `35` and Ask-for-Permission, plus live `--probe` verification against macOS Screen Sharing.
+- Unit tests + encrypted loopback handshake tests for Type `33` and Ask-for-Permission (`31`/`32`), plus live `--probe` verification against macOS Screen Sharing (verified RSA-2048 + 4096-bit SRP-6a).
 
 ---
 

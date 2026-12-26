@@ -58,6 +58,7 @@ pub struct HostEditorModal {
     ssh_host: TextField,
     ssh_user: TextField,
     pinned_observe: bool,
+    ask_for_permission: bool,
     display_mode: Option<DisplayMode>,
     active: Field,
     error: Option<String>,
@@ -102,6 +103,7 @@ impl HostEditorModal {
             ssh_host: TextField::with_text(host.ssh_host.clone().unwrap_or_default(), false),
             ssh_user: TextField::with_text(host.ssh_username.clone().unwrap_or_default(), false),
             pinned_observe: host.pinned_observe,
+            ask_for_permission: host.ask_for_permission,
             display_mode: host.display_mode.or_else(|| {
                 host.high_performance
                     .then_some(DisplayMode::VirtualHighPerformance)
@@ -182,6 +184,7 @@ impl HostEditorModal {
         host.ssh_host = opt(self.ssh_host.text());
         host.ssh_username = opt(self.ssh_user.text());
         host.pinned_observe = self.pinned_observe;
+        host.ask_for_permission = self.ask_for_permission;
         host.display_mode = self.display_mode;
         host.high_performance = self
             .display_mode
@@ -418,6 +421,20 @@ impl Render for HostEditorModal {
                                         }
                                         Some(DisplayMode::VirtualHighPerformance) => None,
                                     };
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(toggle_pill(
+                                "he-ask-perm",
+                                if self.ask_for_permission {
+                                    "[x] Ask for Permission (No Password)"
+                                } else {
+                                    "[ ] Ask for Permission (No Password)"
+                                },
+                                self.ask_for_permission,
+                                theme,
+                                cx.listener(|this, _, _, cx| {
+                                    this.ask_for_permission = !this.ask_for_permission;
                                     cx.notify();
                                 }),
                             ))

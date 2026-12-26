@@ -14,6 +14,7 @@ pub mod framebuffer;
 pub mod keysym;
 pub mod profiler;
 pub mod record;
+pub mod rsa_auth;
 pub mod srp;
 
 use std::fmt;
@@ -114,6 +115,11 @@ pub struct ConnectionConfig {
     pub hdr: bool,
     /// Number of virtual displays to request via `0x1d` (`1` or `2`).
     pub virtual_display_count: u8,
+    /// When true, request Ask-for-Permission guest access (`DHAskUser` Type `31`/`32`) instead of
+    /// password authentication. No macOS password is required.
+    pub ask_for_permission: bool,
+    /// Optional requester display name sent in `DHAskUser` (`31`/`32`); falls back to `username`.
+    pub requester_name: Option<String>,
 }
 
 impl ConnectionConfig {
@@ -142,6 +148,8 @@ impl ConnectionConfig {
             preferred_media_codec,
             hdr: false,
             virtual_display_count: 1,
+            ask_for_permission: false,
+            requester_name: None,
         }
     }
 }
@@ -166,6 +174,9 @@ impl Drop for ConnectionConfig {
         }
         if let Some(ref mut p) = self.password {
             p.zeroize();
+        }
+        if let Some(ref mut r) = self.requester_name {
+            r.zeroize();
         }
     }
 }

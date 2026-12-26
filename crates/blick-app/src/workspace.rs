@@ -2864,6 +2864,10 @@ fn build_host_connection(
     );
     conn.quality = map_quality_preset(host.default_quality);
     conn.observe_only = observe_only;
+    conn.ask_for_permission = host.ask_for_permission;
+    if host.ask_for_permission {
+        conn.requester_name = host.username.clone();
+    }
     let virtual_hp = host.resolved_display_mode(default_display_mode).is_virtual_hp();
     conn.virtual_display = virtual_hp;
     conn.high_performance = virtual_hp;

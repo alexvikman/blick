@@ -188,6 +188,10 @@ impl ObserveGridView {
         );
         cfg.quality = QualityProfile::LowBandwidth;
         cfg.observe_only = true;
+        cfg.ask_for_permission = slot.host.ask_for_permission;
+        if slot.host.ask_for_permission {
+            cfg.requester_name = slot.host.username.clone();
+        }
 
         let (session, mut rx) = RfbSession::connect(cfg);
         slot.session = Some(session);
