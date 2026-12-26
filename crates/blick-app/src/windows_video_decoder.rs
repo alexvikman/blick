@@ -790,9 +790,8 @@ impl WindowsVideoDecoder {
                         let out_w = (vis_w & !1).max(2);
                         let out_h = (vis_h & !1).max(2);
                         let stride = self.stride.max(coded_w);
-                        let bounds_ok = coded_w >= 2
-                            && coded_h >= 2
-                            && stride
+                        let bounds_ok = if coded_w >= 2 && coded_h >= 2 {
+                            stride
                                 .checked_mul(coded_h)
                                 .zip(stride.checked_mul(coded_h / 2))
                                 .and_then(|(y_bytes, uv_bytes)| {
@@ -810,7 +809,10 @@ impl WindowsVideoDecoder {
                                         && y_end <= y_bytes
                                         && uv_end <= uv_bytes)
                                         .then_some((y_bytes, uv_bytes, y_start, uv_start))
-                                });
+                                })
+                        } else {
+                            None
+                        };
                         if let Some((y_bytes, uv_bytes, y_start, uv_start)) = bounds_ok {
                             let _ = nv12_cache.diff_nv12(
                                 &slice[y_start..y_bytes],
