@@ -7,6 +7,7 @@ mod actions;
 mod command_palette;
 mod file_transfer;
 mod host_editor;
+mod macos_hotkeys;
 #[cfg(target_os = "macos")]
 mod macos_surface;
 mod observe_grid;
@@ -91,7 +92,10 @@ fn main() {
         actions::bind_default_keys(cx);
         configure_menus(cx);
 
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        cx.on_action(|_: &Quit, cx| {
+            macos_hotkeys::restore_all();
+            cx.quit();
+        });
         cx.on_action(|_: &NewWindow, cx| open_main_window(cx));
         cx.on_action(|_: &CloseWindow, cx| {
             if let Some(window) = cx.active_window() {

@@ -1,25 +1,25 @@
 //! Interactive remote Mac screen view with zero-copy Metal `CVPixelBuffer` presentation
 //! on macOS, dirty-tile GPU rendering on Windows, and full Apple `RFB 003.889` input forwarding.
 
-#[cfg(not(target_os = "macos"))]
 use std::collections::HashMap;
+#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
     ConnectionConfig, ModifierState, QualityProfile, RemoteScreen, RfbEvent, RfbSession,
-    SessionStats, gpui_key_to_keysym, x11,
+    SessionStats, gpui_key_to_keysym_for_mode, x11,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
 #[cfg(not(target_os = "macos"))]
-use gpui::Corners;
+use gpui::{Corners, RenderImage};
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Element, ElementId, Entity, EventEmitter,
-    FocusHandle, Focusable, GlobalElementId, KeyDownEvent, KeyUpEvent, LayoutId,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, RenderImage, ScrollDelta, ScrollEvent, SharedString, Style, Task, Window, div,
-    fill, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity, EventEmitter,
+    FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, KeyDownEvent, KeyUpEvent,
+    LayoutId, ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, Task, Window, div, fill, point,
+    prelude::*, px, relative, size,
 };
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
@@ -58,15 +58,6 @@ struct TileTexture {
     pixel_y: u32,
     width: u32,
     height: u32,
-    image: Arc<RenderImage>,
-}
-
-struct CursorTexture {
-    generation: u64,
-    width: u32,
-    height: u32,
-    hotspot_x: u32,
-    hotspot_y: u32,
     image: Arc<RenderImage>,
 }
 
@@ -135,7 +126,8 @@ pub struct ScreenView {
     surface_dirty: bool,
     #[cfg(not(target_os = "macos"))]
     gpu_tiles: HashMap<(u32, u32), TileTexture>,
-    gpu_cursor: Option<CursorTexture>,
+    remote_cursor_gen: u64,
+    remote_cursor_style: CursorStyle,
     last_pulled_gen: u64,
     viewport_bounds: Bounds<Pixels>,
     viewport_scale: f32,
@@ -146,7 +138,12 @@ pub struct ScreenView {
     last_pointer_sent: Instant,
     last_local_modifiers: ModifierState,
     remote_modifiers: ModifierState,
+    /// Exact X11 keysym sent on `key_down` per logical key so `key_up` and Command-up flush
+    /// always release the matching keysym (preventing stuck keys on Shift release or macOS
+    /// withheld keyup during Command chords).
+    pressed_keys: HashMap<String, u32>,
     last_remote_clipboard: Option<String>,
+    macos_hotkey_owner_id: u64,
     win_hook_owner_id: u64,
     win_hook_tx: tokio::sync::mpsc::UnboundedSender<bool>,
     _win_hook_task: Option<Task<()>>,
@@ -154,6 +151,7 @@ pub struct ScreenView {
 
 impl Drop for ScreenView {
     fn drop(&mut self) {
+        crate::macos_hotkeys::deactivate_if_owner(self.macos_hotkey_owner_id);
         crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
     }
 }
@@ -205,29 +203,32 @@ impl ScreenView {
         let quality = config.quality;
         let observe_only = config.observe_only;
 
-        // Release any held remote modifiers and disable Windows Win-key capture on blur.
+        // Release any held remote keys/modifiers and disable OS-level hotkey capture on blur.
         let _blur_sub = cx.on_blur(&focus_handle, window, |this, _window, _cx| {
+            crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
             crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
             this.release_all_modifiers();
         });
         _blur_sub.detach();
 
         let _focus_sub = cx.on_focus(&focus_handle, window, |this, window, _cx| {
-            this.sync_windows_key_hook(window);
+            this.sync_system_key_capture(window);
         });
         _focus_sub.detach();
 
-        // Keep Windows Win-key hook & remote modifiers in sync across Alt+Tab / OS window activation.
+        // Keep OS-level hotkey capture & remote modifiers in sync across Alt+Tab / Cmd+Tab.
         let _win_act_sub = cx.observe_window_activation(window, |this, window, _cx| {
             if window.is_window_active() {
-                this.sync_windows_key_hook(window);
+                this.sync_system_key_capture(window);
             } else {
+                crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
                 crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
                 this.release_all_modifiers();
             }
         });
         _win_act_sub.detach();
 
+        let macos_hotkey_owner_id = crate::macos_hotkeys::next_owner_id();
         let win_hook_owner_id = crate::windows_keyboard_hook::next_owner_id();
         let (win_hook_tx, mut win_hook_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
         let win_hook_task = if cfg!(target_os = "windows") {
@@ -292,7 +293,8 @@ impl ScreenView {
             surface_dirty: true,
             #[cfg(not(target_os = "macos"))]
             gpu_tiles: HashMap::new(),
-            gpu_cursor: None,
+            remote_cursor_gen: 0,
+            remote_cursor_style: CursorStyle::Arrow,
             last_pulled_gen: u64::MAX,
             viewport_bounds: Bounds::default(),
             viewport_scale: 1.0,
@@ -301,7 +303,9 @@ impl ScreenView {
             last_pointer_sent: Instant::now() - Duration::from_secs(1),
             last_local_modifiers: ModifierState::default(),
             remote_modifiers: ModifierState::default(),
+            pressed_keys: HashMap::new(),
             last_remote_clipboard: None,
+            macos_hotkey_owner_id,
             win_hook_owner_id,
             win_hook_tx,
             _win_hook_task: win_hook_task,
@@ -536,9 +540,8 @@ impl ScreenView {
         for (_, tile) in self.gpu_tiles.drain() {
             let _ = window.drop_image(tile.image);
         }
-        if let Some(cursor) = self.gpu_cursor.take() {
-            let _ = window.drop_image(cursor.image);
-        }
+        #[cfg(target_os = "macos")]
+        let _ = window;
     }
 
     /// Force a full GPU refresh (useful after switching back to this tab).
@@ -554,6 +557,7 @@ impl ScreenView {
 
     /// Disconnect the active RFB session and any encrypted SSH tunnel cleanly.
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+        crate::macos_hotkeys::deactivate_if_owner(self.macos_hotkey_owner_id);
         crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
         self.release_all_modifiers();
         if let Some(session) = self.session.take() {
@@ -803,18 +807,29 @@ impl ScreenView {
         Some((rx, ry))
     }
 
-    fn sync_windows_key_hook(&self, window: &Window) {
-        let should_capture = cfg!(target_os = "windows")
-            && !self.observe_only
+    fn sync_system_key_capture(&self, window: &Window) {
+        let should_capture = !self.observe_only
             && self.session.is_some()
             && self.state == ConnectionState::Connected
             && (self.keyboard_capture || window.is_fullscreen())
             && window.is_window_active()
             && self.focus_handle.is_focused(window);
-        if should_capture {
-            crate::windows_keyboard_hook::activate(self.win_hook_owner_id, self.win_hook_tx.clone());
-        } else {
-            crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
+        if cfg!(target_os = "macos") {
+            if should_capture {
+                crate::macos_hotkeys::activate(self.macos_hotkey_owner_id);
+            } else {
+                crate::macos_hotkeys::deactivate_if_owner(self.macos_hotkey_owner_id);
+            }
+        }
+        if cfg!(target_os = "windows") {
+            if should_capture {
+                crate::windows_keyboard_hook::activate(
+                    self.win_hook_owner_id,
+                    self.win_hook_tx.clone(),
+                );
+            } else {
+                crate::windows_keyboard_hook::deactivate_if_owner(self.win_hook_owner_id);
+            }
         }
     }
 
@@ -827,14 +842,34 @@ impl ScreenView {
         self.sync_local_modifiers(local);
     }
 
+    fn flush_pressed_keys(&mut self) {
+        if self.pressed_keys.is_empty() {
+            return;
+        }
+        if let Some(ref session) = self.session {
+            for (_, ks) in self.pressed_keys.drain() {
+                session.send_key(ks, false);
+            }
+        } else {
+            self.pressed_keys.clear();
+        }
+    }
+
     fn sync_local_modifiers(&mut self, local: ModifierState) {
+        let prev_remote = self.remote_modifiers;
         self.last_local_modifiers = local;
         let mapped = local.map_for_remote_mac(
             cfg!(target_os = "windows"),
             self.windows_modifier_map == WindowsModifierMap::CtrlToCommand,
         );
+        // macOS can withhold `keyup` for character keys while Command is held; releasing
+        // Command flushes any stranded pressed keys before releasing Command itself so repeated
+        // shortcuts (`Cmd+Q`, `Cmd+W`, `Cmd+Space`) never stick as auto-repeats.
+        if prev_remote.super_key && !mapped.super_key {
+            self.flush_pressed_keys();
+        }
         if let Some(ref session) = self.session {
-            for (ks, down) in ModifierState::diff_events(self.remote_modifiers, mapped) {
+            for (ks, down) in ModifierState::diff_events(prev_remote, mapped) {
                 session.send_key(ks, down);
             }
         }
@@ -852,6 +887,7 @@ impl ScreenView {
     }
 
     fn release_all_modifiers(&mut self) {
+        self.flush_pressed_keys();
         if let Some(ref session) = self.session {
             for (ks, down) in
                 ModifierState::diff_events(self.remote_modifiers, ModifierState::default())
@@ -1001,12 +1037,12 @@ impl ScreenView {
             return;
         }
 
-        // Sync local clipboard right before forwarding a Paste chord (`Cmd+V` / Windows `Ctrl+V`).
+        // Sync local clipboard right before forwarding a Paste chord (`Cmd+V` / Windows `Win+V`).
         let effective_platform = mods.platform || crate::windows_keyboard_hook::is_win_held();
         let is_paste = if cfg!(target_os = "windows")
             && self.windows_modifier_map == WindowsModifierMap::CtrlToCommand
         {
-            mods.control && key == "v"
+            mods.control && !mods.alt && key == "v"
         } else {
             effective_platform && key == "v"
         };
@@ -1014,10 +1050,42 @@ impl ScreenView {
             self.sync_local_clipboard_to_remote(cx);
         }
 
-        self.sync_modifiers(mods);
-        let mapped = gpui_key_to_keysym(key, event.keystroke.key_char.as_deref());
+        // On Windows international layouts (e.g. Swedish), AltGr reports `Ctrl+Alt` while producing
+        // a printable character (`@`, `{`, `[`, `]`, `}`, `\`, `€`). Send the composed character
+        // with `Ctrl` and `Alt` temporarily cleared so macOS inserts the exact glyph.
+        let key_char = event.keystroke.key_char.as_deref();
+        let is_printable_char = key_char.is_some_and(|kc| {
+            let mut chars = kc.chars();
+            matches!((chars.next(), chars.next()), (Some(c), None) if !c.is_control())
+        });
+        let is_windows_altgr_char = cfg!(target_os = "windows")
+            && mods.control
+            && mods.alt
+            && !effective_platform
+            && is_printable_char;
+
+        let shortcut_chord = (effective_platform || mods.control) && !is_windows_altgr_char;
+        if is_windows_altgr_char {
+            self.sync_local_modifiers(ModifierState {
+                shift: mods.shift,
+                control: false,
+                alt: false,
+                super_key: false,
+            });
+        } else {
+            self.sync_modifiers(mods);
+        }
+
+        let mapped = gpui_key_to_keysym_for_mode(key, key_char, shortcut_chord);
         if let Some(ref session) = self.session {
             if let Some(ks) = mapped {
+                // If this physical key was previously held under a different keysym (e.g. Shift
+                // changed mid-hold), release the old keysym before pressing the new one.
+                if let Some(prev_ks) = self.pressed_keys.insert(key.to_string(), ks)
+                    && prev_ks != ks
+                {
+                    session.send_key(prev_ks, false);
+                }
                 session.send_key(ks, true);
             }
             // Log shortcut chords (with Cmd/Ctrl/Alt) so we can verify exact routing without logging typed text.
@@ -1025,8 +1093,14 @@ impl ScreenView {
                 session.profiler().input(
                     "key_down",
                     format!(
-                        "cmd={} ctrl={} alt={} shift={} key={} ks={:?}",
-                        effective_platform, mods.control, mods.alt, mods.shift, key, mapped
+                        "cmd={} ctrl={} alt={} shift={} altgr={} key={} ks={:?}",
+                        effective_platform,
+                        mods.control,
+                        mods.alt,
+                        mods.shift,
+                        is_windows_altgr_char,
+                        key,
+                        mapped
                     ),
                     effective_capture,
                     mapped.is_some(),
@@ -1042,12 +1116,16 @@ impl ScreenView {
         }
         let mods = event.keystroke.modifiers;
         let key = event.keystroke.key.as_str();
-        self.sync_modifiers(mods);
-        if let Some(ks) = gpui_key_to_keysym(key, event.keystroke.key_char.as_deref())
+        let tracked = self.pressed_keys.remove(key);
+        let ks = tracked.or_else(|| {
+            gpui_key_to_keysym_for_mode(key, event.keystroke.key_char.as_deref(), false)
+        });
+        if let Some(ks) = ks
             && let Some(ref session) = self.session
         {
             session.send_key(ks, false);
         }
+        self.sync_modifiers(mods);
         cx.stop_propagation();
     }
 
@@ -1323,7 +1401,7 @@ impl ScreenView {
 
 impl Render for ScreenView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        self.sync_windows_key_hook(window);
+        self.sync_system_key_capture(window);
         let entity = cx.entity().clone();
         let overlay = self.render_status_overlay(cx);
         let is_fullscreen = window.is_fullscreen();
@@ -1389,7 +1467,7 @@ impl Render for ScreenView {
                         .child(chord_btn(
                             "sk-forcequit",
                             "⌘ ⌥ Esc",
-                            &[x11::SUPER_L, x11::META_L, x11::ESCAPE],
+                            &[x11::SUPER_L, x11::ALT_L, x11::ESCAPE],
                             theme,
                             cx,
                         ))
@@ -1668,11 +1746,12 @@ struct ScreenCanvasElement {
 
 struct ScreenCanvasPrepaint {
     viewport: Bounds<Pixels>,
+    hitbox: Hitbox,
+    cursor_style: CursorStyle,
     #[cfg(target_os = "macos")]
     surface: Option<CFRetained<CVPixelBuffer>>,
     #[cfg(not(target_os = "macos"))]
     tiles: Vec<(Bounds<Pixels>, Arc<RenderImage>)>,
-    cursor: Option<(Bounds<Pixels>, Arc<RenderImage>)>,
     bg_color: gpui::Hsla,
 }
 
@@ -1763,7 +1842,7 @@ impl Element for ScreenCanvasElement {
                                 sh as u32,
                             );
                             if let Some(cur) = cursor_opt {
-                                upload_cursor_if_changed(view, cur, window);
+                                update_remote_cursor(view, &cur);
                             }
                         }
                     }
@@ -1819,7 +1898,7 @@ impl Element for ScreenCanvasElement {
                             delta.fb_height,
                         );
                         if let Some(cur) = delta.cursor {
-                            upload_cursor_if_changed(view, cur, window);
+                            update_remote_cursor(view, &cur);
                         }
                     }
                 }
@@ -1858,28 +1937,16 @@ impl Element for ScreenCanvasElement {
                 tiles
             };
 
-            let cursor = view.hover_pos.and_then(|pos| {
-                let cur = view.gpu_cursor.as_ref()?;
-                if !viewport.contains(&pos) {
-                    return None;
-                }
-                let cx_px = f32::from(pos.x) - (cur.hotspot_x as f32) * scale;
-                let cy_px = f32::from(pos.y) - (cur.hotspot_y as f32) * scale;
-                let cw = (cur.width as f32) * scale;
-                let ch = (cur.height as f32) * scale;
-                Some((
-                    Bounds::new(point(px(cx_px), px(cy_px)), size(px(cw), px(ch))),
-                    Arc::clone(&cur.image),
-                ))
-            });
+            let hitbox = window.insert_hitbox(viewport, HitboxBehavior::Normal);
 
             ScreenCanvasPrepaint {
                 viewport,
+                hitbox,
+                cursor_style: view.remote_cursor_style,
                 #[cfg(target_os = "macos")]
                 surface: view.metal_surface.current(),
                 #[cfg(not(target_os = "macos"))]
                 tiles,
-                cursor,
                 bg_color: view.theme.canvas_bg,
             }
         })
@@ -1896,6 +1963,7 @@ impl Element for ScreenCanvasElement {
         _cx: &mut App,
     ) {
         window.paint_quad(fill(bounds, prepaint.bg_color));
+        window.set_cursor_style(prepaint.cursor_style, &prepaint.hitbox);
 
         #[cfg(target_os = "macos")]
         if let Some(ref surface) = prepaint.surface {
@@ -1914,35 +1982,83 @@ impl Element for ScreenCanvasElement {
                 false,
             );
         }
-        // Keep the native 120Hz OS hardware cursor without drawing a duplicate software cursor over it.
-        let _ = (clip, &prepaint.cursor);
+        let _ = clip;
     }
 }
 
-fn upload_cursor_if_changed(
-    view: &mut ScreenView,
-    cur: blick_rfb::RemoteCursor,
-    window: &mut Window,
-) {
-    let needs_upload = view
-        .gpu_cursor
-        .as_ref()
-        .is_none_or(|c| c.generation != cur.generation);
-    if !needs_upload {
+/// Classify a remote Mac cursor bitmap into the matching native OS hardware `CursorStyle`
+/// so the cursor updates instantaneously at 120–240Hz without software-cursor lag.
+fn classify_remote_cursor(cur: &blick_rfb::RemoteCursor) -> CursorStyle {
+    let w = cur.width as usize;
+    let h = cur.height as usize;
+    if w == 0 || h == 0 || cur.bgra.len() < w * h * 4 {
+        return CursorStyle::Arrow;
+    }
+    let mut min_x = w;
+    let mut max_x = 0usize;
+    let mut min_y = h;
+    let mut max_y = 0usize;
+    let mut opaque = 0usize;
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            if cur.bgra[row + x * 4 + 3] > 32 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+                opaque += 1;
+            }
+        }
+    }
+    if opaque < 8 || max_x < min_x || max_y < min_y {
+        return CursorStyle::Arrow;
+    }
+    let bw = (max_x - min_x + 1) as f32;
+    let bh = (max_y - min_y + 1) as f32;
+    let hx = (cur.hotspot_x as f32 - min_x as f32) / bw;
+    let hy = (cur.hotspot_y as f32 - min_y as f32) / bh;
+    let aspect = bw / bh;
+
+    // Top-left hotspot = standard pointer arrow.
+    if hx < 0.28 && hy < 0.28 {
+        return CursorStyle::Arrow;
+    }
+    // Centered hotspot covers I-Beam, Resize arrows, and Crosshair.
+    if (0.32..=0.68).contains(&hx) && (0.32..=0.68).contains(&hy) {
+        if aspect < 0.58 {
+            return CursorStyle::IBeam;
+        }
+        if aspect > 1.35 {
+            return CursorStyle::ResizeLeftRight;
+        }
+        if aspect < 0.78 {
+            return CursorStyle::ResizeUpDown;
+        }
+        let mid_y = (cur.hotspot_y as usize).min(h - 1);
+        let mid_x = (cur.hotspot_x as usize).min(w - 1);
+        let h_span = (min_x..=max_x)
+            .filter(|&x| cur.bgra[(mid_y * w + x) * 4 + 3] > 32)
+            .count() as f32;
+        let v_span = (min_y..=max_y)
+            .filter(|&y| cur.bgra[(y * w + mid_x) * 4 + 3] > 32)
+            .count() as f32;
+        if h_span / bw > 0.72 && v_span / bh > 0.72 && (opaque as f32) / (bw * bh) < 0.35 {
+            return CursorStyle::Crosshair;
+        }
+        return CursorStyle::OpenHand;
+    }
+    // Upper-center hotspot (index finger tip) = pointing hand.
+    if (0.25..=0.60).contains(&hx) && hy < 0.32 {
+        return CursorStyle::PointingHand;
+    }
+    CursorStyle::Arrow
+}
+
+fn update_remote_cursor(view: &mut ScreenView, cur: &blick_rfb::RemoteCursor) {
+    if view.remote_cursor_gen == cur.generation {
         return;
     }
-    if let Some(old) = view.gpu_cursor.take() {
-        let _ = window.drop_image(old.image);
-    }
-    if let Some(buf) = image::RgbaImage::from_raw(cur.width, cur.height, (*cur.bgra).clone()) {
-        let img = Arc::new(RenderImage::new(vec![image::Frame::new(buf)]));
-        view.gpu_cursor = Some(CursorTexture {
-            generation: cur.generation,
-            width: cur.width,
-            height: cur.height,
-            hotspot_x: cur.hotspot_x,
-            hotspot_y: cur.hotspot_y,
-            image: img,
-        });
-    }
+    view.remote_cursor_gen = cur.generation;
+    view.remote_cursor_style = classify_remote_cursor(cur);
 }

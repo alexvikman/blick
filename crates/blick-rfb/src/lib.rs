@@ -26,7 +26,7 @@ use zeroize::Zeroize;
 pub use framebuffer::{
     DirtyRect, DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE,
 };
-pub use keysym::{ModifierState, char_to_keysym, gpui_key_to_keysym, x11};
+pub use keysym::{ModifierState, char_to_keysym, gpui_key_to_keysym, gpui_key_to_keysym_for_mode, x11};
 pub use profiler::SessionProfiler;
 
 /// Quality / compression profile negotiated with the remote Mac.

@@ -84,7 +84,7 @@ impl ModifierState {
             events.push((x11::CONTROL_L, next.control));
         }
         if prev.alt != next.alt {
-            events.push((x11::META_L, next.alt));
+            events.push((x11::ALT_L, next.alt));
         }
         if prev.super_key != next.super_key {
             events.push((x11::SUPER_L, next.super_key));
@@ -109,6 +109,19 @@ pub fn char_to_keysym(ch: char) -> Option<u32> {
 
 /// Map a GPUI `key` name and optional produced `key_char` into an X11 keysym.
 pub fn gpui_key_to_keysym(key: &str, key_char: Option<&str>) -> Option<u32> {
+    gpui_key_to_keysym_for_mode(key, key_char, false)
+}
+
+/// Map a GPUI `key` name and optional produced `key_char` into an X11 keysym.
+///
+/// When `shortcut_chord` is `true` (e.g. `Cmd+C`, `Ctrl+C`, `Cmd+Shift+Z`), prefer the logical
+/// base key (`'c'`, `'z'`) rather than ASCII control characters or Option-composed glyphs so
+/// remote macOS shortcut matching receives the expected key.
+pub fn gpui_key_to_keysym_for_mode(
+    key: &str,
+    key_char: Option<&str>,
+    shortcut_chord: bool,
+) -> Option<u32> {
     // 1. Named non-printable / control / navigation / function keys first.
     let named = match key {
         "backspace" => Some(x11::BACKSPACE),
@@ -145,9 +158,19 @@ pub fn gpui_key_to_keysym(key: &str, key_char: Option<&str>) -> Option<u32> {
         return named;
     }
 
-    // 2. If the OS keyboard layout produced a printable character (handles Swedish `åäö`,
-    // Shift+numbers like `!@#$`, and Option-composed symbols like `@`, `[`, `]`, `{`, `}`, `\`),
-    // prefer that character unless it's a control char.
+    // 2. For Cmd/Ctrl shortcut chords, prefer the logical single-character key name (e.g. `c`, `v`,
+    // `k`, `z`, `1`, `,`, `.`) rather than control chars (`\x03`) or Option-composed symbols.
+    if shortcut_chord {
+        let mut chars = key.chars();
+        if let (Some(ch), None) = (chars.next(), chars.next())
+            && !ch.is_control()
+        {
+            return char_to_keysym(ch);
+        }
+    }
+
+    // 3. For normal text entry (including Swedish `åäö`, Shift+numbers `!@#$`, and AltGr/Option
+    // composed characters `@`, `{`, `[`, `]`, `}`, `\`, `€`), prefer the produced OS character.
     if let Some(kc) = key_char {
         let mut chars = kc.chars();
         if let (Some(ch), None) = (chars.next(), chars.next())
@@ -157,7 +180,7 @@ pub fn gpui_key_to_keysym(key: &str, key_char: Option<&str>) -> Option<u32> {
         }
     }
 
-    // 3. Fallback to the logical key name when it is a single character (e.g. `Cmd+c`, `Ctrl+a`).
+    // 4. Fallback to the logical key name when it is a single character.
     let mut chars = key.chars();
     if let (Some(ch), None) = (chars.next(), chars.next()) {
         return char_to_keysym(ch);
@@ -196,5 +219,30 @@ mod tests {
         let mapped = local.map_for_remote_mac(true, true);
         assert!(mapped.super_key);
         assert!(!mapped.control);
+    }
+
+    #[test]
+    fn option_modifier_uses_alt_l_and_shortcut_chord_prefers_base_letter() {
+        let evs = ModifierState::diff_events(
+            ModifierState::default(),
+            ModifierState {
+                alt: true,
+                super_key: true,
+                ..Default::default()
+            },
+        );
+        assert!(evs.contains(&(x11::ALT_L, true)));
+        assert!(evs.contains(&(x11::SUPER_L, true)));
+
+        // Ctrl+C with ETX control char should still map to 'c' in shortcut mode.
+        assert_eq!(
+            gpui_key_to_keysym_for_mode("c", Some("\u{0003}"), true),
+            Some(b'c' as u32)
+        );
+        // Option+Cmd+z producing Ω should still map to 'z' in shortcut mode.
+        assert_eq!(
+            gpui_key_to_keysym_for_mode("z", Some("Ω"), true),
+            Some(b'z' as u32)
+        );
     }
 }
