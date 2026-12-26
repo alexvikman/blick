@@ -59,6 +59,7 @@ fn build_extended_server_init(name: &str) -> Vec<u8> {
     set_cap_bit(&mut caps, cli_msg::CHANGE_SESSION_VISIBILITY);
     set_cap_bit(&mut caps, cli_msg::DRAG_EVENT);
     set_cap_bit(&mut caps, cli_msg::DROP_EVENT);
+    set_cap_bit(&mut caps, cli_msg::ASSIST_CURSOR);
 
     let mut out = Vec::with_capacity(22 + name.len());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -263,7 +264,7 @@ async fn read_one_client_msg(
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
         }
-        cli_msg::AUTO_FB_UPDATE => {
+        cli_msg::AUTO_FB_UPDATE | cli_msg::ASSIST_CURSOR => {
             let mut b = vec![0u8; 15];
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
@@ -1861,6 +1862,70 @@ async fn loopback_889_ask_for_permission_type32_and_encrypted_session() {
         }
     }
     assert!(got_waiting_status && got_connected && got_frame);
+    let _ = done_tx.send(());
+    server.await.unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_observe_assist_cursor_roundtrip() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, _writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        let mut events: Vec<(bool, u16, u16)> = Vec::new();
+        for _ in 0..24 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::ASSIST_CURSOR {
+                assert_eq!(u16::from_be_bytes([body[1], body[2]]), 12);
+                assert_eq!(u16::from_be_bytes([body[3], body[4]]), 1);
+                let enabled = body[5] != 0;
+                let x = u16::from_be_bytes([body[7], body[8]]);
+                let y = u16::from_be_bytes([body[9], body[10]]);
+                events.push((enabled, x, y));
+                if events.len() == 2 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(events, vec![(true, 420, 280), (false, 420, 280)]);
+        let _ = done_rx.await;
+    });
+
+    let mut cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    cfg.observe_only = true;
+    let (session, mut rx) = RfbSession::connect(cfg);
+
+    let mut got_connected = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline && !got_connected {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    supports_assist_cursor,
+                    ..
+                } => {
+                    assert!(supports_assist_cursor);
+                    got_connected = true;
+                    session.send_assist_cursor(true, 420, 280, 0);
+                    session.send_assist_cursor(false, 420, 280, 0);
+                }
+                RfbEvent::Error(e) => panic!("unexpected assist cursor error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(got_connected);
+    tokio::time::sleep(Duration::from_millis(80)).await;
     let _ = done_tx.send(());
     server.await.unwrap();
     session.disconnect();

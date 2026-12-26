@@ -160,6 +160,9 @@ pub struct ScreenView {
     supports_keyboard_sync: bool,
     supports_curtain: bool,
     supports_drag_drop: bool,
+    supports_assist_cursor: bool,
+    assist_cursor_enabled: bool,
+    assist_cursor_active: bool,
     remote_keyboard_source: Option<String>,
     on_virtual_display: bool,
     hp_active: bool,
@@ -359,6 +362,9 @@ impl ScreenView {
             supports_keyboard_sync: false,
             supports_curtain: false,
             supports_drag_drop: false,
+            supports_assist_cursor: false,
+            assist_cursor_enabled: true,
+            assist_cursor_active: false,
             remote_keyboard_source: None,
             on_virtual_display: false,
             hp_active: false,
@@ -1398,6 +1404,7 @@ impl ScreenView {
                 supports_keyboard_sync,
                 supports_curtain,
                 supports_drag_drop,
+                supports_assist_cursor,
             } => {
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
@@ -1413,6 +1420,8 @@ impl ScreenView {
                 self.supports_keyboard_sync = supports_keyboard_sync;
                 self.supports_curtain = supports_curtain;
                 self.supports_drag_drop = supports_drag_drop;
+                self.supports_assist_cursor = supports_assist_cursor;
+                self.assist_cursor_active = false;
                 self.active_local_drag = None;
                 self.pending_drop_uploads.clear();
                 self.remote_drag_paths.clear();
@@ -1798,6 +1807,16 @@ impl ScreenView {
     /// Release all held remote keyboard modifiers, pressed keys, and mouse buttons.
     pub fn release_all_input(&mut self) {
         self.release_all_modifiers();
+        if self.assist_cursor_active {
+            self.assist_cursor_active = false;
+            if let Some(ref session) = self.session {
+                let (rx, ry) = self
+                    .hover_pos
+                    .and_then(|p| self.map_window_point_to_remote(p))
+                    .unwrap_or((0, 0));
+                session.send_assist_cursor(false, rx, ry, 0);
+            }
+        }
         if self.mouse_buttons != 0 {
             self.mouse_buttons = 0;
             if let Some(pos) = self.hover_pos
@@ -1891,6 +1910,18 @@ impl ScreenView {
         // Coalesce pointer-move packets to ~60Hz (16ms) so 120Hz trackpads never flood screensharingd.
         let now = Instant::now();
         let should_send = now.duration_since(self.last_pointer_sent) >= Duration::from_millis(16);
+        if self.observe_only
+            && self.assist_cursor_active
+            && self.apple_889
+            && self.supports_assist_cursor
+            && self.assist_cursor_enabled
+            && should_send
+            && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
+            && let Some(ref session) = self.session
+        {
+            self.last_pointer_sent = now;
+            session.send_assist_cursor(true, rx, ry, 0);
+        }
         if !self.observe_only
             && should_send
             && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
@@ -1933,6 +1964,17 @@ impl ScreenView {
     ) {
         self.focus_handle.focus(window, cx);
         if self.observe_only {
+            if event.button == MouseButton::Left
+                && self.apple_889
+                && self.supports_assist_cursor
+                && self.assist_cursor_enabled
+                && let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
+                && let Some(ref session) = self.session
+            {
+                self.assist_cursor_active = true;
+                self.last_pointer_sent = Instant::now();
+                session.send_assist_cursor(true, rx, ry, 0);
+            }
             return;
         }
         let bit = mouse_button_bit(event.button);
@@ -1954,6 +1996,15 @@ impl ScreenView {
         _cx: &mut Context<Self>,
     ) {
         if self.observe_only {
+            if event.button == MouseButton::Left && self.assist_cursor_active {
+                self.assist_cursor_active = false;
+                if let Some(ref session) = self.session {
+                    let (rx, ry) = self
+                        .map_window_point_to_remote(event.position)
+                        .unwrap_or((0, 0));
+                    session.send_assist_cursor(false, rx, ry, 0);
+                }
+            }
             return;
         }
         let bit = mouse_button_bit(event.button);
@@ -2805,6 +2856,34 @@ impl ScreenView {
                                 ),
                                 theme,
                             ))
+                            .when(
+                                self.observe_only && self.apple_889 && self.supports_assist_cursor,
+                                |el| {
+                                    el.child(popover_row(
+                                        "Assist Pointer",
+                                        toolbar_pill(
+                                            "pop-assist-cursor",
+                                            if self.assist_cursor_enabled { "On" } else { "Off" },
+                                            self.assist_cursor_enabled,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.assist_cursor_enabled =
+                                                    !this.assist_cursor_enabled;
+                                                if !this.assist_cursor_enabled
+                                                    && this.assist_cursor_active
+                                                {
+                                                    this.assist_cursor_active = false;
+                                                    if let Some(ref s) = this.session {
+                                                        s.send_assist_cursor(false, 0, 0, 0);
+                                                    }
+                                                }
+                                                cx.notify();
+                                            }),
+                                        ),
+                                        theme,
+                                    ))
+                                },
+                            )
                             .child(popover_row(
                                 if self.apple_889 && self.supports_curtain {
                                     "Lock Mac Screen (Curtain)"

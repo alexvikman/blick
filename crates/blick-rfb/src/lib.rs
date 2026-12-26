@@ -257,6 +257,13 @@ pub enum RfbCommand {
     CancelRemoteDrag(u32),
     /// Query the remote Mac's active drag pasteboard (`0x0e` `DragEvent` -> `0x20` `ServerSentDrag`).
     QueryRemoteDrag(u32),
+    /// Show or hide the Observe-mode Assist Cursor highlight (`0x16` `AssistCursor`).
+    AssistCursor {
+        enabled: bool,
+        x: u16,
+        y: u16,
+        flags: u32,
+    },
     Disconnect,
 }
 
@@ -296,6 +303,7 @@ pub enum RfbEvent {
         supports_keyboard_sync: bool,
         supports_curtain: bool,
         supports_drag_drop: bool,
+        supports_assist_cursor: bool,
     },
     KeyboardInputSourceChanged {
         input_source_id: String,
@@ -718,6 +726,13 @@ impl RfbSession {
         let drag_id = self.next_drag_id.fetch_add(1, Ordering::Relaxed).max(1);
         let _ = self.cmd_tx.send(RfbCommand::QueryRemoteDrag(drag_id));
         drag_id
+    }
+
+    /// Show or hide the Observe-mode Assist Cursor highlight (`0x16` `AssistCursor`) at `(x, y)`.
+    pub fn send_assist_cursor(&self, enabled: bool, x: u16, y: u16, flags: u32) {
+        let _ = self
+            .cmd_tx
+            .send(RfbCommand::AssistCursor { enabled, x, y, flags });
     }
 
     /// Gracefully close the RFB connection.

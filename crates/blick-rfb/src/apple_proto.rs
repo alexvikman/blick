@@ -35,6 +35,7 @@ pub mod cli_msg {
     pub const DRAG_EVENT: u8 = 0x0e;
     pub const SET_ENCRYPTION: u8 = 0x12;
     pub const AUTO_PASTEBOARD: u8 = 0x15;
+    pub const ASSIST_CURSOR: u8 = 0x16;
     pub const INPUT_EVENT_2: u8 = 0x17;
     pub const SET_KEYBOARD_INPUT_SOURCE: u8 = 0x1a;
     pub const SET_DISPLAY_CONFIGURATION: u8 = 0x1d;
@@ -463,6 +464,22 @@ pub fn file_url_to_posix_path(url: &str) -> Option<String> {
         return None;
     }
     Some(path)
+}
+
+/// Build an Apple `0x16` (`AssistCursor`) message for Observe-only mode.
+///
+/// Displays (`enabled = true`) or hides (`enabled = false`) macOS's visual pointer highlight
+/// on the remote Mac at `(x, y)` without taking keyboard/mouse control.
+pub fn assist_cursor(enabled: bool, x: u16, y: u16, flags: u32) -> [u8; 16] {
+    let mut msg = [0u8; 16];
+    msg[0] = cli_msg::ASSIST_CURSOR;
+    msg[2..4].copy_from_slice(&12u16.to_be_bytes());
+    msg[4..6].copy_from_slice(&1u16.to_be_bytes());
+    msg[6] = u8::from(enabled);
+    msg[8..10].copy_from_slice(&x.to_be_bytes());
+    msg[10..12].copy_from_slice(&y.to_be_bytes());
+    msg[12..16].copy_from_slice(&flags.to_be_bytes());
+    msg
 }
 
 /// Build an Apple `0x0e` (`DragEvent`) query requesting the remote Mac's active drag
@@ -1618,6 +1635,21 @@ mod tests {
             u32::from_be_bytes(msg[d2_mode0_flags_off..d2_mode0_flags_off + 4].try_into().unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn assist_cursor_encodes_exact_16_byte_wire_layout() {
+        let show = assist_cursor(true, 640, 360, 0);
+        assert_eq!(show[0], cli_msg::ASSIST_CURSOR);
+        assert_eq!(u16::from_be_bytes([show[2], show[3]]), 12);
+        assert_eq!(u16::from_be_bytes([show[4], show[5]]), 1);
+        assert_eq!(show[6], 1);
+        assert_eq!(u16::from_be_bytes([show[8], show[9]]), 640);
+        assert_eq!(u16::from_be_bytes([show[10], show[11]]), 360);
+        assert_eq!(u32::from_be_bytes([show[12], show[13], show[14], show[15]]), 0);
+
+        let hide = assist_cursor(false, 640, 360, 0);
+        assert_eq!(hide[6], 0);
     }
 
     #[test]

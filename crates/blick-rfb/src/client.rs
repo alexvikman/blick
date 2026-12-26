@@ -523,6 +523,7 @@ async fn run_session_inner(
     let mut supports_keyboard_sync = false;
     let mut supports_curtain = false;
     let mut supports_drag_drop = false;
+    let mut supports_assist_cursor = false;
     let mut encrypted = false;
     let mut v2_key_session_key: Option<[u8; 16]> = ard_wrap_key.as_ref().map(|k| **k);
 
@@ -535,6 +536,7 @@ async fn run_session_inner(
         supports_keyboard_sync = ext.supports_client_msg(cli_msg::SET_KEYBOARD_INPUT_SOURCE);
         supports_curtain = ext.supports_client_msg(cli_msg::CHANGE_SESSION_VISIBILITY);
         supports_drag_drop = ext.supports_client_msg(cli_msg::DROP_EVENT);
+        supports_assist_cursor = ext.supports_client_msg(cli_msg::ASSIST_CURSOR);
         let supports_enc = ext.supports_client_msg(cli_msg::SET_ENCRYPTION);
         debug!(
             name = %ext.desktop_name,
@@ -694,6 +696,7 @@ async fn run_session_inner(
         supports_keyboard_sync,
         supports_curtain,
         supports_drag_drop,
+        supports_assist_cursor,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop
@@ -1087,6 +1090,20 @@ async fn run_session_inner(
                             if !obs_w.load(Ordering::Relaxed) && apple_889 {
                                 writer
                                     .write_all(&apple_proto::build_drag_event(drag_id))
+                                    .await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::AssistCursor {
+                            enabled,
+                            x,
+                            y,
+                            flags,
+                        } => {
+                            if apple_889 && supports_assist_cursor {
+                                writer
+                                    .write_all(&apple_proto::assist_cursor(enabled, x, y, flags))
                                     .await
                             } else {
                                 Ok(())
