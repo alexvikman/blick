@@ -17,6 +17,7 @@ use crate::framebuffer::RemoteScreen;
 /// Server message types specific to Apple `RFB 003.889`.
 pub mod srv_msg {
     pub const MISC_STATUS: u8 = 0x14;
+    pub const FILE_DROP_DESTINATION: u8 = 0x1e;
     pub const PASTEBOARD_DATA: u8 = 0x1f;
     pub const SERVER_SENT_DRAG: u8 = 0x20;
     pub const FILE_COPY: u8 = 0x22;
@@ -31,12 +32,14 @@ pub mod cli_msg {
     pub const PASTEBOARD_FETCH: u8 = 0x0b;
     pub const CHANGE_SESSION_VISIBILITY: u8 = 0x0c;
     pub const SET_DISPLAY: u8 = 0x0d;
+    pub const DRAG_EVENT: u8 = 0x0e;
     pub const SET_ENCRYPTION: u8 = 0x12;
     pub const AUTO_PASTEBOARD: u8 = 0x15;
     pub const INPUT_EVENT_2: u8 = 0x17;
     pub const SET_KEYBOARD_INPUT_SOURCE: u8 = 0x1a;
     pub const SET_DISPLAY_CONFIGURATION: u8 = 0x1d;
     pub const PASTEBOARD_DATA: u8 = 0x1f;
+    pub const DROP_EVENT: u8 = 0x20;
     pub const VIEWER_INFO: u8 = 0x21;
     pub const FILE_COPY: u8 = 0x22;
 }
@@ -228,12 +231,28 @@ const PNG_FLAVOR: &[u8] = b"public.png";
 const TIFF_FLAVOR: &[u8] = b"public.tiff";
 const JPEG_FLAVOR: &[u8] = b"public.jpeg";
 const FILE_URL_FLAVOR: &[u8] = b"public.file-url";
+const DRAG_IMAGE_PNG_FLAVOR: &[u8] = b"com.apple.remotedesktop.dragimage-png";
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 const MAX_CLIPBOARD_TEXT_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum raw or encoded image size synced across Apple `0x1f` pasteboard messages.
 pub const MAX_CLIPBOARD_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_PASTEBOARD_ARCHIVE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_CLIPBOARD_IMAGE_DIM: u32 = 16_384;
+/// Maximum path length accepted in `0x1e` (`FILE_DROP_DESTINATION`).
+pub const MAX_DROP_DESTINATION_PATH_BYTES: usize = 1024;
+
+/// Parsed payload of an inbound Apple `0x20` (`ServerSentDrag`) message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDragPayload {
+    pub session_id: u32,
+    /// Decoded remote POSIX paths from `public.file-url` pasteboard items.
+    /// Empty when the server signals that the active drag has ended.
+    pub file_paths: Vec<String>,
+    /// Optional UTF-8 text flavor (`public.utf8-plain-text`), if present.
+    pub text: Option<String>,
+    /// Optional drag preview icon PNG (`com.apple.remotedesktop.dragimage-png` or `public.png`).
+    pub icon_png: Option<Vec<u8>>,
+}
 
 /// Clipboard payload exchanged over Apple `RFB 003.889` (`0x1f` `PasteboardData`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -310,7 +329,8 @@ fn build_single_flavor_archive(flavor: &[u8], data: &[u8]) -> Vec<u8> {
     out
 }
 
-fn pack_pasteboard_archive(
+fn pack_scrap_message(
+    msg_type: u8,
     session_id: u32,
     archive: &[u8],
     level: Compression,
@@ -324,7 +344,7 @@ fn pack_pasteboard_archive(
         let before_out = comp.total_out();
         let status = comp
             .compress(&archive[in_pos..], &mut chunk, FlushCompress::Sync)
-            .map_err(|e| RfbError::Protocol(format!("pasteboard deflate failed: {e}")))?;
+            .map_err(|e| RfbError::Protocol(format!("scrap deflate failed: {e}")))?;
         let consumed = (comp.total_in() - before_in) as usize;
         let produced = (comp.total_out() - before_out) as usize;
         in_pos += consumed;
@@ -340,12 +360,259 @@ fn pack_pasteboard_archive(
     }
 
     let mut msg = Vec::with_capacity(16 + compressed.len());
-    msg.extend_from_slice(&[cli_msg::PASTEBOARD_DATA, 0, 0, 0]);
+    msg.extend_from_slice(&[msg_type, 0, 0, 0]);
     msg.extend_from_slice(&session_id.to_be_bytes());
     msg.extend_from_slice(&(archive.len() as u32).to_be_bytes());
     msg.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
     msg.extend_from_slice(&compressed);
     Ok(msg)
+}
+
+fn pack_pasteboard_archive(
+    session_id: u32,
+    archive: &[u8],
+    level: Compression,
+) -> Result<Vec<u8>, RfbError> {
+    pack_scrap_message(cli_msg::PASTEBOARD_DATA, session_id, archive, level)
+}
+
+fn inflate_scrap_archive(declared_uncompressed: u32, compressed: &[u8]) -> Option<Vec<u8>> {
+    let cap = (declared_uncompressed as usize).min(MAX_PASTEBOARD_ARCHIVE_BYTES);
+    if cap == 0 {
+        return None;
+    }
+
+    let mut stream = Decompress::new(true);
+    let mut raw = Vec::with_capacity(cap.min(256 * 1024));
+    let mut chunk = [0u8; 16 * 1024];
+    let mut pos = 0usize;
+    loop {
+        let before_in = stream.total_in();
+        let before_out = stream.total_out();
+        let status = stream
+            .decompress(&compressed[pos..], &mut chunk, FlushDecompress::Sync)
+            .ok()?;
+        let consumed = (stream.total_in() - before_in) as usize;
+        let produced = (stream.total_out() - before_out) as usize;
+        pos += consumed;
+        if produced > 0 {
+            if raw.len() + produced > MAX_PASTEBOARD_ARCHIVE_BYTES {
+                return None;
+            }
+            raw.extend_from_slice(&chunk[..produced]);
+        }
+        if matches!(status, flate2::Status::StreamEnd) || (consumed == 0 && produced == 0) {
+            break;
+        }
+    }
+    Some(raw)
+}
+
+/// Encode a local filesystem path as an RFC 8089 `file:///...` URL suitable for
+/// `public.file-url` pasteboard items inside Apple `0x20` (`DropEvent`).
+pub fn path_to_file_url(path: &std::path::Path) -> String {
+    let raw = path.to_string_lossy().replace('\\', "/");
+    let mut out = String::with_capacity(8 + raw.len());
+    out.push_str("file://");
+    if !raw.starts_with('/') {
+        out.push('/');
+    }
+    for &b in raw.as_bytes() {
+        let unreserved = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
+        if unreserved {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            const HEX: &[u8; 16] = b"0123456789ABCDEF";
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Decode a `public.file-url` (`file://...` or `file://localhost/...`) into a POSIX path.
+pub fn file_url_to_posix_path(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('\0');
+    let rest = trimmed
+        .strip_prefix("file://localhost")
+        .or_else(|| trimmed.strip_prefix("file://"))?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            decoded.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+    }
+    let mut path = String::from_utf8(decoded).ok()?;
+    while path.len() > 1 && path.ends_with('/') {
+        path.pop();
+    }
+    if path.is_empty() || path.contains('\0') {
+        return None;
+    }
+    Some(path)
+}
+
+/// Build an Apple `0x0e` (`DragEvent`) query requesting the remote Mac's active drag
+/// pasteboard (`SSAgent_GetDragInfo_rpc` -> server replies with `0x20` `ServerSentDrag`).
+pub fn build_drag_event(session_id: u32) -> [u8; 8] {
+    let mut msg = [0u8; 8];
+    msg[0] = cli_msg::DRAG_EVENT;
+    msg[4..8].copy_from_slice(&session_id.to_be_bytes());
+    msg
+}
+
+/// Build an Apple `0x20` (`DropEvent`) cancellation (`compressed_len = 0` triggers
+/// `SSAgent_CancelDrag_rpc` in `screensharingd`).
+pub fn build_drop_event_cancel(session_id: u32) -> [u8; 16] {
+    let mut msg = [0u8; 16];
+    msg[0] = cli_msg::DROP_EVENT;
+    msg[4..8].copy_from_slice(&session_id.to_be_bytes());
+    msg
+}
+
+/// Build an Apple `0x20` (`DropEvent`) initiating a window-aware drag session on the remote Mac
+/// for one or more local file URLs (`public.file-url`).
+///
+/// The remote `SSDragHelper` automatically converts each `public.file-url` item into a macOS
+/// file-URL promise (`com.apple.pasteboard.promised-file-url`) and reports the drop target
+/// folder back via `0x1e` (`FILE_DROP_DESTINATION`) when the pointer is released over Finder
+/// or another drop-accepting application.
+pub fn build_drop_event_file_urls(
+    session_id: u32,
+    file_urls: &[String],
+) -> Result<Vec<u8>, RfbError> {
+    if file_urls.is_empty() {
+        return Err(RfbError::Protocol(
+            "drop event requires at least one file URL".to_string(),
+        ));
+    }
+    let mut archive = Vec::with_capacity(file_urls.len() * 96);
+    for url in file_urls {
+        let bytes = url.as_bytes();
+        if bytes.is_empty() || bytes.len() > 8192 {
+            return Err(RfbError::Protocol(
+                "drop event file URL out of bounds".to_string(),
+            ));
+        }
+        archive.extend_from_slice(&build_single_flavor_archive(FILE_URL_FLAVOR, bytes));
+    }
+    if archive.len() > MAX_PASTEBOARD_ARCHIVE_BYTES {
+        return Err(RfbError::Protocol(
+            "drop event archive exceeds maximum size".to_string(),
+        ));
+    }
+    pack_scrap_message(cli_msg::DROP_EVENT, session_id, &archive, Compression::fast())
+}
+
+/// Parse an inbound Apple `0x20` (`ServerSentDrag`) message.
+///
+/// An empty payload (`compressed.is_empty()` or `declared_uncompressed == 0`) signals that
+/// the remote drag session ended and returns a `RemoteDragPayload` with empty `file_paths`.
+pub fn parse_server_sent_drag(
+    session_id: u32,
+    declared_uncompressed: u32,
+    compressed: &[u8],
+) -> Option<RemoteDragPayload> {
+    if compressed.is_empty() || declared_uncompressed == 0 {
+        return Some(RemoteDragPayload {
+            session_id,
+            file_paths: Vec::new(),
+            text: None,
+            icon_png: None,
+        });
+    }
+
+    let raw = inflate_scrap_archive(declared_uncompressed, compressed)?;
+    let mut idx = 0usize;
+    let read_u32 = |buf: &[u8], off: &mut usize| -> Option<u32> {
+        let s = buf.get(*off..*off + 4)?;
+        *off += 4;
+        Some(u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    };
+
+    let mut file_paths = Vec::new();
+    let mut text: Option<String> = None;
+    let mut icon_png: Option<Vec<u8>> = None;
+
+    while idx < raw.len() {
+        let flavor_count = read_u32(&raw, &mut idx)? as usize;
+        for _ in 0..flavor_count {
+            let name_len = read_u32(&raw, &mut idx)? as usize;
+            let name = raw.get(idx..idx + name_len)?;
+            idx += name_len;
+            let _reserved = read_u32(&raw, &mut idx)?;
+            let tag_count = read_u32(&raw, &mut idx)? as usize;
+            for _ in 0..tag_count {
+                let klen = read_u32(&raw, &mut idx)? as usize;
+                idx = idx.checked_add(klen)?;
+                let vlen = read_u32(&raw, &mut idx)? as usize;
+                idx = idx.checked_add(vlen)?;
+                if idx > raw.len() {
+                    return None;
+                }
+            }
+            let data_len = read_u32(&raw, &mut idx)? as usize;
+            let data = raw.get(idx..idx + data_len)?;
+            idx += data_len;
+
+            if name == FILE_URL_FLAVOR {
+                if let Ok(url) = std::str::from_utf8(data)
+                    && let Some(path) = file_url_to_posix_path(url)
+                    && !file_paths.contains(&path)
+                {
+                    file_paths.push(path);
+                }
+            } else if name == UTF8_FLAVOR && text.is_none() && data_len <= MAX_CLIPBOARD_TEXT_BYTES
+            {
+                if let Ok(s) = std::str::from_utf8(data) {
+                    text = Some(s.to_string());
+                }
+            } else if (name == DRAG_IMAGE_PNG_FLAVOR || (name == PNG_FLAVOR && icon_png.is_none()))
+                && !data.is_empty()
+                && data_len <= MAX_CLIPBOARD_IMAGE_BYTES
+                && is_valid_png(data)
+            {
+                icon_png = Some(data.to_vec());
+            }
+        }
+    }
+
+    Some(RemoteDragPayload {
+        session_id,
+        file_paths,
+        text,
+        icon_png,
+    })
+}
+
+/// Parse the UTF-8 destination directory path from an inbound Apple `0x1e`
+/// (`FILE_DROP_DESTINATION`) message sent when the remote Mac accepts a file-promise drop.
+pub fn parse_file_drop_destination(path_bytes: &[u8]) -> Option<String> {
+    if path_bytes.is_empty() || path_bytes.len() > MAX_DROP_DESTINATION_PATH_BYTES {
+        return None;
+    }
+    let trimmed = match path_bytes.iter().position(|&b| b == 0) {
+        Some(pos) => &path_bytes[..pos],
+        None => path_bytes,
+    };
+    let s = std::str::from_utf8(trimmed).ok()?.trim();
+    if s.is_empty() {
+        return None;
+    }
+    Some(s.to_string())
 }
 
 /// Pack UTF-8 text or a PNG image into a zlib-compressed Apple `0x1f` pasteboard message.
@@ -399,34 +666,7 @@ pub fn parse_pasteboard_content(
     declared_uncompressed: u32,
     compressed: &[u8],
 ) -> Option<ClipboardContent> {
-    let cap = (declared_uncompressed as usize).min(MAX_PASTEBOARD_ARCHIVE_BYTES);
-    if cap == 0 {
-        return None;
-    }
-
-    let mut stream = Decompress::new(true);
-    let mut raw = Vec::with_capacity(cap.min(256 * 1024));
-    let mut chunk = [0u8; 16 * 1024];
-    let mut pos = 0usize;
-    loop {
-        let before_in = stream.total_in();
-        let before_out = stream.total_out();
-        let status = stream
-            .decompress(&compressed[pos..], &mut chunk, FlushDecompress::Sync)
-            .ok()?;
-        let consumed = (stream.total_in() - before_in) as usize;
-        let produced = (stream.total_out() - before_out) as usize;
-        pos += consumed;
-        if produced > 0 {
-            if raw.len() + produced > MAX_PASTEBOARD_ARCHIVE_BYTES {
-                return None;
-            }
-            raw.extend_from_slice(&chunk[..produced]);
-        }
-        if matches!(status, flate2::Status::StreamEnd) || (consumed == 0 && produced == 0) {
-            break;
-        }
-    }
+    let raw = inflate_scrap_archive(declared_uncompressed, compressed)?;
 
     let mut idx = 0usize;
     let read_u32 = |buf: &[u8], off: &mut usize| -> Option<u32> {
@@ -1378,5 +1618,64 @@ mod tests {
             u32::from_be_bytes(msg[d2_mode0_flags_off..d2_mode0_flags_off + 4].try_into().unwrap()),
             0
         );
+    }
+
+    #[test]
+    fn drag_and_drop_wire_messages_roundtrip_and_decode_urls() {
+        assert_eq!(
+            path_to_file_url(std::path::Path::new("/Users/alex/My Report #1.pdf")),
+            "file:///Users/alex/My%20Report%20%231.pdf"
+        );
+        assert_eq!(
+            path_to_file_url(std::path::Path::new(r"C:\Users\alex\Åäö file.txt")),
+            "file:///C:/Users/alex/%C3%85%C3%A4%C3%B6%20file.txt"
+        );
+        assert_eq!(
+            file_url_to_posix_path("file://localhost/Users/alex/My%20Folder/").as_deref(),
+            Some("/Users/alex/My Folder")
+        );
+        assert_eq!(
+            file_url_to_posix_path("file:///Users/alex/%C3%85%C3%A4%C3%B6.txt").as_deref(),
+            Some("/Users/alex/Åäö.txt")
+        );
+
+        let query = build_drag_event(42);
+        assert_eq!(query, [cli_msg::DRAG_EVENT, 0, 0, 0, 0, 0, 0, 42]);
+
+        let cancel = build_drop_event_cancel(42);
+        assert_eq!(cancel[0], cli_msg::DROP_EVENT);
+        assert_eq!(u32::from_be_bytes(cancel[4..8].try_into().unwrap()), 42);
+        assert_eq!(u32::from_be_bytes(cancel[8..12].try_into().unwrap()), 0);
+        assert_eq!(u32::from_be_bytes(cancel[12..16].try_into().unwrap()), 0);
+
+        let urls = vec![
+            "file:///Users/alex/First%20File.txt".to_string(),
+            "file:///Users/alex/Folder/".to_string(),
+        ];
+        let drop_msg = build_drop_event_file_urls(7, &urls).unwrap();
+        assert_eq!(drop_msg[0], cli_msg::DROP_EVENT);
+        assert_eq!(u32::from_be_bytes(drop_msg[4..8].try_into().unwrap()), 7);
+        let uncomp = u32::from_be_bytes(drop_msg[8..12].try_into().unwrap());
+        let comp = u32::from_be_bytes(drop_msg[12..16].try_into().unwrap()) as usize;
+        assert_eq!(drop_msg.len(), 16 + comp);
+
+        // ServerSentDrag (0x20) uses the exact same archive layout.
+        let parsed = parse_server_sent_drag(7, uncomp, &drop_msg[16..]).unwrap();
+        assert_eq!(parsed.session_id, 7);
+        assert_eq!(
+            parsed.file_paths,
+            vec!["/Users/alex/First File.txt", "/Users/alex/Folder"]
+        );
+
+        // Empty 0x20 signals drag ended.
+        let ended = parse_server_sent_drag(7, 0, &[]).unwrap();
+        assert!(ended.file_paths.is_empty());
+
+        // 0x1e destination path parsing.
+        assert_eq!(
+            parse_file_drop_destination(b"/Users/alex/Documents\0").as_deref(),
+            Some("/Users/alex/Documents")
+        );
+        assert!(parse_file_drop_destination(b"").is_none());
     }
 }

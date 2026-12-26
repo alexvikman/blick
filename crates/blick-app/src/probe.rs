@@ -83,6 +83,7 @@ struct PhaseReport {
     supports_file_copy: bool,
     supports_keyboard_sync: bool,
     supports_curtain: bool,
+    supports_drag_drop: bool,
     remote_keyboard_source: Option<String>,
     input2_events_sent: bool,
     file_upload_result: Option<String>,
@@ -220,6 +221,7 @@ async fn run_phase(
     let mut supports_fc = false;
     let mut supports_kb_sync = false;
     let mut supports_curtain = false;
+    let mut supports_drag_drop = false;
     let mut remote_keyboard_source: Option<String> = None;
     let mut input2_events_sent = false;
     let mut on_vd = false;
@@ -384,6 +386,7 @@ async fn run_phase(
                     supports_file_copy,
                     supports_keyboard_sync,
                     supports_curtain: sup_curtain,
+                    supports_drag_drop: sup_dd,
                     ..
                 } => {
                     connected_ms = Some(t0.elapsed().as_millis() as u64);
@@ -395,6 +398,7 @@ async fn run_phase(
                     supports_fc = supports_file_copy;
                     supports_kb_sync = supports_keyboard_sync;
                     supports_curtain = sup_curtain;
+                    supports_drag_drop = sup_dd;
                 }
                 RfbEvent::DisplayModeChanged {
                     on_virtual_display,
@@ -512,6 +516,7 @@ async fn run_phase(
                 RfbEvent::MediaStreamFallback(reason) => {
                     hp_fallback = Some(reason);
                 }
+                RfbEvent::RemoteDragReceived(_) | RfbEvent::RemoteDropDestination { .. } => {}
                 RfbEvent::Stats(st) => {
                     last_encoding = st.encoding.to_string();
                     peak_fps = peak_fps.max(st.fps);
@@ -611,6 +616,7 @@ async fn run_phase(
         supports_file_copy: supports_fc,
         supports_keyboard_sync: supports_kb_sync,
         supports_curtain,
+        supports_drag_drop,
         remote_keyboard_source,
         input2_events_sent,
         file_upload_result: fc_upload_result,
@@ -678,10 +684,19 @@ fn print_phase_report(rep: &PhaseReport) {
             rep.supports_file_copy, rep.file_upload_result, rep.file_download_result
         );
     }
-    if rep.supports_keyboard_sync || rep.remote_keyboard_source.is_some() || rep.input2_events_sent || rep.supports_curtain {
+    if rep.supports_keyboard_sync
+        || rep.remote_keyboard_source.is_some()
+        || rep.input2_events_sent
+        || rep.supports_curtain
+        || rep.supports_drag_drop
+    {
         println!(
-            "  Input/KB:   kb_sync={} curtain={} remote_kb={:?} input2_sent={}",
-            rep.supports_keyboard_sync, rep.supports_curtain, rep.remote_keyboard_source, rep.input2_events_sent
+            "  Input/KB:   kb_sync={} curtain={} drag_drop={} remote_kb={:?} input2_sent={}",
+            rep.supports_keyboard_sync,
+            rep.supports_curtain,
+            rep.supports_drag_drop,
+            rep.remote_keyboard_source,
+            rep.input2_events_sent
         );
     }
     println!("  Profiler:   {}", rep.profiler_summary_path);

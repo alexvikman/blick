@@ -14,6 +14,13 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 | 4 | True Server-Side Curtain Mode (`0x0c`) | **Done** | `blick-rfb`, `blick-app` |
 | 5 | High Performance Media Parity (Windows AAC-ELD Audio, Multi-Virtual-Display `video2_port`, HDR 10-bit HEVC, Multi-Tile Decode) | **Done** | `blick-rfb`, `blick-app` |
 | 6 | Modern SRP Authentication (Security Type `36`) | **Done** | `blick-rfb` |
+| 7 | Window-Aware Drag & Drop (`DragEvent` / `DropEvent` / `0x20` `ServerSentDrag`) | **Done** | `blick-rfb`, `blick-app` |
+| 8 | RSA-Protected SRP & Ask-for-Permission (Security Type `35` + `DHAskUser` `31`/`32`) | Planned | `blick-rfb`, `blick-app` |
+| 9 | Dedicated Pop-Out Window for Virtual Display #2 (`video2_port`) | Planned | `blick-app` |
+| 10 | Observe-Mode Assist Cursor (`AssistCursor`) | Planned | `blick-rfb`, `blick-app` |
+| 11 | Windows Optional Hardware HEVC (H.265) Decoder | Planned | `blick-app`, `blick-rfb` |
+| 12 | Raw HID Reports (`HIDReport` — Media & Special Keys) | Planned | `blick-rfb`, `blick-app` |
+| 13 | Session Control Extensions (`ModifySession` / `SecondaryUpdates`) & EDR Investigation | Planned | `blick-rfb`, `blick-app` |
 
 ---
 
@@ -114,3 +121,100 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 ### Verification
 - Cryptographic vector unit tests and loopback handshake integration tests.
 - Live authentication verification via `--probe` against macOS Screen Sharing.
+
+---
+
+## 7. Window-Aware Drag & Drop (`DragEvent` / `DropEvent` / `0x20` `ServerSentDrag`)
+
+**Goal:** Drag local files directly into a specific open window, app, or Finder folder under the cursor on the remote Mac, and receive dragged items from the remote Mac back to the local machine.
+
+### Scope
+- Reverse-engineer Apple's client `DragEvent` / `DropEvent` message framing and server `0x20` (`ServerSentDrag`) payload layout from `screensharingd`.
+- Forward live pointer coordinates during local OS file drags so macOS highlights drop targets (Finder folders, Mail attachments, Slack windows) and accepts drops at exact cursor coordinates, backed by native `0x22` File Copy when transferring file bytes.
+- Parse inbound `0x20` (`ServerSentDrag`) events so dragging a file to the edge of the remote Mac triggers a native download prompt / automatic transfer into the local Downloads folder.
+
+### Verification
+- Wire-format unit tests for client drag/drop and `0x20` `ServerSentDrag` parsing.
+- Encrypted loopback integration test covering bidirectional drag/drop negotiation.
+
+---
+
+## 8. RSA-Protected SRP & Ask-for-Permission (Security Type `35` + `DHAskUser` `31`/`32`)
+
+**Goal:** Encrypt the initial SRP identity exchange (username) using the server's RSA public key via Security Type `35`, and support interactive "Ask for permission" guest access (`31`/`32`) without a password.
+
+### Scope
+- Reverse-engineer Security Type `35` (`SendRSAResponse` / `SendRSAResponseSRPAuthentication`) RSA public-key fetch, OAEP/PKCS1 padding, and SRP handoff, plus `DHAskUser` (`31`/`32`) status/decision flow.
+- Implement pure-Rust RSA encryption inside `blick-rfb` (`#![forbid(unsafe_code)]`) with host public-key caching / TOFU verification and seamless fallback to Type `36` -> Type `30` -> Type `2`.
+- Surface an "Ask for permission" connect option in Blick's Quick Connect / Host Editor when connecting without a password.
+
+### Verification
+- Unit tests + encrypted loopback handshake tests for Type `35` and Ask-for-Permission, plus live `--probe` verification against macOS Screen Sharing.
+
+---
+
+## 9. Dedicated Pop-Out Window for Virtual Display #2 (`video2_port`)
+
+**Goal:** Let dual-virtual-display sessions open Virtual Display #2 in its own independent GPUI window on a second physical monitor, turning two local monitors into a true dual-display remote Mac workspace.
+
+### Scope
+- Add a lightweight secondary display window (`VirtualDisplayWindow`) sharing the active `RfbSession` and `MediaDecodeWorker` (`display_index = 1`) with zero duplicate RFB connections.
+- Route mouse pointer, scroll, pinch, and keyboard input from the secondary window using Display #2's exact virtual-display origin offset (`screens[1].x, screens[1].y`).
+- Keep window lifecycle cleanly synchronized (closing the primary session closes the secondary window; closing the secondary window keeps the session alive).
+
+### Verification
+- Coordinate-mapping unit tests for multi-monitor virtual desktop offsets.
+- Manual and headless verification across macOS and Windows builds.
+
+---
+
+## 10. Observe-Mode Assist Cursor (`AssistCursor`)
+
+**Goal:** Allow clicking in Observe-only mode to display a visual pointer/highlight marker on the remote Mac's screen without taking mouse/keyboard control.
+
+### Scope
+- Reverse-engineer `HandleAssistCursorMessage` client message opcode, coordinates, and show/hide flags from `screensharingd`.
+- Send `AssistCursor` messages on click/drag while `observe_only` is active on `RFB 003.889` sessions, with a clean toggle in **Session ▾**.
+
+### Verification
+- Wire-encoding unit tests and encrypted loopback test verifying Observe-mode `AssistCursor` delivery.
+
+---
+
+## 11. Windows Optional Hardware HEVC (H.265) Decoder
+
+**Goal:** Use hardware-accelerated HEVC (60 fps, ~40% lower bitrate than H.264) on Windows machines that have a Media Foundation HEVC decoder MFT installed, falling back seamlessly to built-in H.264 MFT otherwise.
+
+### Scope
+- Probe Media Foundation via `MFTEnumEx` for `MFVideoFormat_HEVC` hardware/software decoders on Windows startup/connect.
+- Support both `MFVideoFormat_H264` and `MFVideoFormat_HEVC` inside `WindowsVideoDecoder` with Annex-B VPS/SPS/PPS framing.
+- Expose a clean codec preference (`Auto` / `HEVC` / `H.264`) in Settings or Session display controls.
+
+### Verification
+- Unit tests for HEVC Annex-B parameter-set framing and codec fallback logic, plus clean `windows-2025` CI builds.
+
+---
+
+## 12. Raw HID Reports (`HIDReport` — Media & Special Keys)
+
+**Goal:** Forward macOS media keys (Volume Up/Down/Mute, Play/Pause, Next/Previous Track, Brightness) and special HID input events over `RFB 003.889`.
+
+### Scope
+- Reverse-engineer `HandleHIDReport` client message framing and Apple HID usage page/code encoding from `screensharingd`.
+- Expose media-key actions in the Session special-keys drawer and forward supported media key events directly to the remote Mac.
+
+### Verification
+- Wire-encoding unit tests and encrypted loopback test verifying `HIDReport` packet delivery.
+
+---
+
+## 13. Session Control Extensions (`ModifySession` / `SecondaryUpdates`) & EDR Investigation
+
+**Goal:** Audit and integrate remaining useful `RFB 003.889` session controls (`ModifySession`, `SecondaryUpdates`) and document/prototype true 10-bit EDR surface presentation on macOS.
+
+### Scope
+- Reverse-engineer `HandleModifySession` and `HandleSecondaryUpdates` in `screensharingd` and implement any beneficial runtime controls (such as dynamic session options or secondary display update routing).
+- Evaluate true 10-bit EDR (`P010` / `RGBA16Float`) Metal surface rendering on macOS beyond GPUI `0.3.0`'s current `420f` check, documenting the exact path forward.
+
+### Verification
+- Protocol framing unit tests for implemented extensions and updated technical notes in `docs/`.

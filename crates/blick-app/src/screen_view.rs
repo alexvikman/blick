@@ -18,12 +18,12 @@ use blick_vault::{ScalingMode, WindowsModifierMap};
 #[cfg(not(target_os = "macos"))]
 use gpui::{Corners, RenderImage};
 use gpui::{
-    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity,
-    EventEmitter, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
-    Image, ImageFormat, KeyDownEvent, KeyUpEvent, LayoutId, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent, Pixels, Point, ScrollDelta,
-    ScrollEvent, SharedString, Style, Task, TouchPhase, Window, div, fill, point, prelude::*, px,
-    relative, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, DragMoveEvent, Element,
+    ElementId, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, GlobalElementId,
+    Hitbox, HitboxBehavior, Image, ImageFormat, KeyDownEvent, KeyUpEvent, LayoutId,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PinchEvent,
+    Pixels, Point, ScrollDelta, ScrollEvent, SharedString, Style, Task, TouchPhase, Window, div,
+    fill, point, prelude::*, px, relative, size,
 };
 #[cfg(target_os = "macos")]
 use objc2_core_foundation::CFRetained;
@@ -128,6 +128,13 @@ fn short_keyboard_source_label(source_id: &str) -> String {
         .replace('-', " ")
 }
 
+/// In-progress window-aware local -> remote OS file drag backed by Apple `0x20` (`DropEvent`).
+struct ActiveLocalDrag {
+    drag_id: u32,
+    last_remote_pos: (u16, u16),
+    last_move_sent: Instant,
+}
+
 /// Active remote Mac screen session view.
 pub struct ScreenView {
     config: ConnectionConfig,
@@ -152,6 +159,7 @@ pub struct ScreenView {
     supports_file_copy: bool,
     supports_keyboard_sync: bool,
     supports_curtain: bool,
+    supports_drag_drop: bool,
     remote_keyboard_source: Option<String>,
     on_virtual_display: bool,
     hp_active: bool,
@@ -207,6 +215,10 @@ pub struct ScreenView {
     last_synced_clipboard: Option<ClipboardFingerprint>,
     last_sent_png_fp: Option<u64>,
     file_transfers: Vec<FileTransferRecord>,
+    active_local_drag: Option<ActiveLocalDrag>,
+    pending_drop_uploads: HashMap<u32, Vec<PathBuf>>,
+    remote_drag_paths: Vec<String>,
+    queried_remote_drag_this_press: bool,
     macos_hotkey_owner_id: u64,
     win_hook_owner_id: u64,
     win_hook_tx: tokio::sync::mpsc::UnboundedSender<bool>,
@@ -345,6 +357,7 @@ impl ScreenView {
             supports_file_copy: false,
             supports_keyboard_sync: false,
             supports_curtain: false,
+            supports_drag_drop: false,
             remote_keyboard_source: None,
             on_virtual_display: false,
             hp_active: false,
@@ -392,6 +405,10 @@ impl ScreenView {
             last_synced_clipboard: None,
             last_sent_png_fp: None,
             file_transfers: Vec::new(),
+            active_local_drag: None,
+            pending_drop_uploads: HashMap::new(),
+            remote_drag_paths: Vec::new(),
+            queried_remote_drag_this_press: false,
             macos_hotkey_owner_id,
             win_hook_owner_id,
             win_hook_tx,
@@ -758,6 +775,75 @@ impl ScreenView {
         cx.notify();
     }
 
+    fn default_local_downloads_dir() -> PathBuf {
+        dirs::download_dir()
+            .or_else(|| dirs::home_dir().map(|h| h.join("Downloads")))
+            .unwrap_or_else(std::env::temp_dir)
+    }
+
+    fn download_remote_drag_paths(&mut self, cx: &mut Context<Self>) {
+        if !self.supports_file_copy() {
+            return;
+        }
+        let paths = std::mem::take(&mut self.remote_drag_paths);
+        if paths.is_empty() {
+            return;
+        }
+        let dest_dir = Self::default_local_downloads_dir();
+        for remote_path in paths {
+            self.download_remote_path(remote_path, dest_dir.clone(), cx);
+        }
+        cx.notify();
+    }
+
+    fn on_external_drag_move(
+        &mut self,
+        event: &DragMoveEvent<ExternalPaths>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_drag_drop || !self.supports_file_copy() || self.observe_only {
+            return;
+        }
+        let Some(ref session) = self.session else {
+            return;
+        };
+        let inside = event.bounds.contains(&event.event.position);
+        if !inside {
+            if let Some(drag) = self.active_local_drag.take() {
+                session.cancel_remote_drag(drag.drag_id);
+                session.send_pointer(drag.last_remote_pos.0, drag.last_remote_pos.1, 0);
+            }
+            return;
+        }
+        let Some((rx, ry)) = self.map_window_point_to_remote(event.event.position) else {
+            return;
+        };
+        let now = Instant::now();
+        if let Some(ref mut drag) = self.active_local_drag {
+            if now.duration_since(drag.last_move_sent) >= Duration::from_millis(16)
+                && drag.last_remote_pos != (rx, ry)
+            {
+                drag.last_remote_pos = (rx, ry);
+                drag.last_move_sent = now;
+                session.send_pointer(rx, ry, 1);
+            }
+        } else {
+            let paths = event.drag(cx).paths().to_vec();
+            if paths.is_empty() {
+                return;
+            }
+            session.send_pointer(rx, ry, 0);
+            let drag_id = session.start_remote_drag(&paths);
+            session.send_pointer(rx, ry, 1);
+            self.active_local_drag = Some(ActiveLocalDrag {
+                drag_id,
+                last_remote_pos: (rx, ry),
+                last_move_sent: now,
+            });
+        }
+    }
+
     fn on_external_file_drop(
         &mut self,
         paths: &ExternalPaths,
@@ -767,8 +853,42 @@ impl ScreenView {
         if !self.supports_file_copy() {
             return;
         }
-        for path in paths.paths() {
-            self.upload_local_path(path.clone(), "~/Desktop".to_string(), cx);
+        let local_paths = paths.paths().to_vec();
+        if local_paths.is_empty() {
+            return;
+        }
+
+        if let Some(drag) = self.active_local_drag.take() {
+            if let Some(ref session) = self.session {
+                session.send_pointer(drag.last_remote_pos.0, drag.last_remote_pos.1, 0);
+            }
+            let drag_id = drag.drag_id;
+            self.pending_drop_uploads.insert(drag_id, local_paths);
+            // If the target app/window does not reply with 0x1e FILE_DROP_DESTINATION
+            // within 1.2s, fall back cleanly to ~/Desktop so the drop is never lost.
+            cx.spawn(async move |weak, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(1200))
+                    .await;
+                cx.update(|cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            if let Some(fallback_paths) = this.pending_drop_uploads.remove(&drag_id)
+                            {
+                                for path in fallback_paths {
+                                    this.upload_local_path(path, "~/Desktop".to_string(), cx);
+                                }
+                            }
+                        });
+                    }
+                });
+            })
+            .detach();
+            return;
+        }
+
+        for path in local_paths {
+            self.upload_local_path(path, "~/Desktop".to_string(), cx);
         }
     }
 
@@ -1092,6 +1212,7 @@ impl ScreenView {
                 supports_file_copy,
                 supports_keyboard_sync,
                 supports_curtain,
+                supports_drag_drop,
             } => {
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
@@ -1106,6 +1227,10 @@ impl ScreenView {
                 self.supports_file_copy = supports_file_copy;
                 self.supports_keyboard_sync = supports_keyboard_sync;
                 self.supports_curtain = supports_curtain;
+                self.supports_drag_drop = supports_drag_drop;
+                self.active_local_drag = None;
+                self.pending_drop_uploads.clear();
+                self.remote_drag_paths.clear();
                 self.server_curtain_active = false;
                 self.remote_keyboard_source = None;
                 self.on_virtual_display =
@@ -1325,6 +1450,32 @@ impl ScreenView {
                         });
                     })
                     .detach();
+                }
+                cx.notify();
+            }
+            RfbEvent::RemoteDropDestination {
+                session_id,
+                dest_path,
+            } => {
+                let paths = self.pending_drop_uploads.remove(&session_id).or_else(|| {
+                    if self.pending_drop_uploads.len() == 1 {
+                        let key = *self.pending_drop_uploads.keys().next()?;
+                        self.pending_drop_uploads.remove(&key)
+                    } else {
+                        None
+                    }
+                });
+                if let Some(local_paths) = paths {
+                    for path in local_paths {
+                        self.upload_local_path(path, dest_path.clone(), cx);
+                    }
+                }
+            }
+            RfbEvent::RemoteDragReceived(payload) => {
+                if payload.file_paths.is_empty() {
+                    self.remote_drag_paths.clear();
+                } else {
+                    self.remote_drag_paths = payload.file_paths;
                 }
                 cx.notify();
             }
@@ -1558,6 +1709,30 @@ impl ScreenView {
         {
             self.last_pointer_sent = now;
             session.send_pointer(rx, ry, self.mouse_buttons);
+            // If the user is dragging inside the remote Mac near the edge of the canvas and
+            // we have not yet received an automatic 0x20 ServerSentDrag, query it once via 0x0e.
+            if (self.mouse_buttons & 1) != 0
+                && self.apple_889
+                && self.supports_drag_drop
+                && self.remote_drag_paths.is_empty()
+                && !self.queried_remote_drag_this_press
+            {
+                let b = self.viewport_bounds;
+                let px_x = f32::from(event.position.x);
+                let px_y = f32::from(event.position.y);
+                let left = f32::from(b.origin.x);
+                let top = f32::from(b.origin.y);
+                let right = left + f32::from(b.size.width);
+                let bottom = top + f32::from(b.size.height);
+                let near_edge = (px_x - left) < 16.0
+                    || (right - px_x) < 16.0
+                    || (px_y - top) < 16.0
+                    || (bottom - px_y) < 16.0;
+                if near_edge {
+                    self.queried_remote_drag_this_press = true;
+                    let _ = session.query_remote_drag();
+                }
+            }
         }
     }
 
@@ -1572,6 +1747,9 @@ impl ScreenView {
             return;
         }
         let bit = mouse_button_bit(event.button);
+        if bit == 1 {
+            self.queried_remote_drag_this_press = false;
+        }
         self.mouse_buttons |= bit;
         if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
             && let Some(ref session) = self.session
@@ -1595,6 +1773,9 @@ impl ScreenView {
             return;
         }
         self.mouse_buttons &= !bit;
+        if bit == 1 {
+            self.queried_remote_drag_this_press = false;
+        }
         if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
             && let Some(ref session) = self.session
         {
@@ -2718,8 +2899,76 @@ impl Render for ScreenView {
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
                         style.border_2().border_color(drop_accent)
                     })
+                    .on_drag_move::<ExternalPaths>(cx.listener(Self::on_external_drag_move))
                     .on_drop::<ExternalPaths>(cx.listener(Self::on_external_file_drop))
                     .child(ScreenCanvasElement { view: entity })
+                    .when(!self.remote_drag_paths.is_empty() && self.supports_file_copy(), |el| {
+                        let theme = &self.theme;
+                        let count = self.remote_drag_paths.len();
+                        let first_name = self
+                            .remote_drag_paths
+                            .first()
+                            .and_then(|p| p.rsplit('/').next())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("item")
+                            .to_string();
+                        let label = if count == 1 {
+                            format!("Drop here to download “{first_name}” to Downloads")
+                        } else {
+                            format!(
+                                "Drop here to download “{first_name}” +{} more to Downloads",
+                                count - 1
+                            )
+                        };
+                        el.child(
+                            div()
+                                .id("remote-drag-download-zone")
+                                .occlude()
+                                .absolute()
+                                .bottom(px(18.0))
+                                .left_0()
+                                .right_0()
+                                .flex()
+                                .justify_center()
+                                .child(
+                                    div()
+                                        .id("remote-drag-download-pill")
+                                        .px(px(16.0))
+                                        .py(px(10.0))
+                                        .rounded(px(999.0))
+                                        .bg(theme.accent)
+                                        .text_color(gpui::rgb(0xffffff))
+                                        .text_size(px(12.5))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                            cx.stop_propagation();
+                                        })
+                                        .on_mouse_up(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                if (this.mouse_buttons & 1) != 0 {
+                                                    this.mouse_buttons &= !1;
+                                                    if let Some(ref session) = this.session
+                                                        && let Some(pos) = this.hover_pos
+                                                        && let Some((rx, ry)) =
+                                                            this.map_window_point_to_remote(pos)
+                                                    {
+                                                        session.send_pointer(
+                                                            rx,
+                                                            ry,
+                                                            this.mouse_buttons,
+                                                        );
+                                                    }
+                                                }
+                                                this.download_remote_drag_paths(cx);
+                                            }),
+                                        )
+                                        .child(label),
+                                ),
+                        )
+                    })
                     .when(!visible_toasts.is_empty(), |el| {
                         let theme = &self.theme;
                         el.child(

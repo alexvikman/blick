@@ -356,6 +356,7 @@ async fn run_session_inner(
     let mut supports_file_copy = false;
     let mut supports_keyboard_sync = false;
     let mut supports_curtain = false;
+    let mut supports_drag_drop = false;
     let mut encrypted = false;
     let mut v2_key_session_key: Option<[u8; 16]> = ard_wrap_key.as_ref().map(|k| **k);
 
@@ -367,6 +368,7 @@ async fn run_session_inner(
         supports_file_copy = ext.supports_client_msg(cli_msg::FILE_COPY);
         supports_keyboard_sync = ext.supports_client_msg(cli_msg::SET_KEYBOARD_INPUT_SOURCE);
         supports_curtain = ext.supports_client_msg(cli_msg::CHANGE_SESSION_VISIBILITY);
+        supports_drag_drop = ext.supports_client_msg(cli_msg::DROP_EVENT);
         let supports_enc = ext.supports_client_msg(cli_msg::SET_ENCRYPTION);
         debug!(
             name = %ext.desktop_name,
@@ -378,6 +380,7 @@ async fn run_session_inner(
             supports_file_copy,
             supports_keyboard_sync,
             supports_curtain,
+            supports_drag_drop,
             "Parsed Apple RFB 003.889 extended ServerInit"
         );
 
@@ -524,6 +527,7 @@ async fn run_session_inner(
         supports_file_copy,
         supports_keyboard_sync,
         supports_curtain,
+        supports_drag_drop,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop
@@ -887,6 +891,37 @@ async fn run_session_inner(
                         RfbCommand::SelectDisplay(display_id) => {
                             if apple_889 && apple_supports_display {
                                 writer.write_all(&apple_proto::set_display(display_id)).await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::StartRemoteDrag { drag_id, file_urls } => {
+                            if !obs_w.load(Ordering::Relaxed) && apple_889 && supports_drag_drop {
+                                match apple_proto::build_drop_event_file_urls(drag_id, &file_urls) {
+                                    Ok(msg) => writer.write_all(&msg).await,
+                                    Err(err) => {
+                                        warn!(%err, "Skipping outbound remote drag start");
+                                        Ok(())
+                                    }
+                                }
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::CancelRemoteDrag(drag_id) => {
+                            if !obs_w.load(Ordering::Relaxed) && apple_889 && supports_drag_drop {
+                                writer
+                                    .write_all(&apple_proto::build_drop_event_cancel(drag_id))
+                                    .await
+                            } else {
+                                Ok(())
+                            }
+                        }
+                        RfbCommand::QueryRemoteDrag(drag_id) => {
+                            if !obs_w.load(Ordering::Relaxed) && apple_889 {
+                                writer
+                                    .write_all(&apple_proto::build_drag_event(drag_id))
+                                    .await
                             } else {
                                 Ok(())
                             }
@@ -1694,6 +1729,27 @@ async fn run_session_inner(
                             let _ = wire_tx.send(WireOut::ApplePasteboardFetch(pasteboard_req_seq));
                         }
                     }
+                    // Apple FileDropDestination (0x1e): 11-byte header [pad(3), session_id, path_len] + UTF-8 path
+                    srv_msg::FILE_DROP_DESTINATION => {
+                        let mut hdr = [0u8; 11];
+                        reader.read_exact(&mut hdr).await?;
+                        let session_id = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]);
+                        let path_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+                        if path_len > 16 * 1024 {
+                            break Err(RfbError::Protocol(format!(
+                                "Apple file drop destination path too large ({path_len} bytes)"
+                            )));
+                        }
+                        let mut path_buf = vec![0u8; path_len];
+                        reader.read_exact(&mut path_buf).await?;
+                        if let Some(dest_path) = apple_proto::parse_file_drop_destination(&path_buf) {
+                            debug!(session_id, dest_path = %dest_path, "Received Apple 0x1e drop destination");
+                            let _ = event_tx.send(RfbEvent::RemoteDropDestination {
+                                session_id,
+                                dest_path,
+                            });
+                        }
+                    }
                     // Apple PasteboardData (0x1f): 15-byte header + compressed archive
                     srv_msg::PASTEBOARD_DATA => {
                         let mut hdr = [0u8; 15];
@@ -1719,15 +1775,31 @@ async fn run_session_inner(
                             skip_exact(&mut reader, comp_len).await?;
                         }
                     }
-                    // Apple ServerSentDrag (0x20): 15-byte header + trailing length
+                    // Apple ServerSentDrag (0x20): 15-byte header [pad(3), session_id, uncomp_len, comp_len] + zlib scrap
                     srv_msg::SERVER_SENT_DRAG => {
                         let mut hdr = [0u8; 15];
                         reader.read_exact(&mut hdr).await?;
-                        let rest = u32::from_be_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]) as usize;
-                        if rest > 16 * 1024 * 1024 {
+                        let session_id = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]);
+                        let uncomp_len = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]);
+                        let comp_len = u32::from_be_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]) as usize;
+                        if comp_len > 32 * 1024 * 1024 {
                             break Err(RfbError::Protocol("Apple drag payload too large".to_string()));
                         }
-                        skip_exact(&mut reader, rest).await?;
+                        let mut comp_buf = vec![0u8; comp_len];
+                        if comp_len > 0 {
+                            reader.read_exact(&mut comp_buf).await?;
+                        }
+                        if let Some(payload) =
+                            apple_proto::parse_server_sent_drag(session_id, uncomp_len, &comp_buf)
+                        {
+                            debug!(
+                                session_id,
+                                file_count = payload.file_paths.len(),
+                                has_icon = payload.icon_png.is_some(),
+                                "Received Apple 0x20 ServerSentDrag"
+                            );
+                            let _ = event_tx.send(RfbEvent::RemoteDragReceived(payload));
+                        }
                     }
                     // Apple FileCopy (0x22): 5-byte [pad, messageSize: u32 BE] + payload
                     srv_msg::FILE_COPY => {

@@ -57,6 +57,8 @@ fn build_extended_server_init(name: &str) -> Vec<u8> {
     set_cap_bit(&mut caps, cli_msg::FILE_COPY);
     set_cap_bit(&mut caps, cli_msg::SET_KEYBOARD_INPUT_SOURCE);
     set_cap_bit(&mut caps, cli_msg::CHANGE_SESSION_VISIBILITY);
+    set_cap_bit(&mut caps, cli_msg::DRAG_EVENT);
+    set_cap_bit(&mut caps, cli_msg::DROP_EVENT);
 
     let mut out = Vec::with_capacity(22 + name.len());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -266,17 +268,19 @@ async fn read_one_client_msg(
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
         }
-        cli_msg::AUTO_PASTEBOARD | cli_msg::PASTEBOARD_FETCH => {
+        cli_msg::AUTO_PASTEBOARD | cli_msg::PASTEBOARD_FETCH | cli_msg::DRAG_EVENT => {
             let mut b = vec![0u8; 7];
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
         }
-        cli_msg::PASTEBOARD_DATA => {
+        cli_msg::PASTEBOARD_DATA | cli_msg::DROP_EVENT => {
             let mut hdr = vec![0u8; 15];
             reader.read_exact(&mut hdr).await.unwrap();
             let comp_len = u32::from_be_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]) as usize;
             let mut comp = vec![0u8; comp_len];
-            reader.read_exact(&mut comp).await.unwrap();
+            if comp_len > 0 {
+                reader.read_exact(&mut comp).await.unwrap();
+            }
             hdr.extend_from_slice(&comp);
             (kind, hdr)
         }
@@ -1395,6 +1399,147 @@ async fn loopback_889_srp_type36_auth_rekey_and_framebuffer_roundtrip() {
         }
     }
     assert!(got_connected && got_frame);
+    let _ = done_tx.send(());
+    server.await.unwrap();
+    session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_drag_and_drop_roundtrip() {
+    use blick_rfb::apple_proto::{
+        build_drop_event_file_urls, parse_server_sent_drag, srv_msg,
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        let mut saw_drop_start = false;
+        let mut saw_drop_cancel = false;
+        let mut saw_drag_query = false;
+
+        for _ in 0..24 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::DROP_EVENT {
+                let drag_id = u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
+                let uncomp_len = u32::from_be_bytes([body[7], body[8], body[9], body[10]]);
+                let comp_len = u32::from_be_bytes([body[11], body[12], body[13], body[14]]) as usize;
+                if comp_len > 0 {
+                    let parsed =
+                        parse_server_sent_drag(drag_id, uncomp_len, &body[15..15 + comp_len])
+                            .expect("valid drop archive");
+                    assert_eq!(parsed.file_paths, vec!["/tmp/invoice 2026.pdf"]);
+                    saw_drop_start = true;
+
+                    // Reply with 0x1e FILE_DROP_DESTINATION telling viewer where Finder accepted it.
+                    let dest = b"/Users/alex/Documents/Invoices";
+                    let mut reply = Vec::with_capacity(12 + dest.len());
+                    reply.extend_from_slice(&[srv_msg::FILE_DROP_DESTINATION, 0, 0, 0]);
+                    reply.extend_from_slice(&drag_id.to_be_bytes());
+                    reply.extend_from_slice(&(dest.len() as u32).to_be_bytes());
+                    reply.extend_from_slice(dest);
+                    writer.write_all(&reply).await.unwrap();
+                    writer.flush().await.unwrap();
+                } else {
+                    assert_eq!(uncomp_len, 0);
+                    saw_drop_cancel = true;
+                }
+            } else if kind == cli_msg::DRAG_EVENT {
+                let drag_id = u32::from_be_bytes([body[3], body[4], body[5], body[6]]);
+                assert!(drag_id >= 1);
+                saw_drag_query = true;
+
+                // Reply with 0x20 ServerSentDrag containing two remote file URLs, followed by drag-end.
+                let mut drag_msg = build_drop_event_file_urls(
+                    drag_id,
+                    &[
+                        "file:///Users/alex/Desktop/Report%20A.pdf".to_string(),
+                        "file:///Users/alex/Desktop/Data%20Folder/".to_string(),
+                    ],
+                )
+                .unwrap();
+                drag_msg[0] = srv_msg::SERVER_SENT_DRAG;
+                writer.write_all(&drag_msg).await.unwrap();
+
+                let mut end_msg = [0u8; 16];
+                end_msg[0] = srv_msg::SERVER_SENT_DRAG;
+                end_msg[4..8].copy_from_slice(&drag_id.to_be_bytes());
+                writer.write_all(&end_msg).await.unwrap();
+                writer.flush().await.unwrap();
+            }
+            if saw_drop_start && saw_drop_cancel && saw_drag_query {
+                break;
+            }
+        }
+        assert!(saw_drop_start && saw_drop_cancel && saw_drag_query);
+        let _ = done_rx.await;
+    });
+
+    let cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    let (session, mut rx) = RfbSession::connect(cfg);
+
+    let mut got_connected = false;
+    let mut got_drop_dest = false;
+    let mut got_remote_drag = false;
+    let mut got_remote_drag_end = false;
+    let mut started_drag_id = 0u32;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline
+        && !(got_connected && got_drop_dest && got_remote_drag && got_remote_drag_end)
+    {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    supports_drag_drop, ..
+                } => {
+                    assert!(supports_drag_drop);
+                    got_connected = true;
+                    started_drag_id =
+                        session.start_remote_drag(&[std::path::PathBuf::from("/tmp/invoice 2026.pdf")]);
+                }
+                RfbEvent::RemoteDropDestination {
+                    session_id,
+                    dest_path,
+                } => {
+                    assert_eq!(session_id, started_drag_id);
+                    assert_eq!(dest_path, "/Users/alex/Documents/Invoices");
+                    got_drop_dest = true;
+                    session.cancel_remote_drag(started_drag_id);
+                    let _ = session.query_remote_drag();
+                }
+                RfbEvent::RemoteDragReceived(payload) => {
+                    if payload.file_paths.is_empty() {
+                        got_remote_drag_end = true;
+                    } else {
+                        assert_eq!(
+                            payload.file_paths,
+                            vec![
+                                "/Users/alex/Desktop/Report A.pdf",
+                                "/Users/alex/Desktop/Data Folder",
+                            ]
+                        );
+                        got_remote_drag = true;
+                    }
+                }
+                RfbEvent::Error(e) => panic!("unexpected drag/drop error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(
+        got_connected && got_drop_dest && got_remote_drag && got_remote_drag_end,
+        "connected={got_connected} drop_dest={got_drop_dest} drag={got_remote_drag} drag_end={got_remote_drag_end}"
+    );
     let _ = done_tx.send(());
     server.await.unwrap();
     session.disconnect();

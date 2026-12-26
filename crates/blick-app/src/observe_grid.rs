@@ -263,6 +263,8 @@ impl ObserveGridView {
             | RfbEvent::ClipboardImagePng(_)
             | RfbEvent::FileTransferProgress { .. }
             | RfbEvent::FileTransferCompleted { .. }
+            | RfbEvent::RemoteDragReceived(_)
+            | RfbEvent::RemoteDropDestination { .. }
             | RfbEvent::Bell
             | RfbEvent::MediaStreamActive { .. }
             | RfbEvent::MediaVideoFrame(_)

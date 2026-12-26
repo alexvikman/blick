@@ -29,7 +29,8 @@ use zeroize::Zeroize;
 
 pub use apple_media::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
 pub use apple_proto::{
-    ClipboardContent, ClipboardImageFormat, KeyboardInputSource, VirtualDisplaySpec,
+    ClipboardContent, ClipboardImageFormat, KeyboardInputSource, RemoteDragPayload,
+    VirtualDisplaySpec,
 };
 pub use file_copy::FileTransferDirection;
 pub use framebuffer::{
@@ -235,6 +236,16 @@ pub enum RfbCommand {
     },
     /// Cancel an active native Apple `0x22` file transfer.
     CancelFileTransfer(u32),
+    /// Start a window-aware Apple `0x20` (`DropEvent`) drag session on the remote Mac with
+    /// local `file:///...` URLs; the remote Mac replies via `0x1e` with the target drop folder.
+    StartRemoteDrag {
+        drag_id: u32,
+        file_urls: Vec<String>,
+    },
+    /// Cancel an active Apple `0x20` (`DropEvent`) drag session on the remote Mac.
+    CancelRemoteDrag(u32),
+    /// Query the remote Mac's active drag pasteboard (`0x0e` `DragEvent` -> `0x20` `ServerSentDrag`).
+    QueryRemoteDrag(u32),
     Disconnect,
 }
 
@@ -273,6 +284,7 @@ pub enum RfbEvent {
         supports_file_copy: bool,
         supports_keyboard_sync: bool,
         supports_curtain: bool,
+        supports_drag_drop: bool,
     },
     KeyboardInputSourceChanged {
         input_source_id: String,
@@ -315,6 +327,15 @@ pub enum RfbEvent {
         local_path: Option<PathBuf>,
         error: Option<String>,
     },
+    /// Inbound Apple `0x20` (`ServerSentDrag`): remote Mac started dragging items (or ended
+    /// the drag when `file_paths` is empty).
+    RemoteDragReceived(RemoteDragPayload),
+    /// Inbound Apple `0x1e` (`FILE_DROP_DESTINATION`): remote Mac accepted a window-aware drop
+    /// and wants the viewer to upload the dragged files into `dest_path` over `0x22` File Copy.
+    RemoteDropDestination {
+        session_id: u32,
+        dest_path: String,
+    },
     Error(String),
     Disconnected,
 }
@@ -326,6 +347,7 @@ pub struct RfbSession {
     cmd_tx: mpsc::UnboundedSender<RfbCommand>,
     profiler: Arc<SessionProfiler>,
     next_transfer_id: AtomicU32,
+    next_drag_id: AtomicU32,
 }
 
 impl RfbSession {
@@ -357,6 +379,7 @@ impl RfbSession {
                 cmd_tx,
                 profiler,
                 next_transfer_id: AtomicU32::new(1),
+                next_drag_id: AtomicU32::new(1),
             },
             event_rx,
         )
@@ -657,6 +680,33 @@ impl RfbSession {
     /// Cancel an active native Apple `0x22` file transfer.
     pub fn cancel_file_transfer(&self, transfer_id: u32) {
         let _ = self.cmd_tx.send(RfbCommand::CancelFileTransfer(transfer_id));
+    }
+
+    /// Start a window-aware Apple `0x20` (`DropEvent`) drag session on the remote Mac for
+    /// local file paths (converted to RFC 8089 `file://` URLs). Returns the `drag_id`.
+    pub fn start_remote_drag(&self, local_paths: &[PathBuf]) -> u32 {
+        let drag_id = self.next_drag_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let file_urls: Vec<String> = local_paths
+            .iter()
+            .map(|p| apple_proto::path_to_file_url(p))
+            .collect();
+        let _ = self.cmd_tx.send(RfbCommand::StartRemoteDrag {
+            drag_id,
+            file_urls,
+        });
+        drag_id
+    }
+
+    /// Cancel an active Apple `0x20` (`DropEvent`) drag session on the remote Mac.
+    pub fn cancel_remote_drag(&self, drag_id: u32) {
+        let _ = self.cmd_tx.send(RfbCommand::CancelRemoteDrag(drag_id));
+    }
+
+    /// Query the remote Mac's active drag pasteboard (`0x0e` `DragEvent`).
+    pub fn query_remote_drag(&self) -> u32 {
+        let drag_id = self.next_drag_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let _ = self.cmd_tx.send(RfbCommand::QueryRemoteDrag(drag_id));
+        drag_id
     }
 
     /// Gracefully close the RFB connection.
