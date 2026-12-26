@@ -522,9 +522,9 @@ fn compute_srp_client_response_deterministic(
     client_iv: &[u8; 16],
 ) -> Result<(Vec<u8>, SrpPendingVerify), RfbError> {
     let n_len = challenge.n.to_bytes_be().len();
-    if !(128..=1024).contains(&n_len) {
+    if !(128..=1024).contains(&n_len) || !challenge.n.bit(0) {
         return Err(RfbError::Protocol(format!(
-            "unsupported SRP prime length ({n_len} bytes)"
+            "unsupported SRP prime length or parity ({n_len} bytes)"
         )));
     }
     if challenge.g < BigUint::from(2u8) || challenge.g >= challenge.n {
@@ -547,6 +547,11 @@ fn compute_srp_client_response_deterministic(
     }
 
     let a_priv = BigUint::from_bytes_be(client_priv_bytes);
+    if a_priv == zero {
+        return Err(RfbError::Crypto(
+            "degenerate SRP client private key".to_string(),
+        ));
+    }
     let a_pub = challenge.g.modpow(&a_priv, &challenge.n);
     if &a_pub % &challenge.n == zero {
         return Err(RfbError::Crypto("degenerate SRP client public key".to_string()));

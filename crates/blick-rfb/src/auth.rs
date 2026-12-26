@@ -75,18 +75,46 @@ fn compute_ard_auth_deterministic(
 ) -> Result<ArdAuthResponse, RfbError> {
     let key_len = prime_bytes.len();
     let prime = BigUint::from_bytes_be(prime_bytes);
-    if prime <= BigUint::from(1u8) {
+    let one = BigUint::from(1u8);
+    let two = BigUint::from(2u8);
+    if prime <= two || !prime.bit(0) {
         return Err(RfbError::Protocol(
             "invalid ARD Diffie-Hellman prime".to_string(),
         ));
     }
 
     let gen_big = BigUint::from(generator);
+    if gen_big < two || gen_big >= prime {
+        return Err(RfbError::Protocol(
+            "invalid ARD Diffie-Hellman generator".to_string(),
+        ));
+    }
+    let prime_minus_one = &prime - &one;
     let server_pub = BigUint::from_bytes_be(server_pub_bytes);
+    if server_pub <= one || server_pub >= prime_minus_one {
+        return Err(RfbError::Protocol(
+            "invalid ARD Diffie-Hellman server public key".to_string(),
+        ));
+    }
     let client_priv = BigUint::from_bytes_be(client_priv_bytes);
+    if client_priv == BigUint::from(0u8) {
+        return Err(RfbError::Crypto(
+            "degenerate ARD Diffie-Hellman private key".to_string(),
+        ));
+    }
 
     let client_pub_big = gen_big.modpow(&client_priv, &prime);
+    if client_pub_big <= one || client_pub_big >= prime_minus_one {
+        return Err(RfbError::Crypto(
+            "degenerate ARD Diffie-Hellman client public key".to_string(),
+        ));
+    }
     let shared_big = server_pub.modpow(&client_priv, &prime);
+    if shared_big <= one {
+        return Err(RfbError::Crypto(
+            "degenerate ARD Diffie-Hellman shared secret".to_string(),
+        ));
+    }
 
     let client_public_key = to_padded_be(&client_pub_big, key_len);
     let mut shared_bytes = to_padded_be(&shared_big, key_len);
@@ -213,6 +241,50 @@ mod tests {
         let pass_end = decrypted[64..128].iter().position(|&b| b == 0).unwrap();
         assert_eq!(&decrypted[..user_end], b"alex");
         assert_eq!(&decrypted[64..64 + pass_end], b"s3cret-mac!");
+    }
+
+    #[test]
+    fn ard_dh_rejects_trivial_and_small_subgroup_parameters() {
+        let prime_bytes: [u8; 16] = [
+            0x7f, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+            0xff, 0xff,
+        ];
+        let mut even_prime = prime_bytes;
+        even_prime[15] &= 0xfe;
+        let priv_bytes = [0x42u8; 16];
+        let pad_noise = [0xabu8; 128];
+
+        let mut pub_zero = [0u8; 16];
+        let mut pub_one = [0u8; 16];
+        pub_one[15] = 1;
+        let mut pub_p_minus_1 = prime_bytes;
+        pub_p_minus_1[15] -= 1;
+
+        assert!(
+            compute_ard_auth_deterministic(5, &even_prime, &pub_one, &priv_bytes, &pad_noise, "u", "p")
+                .is_err()
+        );
+        assert!(
+            compute_ard_auth_deterministic(1, &prime_bytes, &pub_p_minus_1, &priv_bytes, &pad_noise, "u", "p")
+                .is_err()
+        );
+        assert!(
+            compute_ard_auth_deterministic(5, &prime_bytes, &pub_zero, &priv_bytes, &pad_noise, "u", "p")
+                .is_err()
+        );
+        assert!(
+            compute_ard_auth_deterministic(5, &prime_bytes, &pub_one, &priv_bytes, &pad_noise, "u", "p")
+                .is_err()
+        );
+        assert!(
+            compute_ard_auth_deterministic(5, &prime_bytes, &pub_p_minus_1, &priv_bytes, &pad_noise, "u", "p")
+                .is_err()
+        );
+        pub_zero[15] = 2; // valid server_pub = 2, zero client_priv must still fail
+        assert!(
+            compute_ard_auth_deterministic(5, &prime_bytes, &pub_zero, &[0u8; 16], &pad_noise, "u", "p")
+                .is_err()
+        );
     }
 
     #[test]

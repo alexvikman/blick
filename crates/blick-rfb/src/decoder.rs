@@ -273,7 +273,14 @@ impl DecoderState {
                 let mut hdr = [0u8; 10];
                 reader.read_exact(&mut hdr).await?;
                 let count = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
-                let skip_len = count.saturating_mul(0x1c).min(64 * 1024);
+                let skip_len = count.checked_mul(0x1c).ok_or_else(|| {
+                    RfbError::Protocol("Apple display info count overflow".to_string())
+                })?;
+                if skip_len > 64 * 1024 {
+                    return Err(RfbError::Protocol(format!(
+                        "Apple display info payload too large ({skip_len} bytes)"
+                    )));
+                }
                 let mut skip = vec![0u8; skip_len];
                 reader.read_exact(&mut skip).await?;
                 Ok(RectOutcome::Continue)

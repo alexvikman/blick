@@ -3,8 +3,8 @@
 //! Enables bidirectional file and folder transfer directly over the encrypted RFB
 //! connection (port 5900) without requiring SSH / Remote Login.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use flate2::{Decompress, FlushDecompress};
@@ -598,20 +598,104 @@ fn extract_posix_mode(meta: &fs::Metadata, is_dir: bool) -> u16 {
     if is_dir { 0o755 } else { 0o644 }
 }
 
-/// Sanitize a single path component received from a remote host, rejecting traversal attempts.
+/// Sanitize a single path component received from a remote host, rejecting traversal attempts,
+/// drive/ADS colons, control characters, trailing dots/spaces, and Windows reserved device names.
 pub fn validate_single_component(name: &str) -> Result<&str, RfbError> {
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.contains('/')
         || name.contains('\\')
+        || name.contains(':')
         || name.contains('\0')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || name.ends_with('.')
+        || name.ends_with(' ')
     {
         return Err(RfbError::Protocol(format!(
             "unsafe remote file name rejected: {name:?}"
         )));
     }
+    let stem = name.split('.').next().unwrap_or(name);
+    if is_windows_reserved_device_name(stem) {
+        return Err(RfbError::Protocol(format!(
+            "reserved device file name rejected: {name:?}"
+        )));
+    }
     Ok(name)
+}
+
+fn is_windows_reserved_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn create_new_unique_file(dir: &Path, name: &str) -> Result<(PathBuf, File), RfbError> {
+    let p = Path::new(name);
+    let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(name);
+    let ext = p.extension().and_then(|s| s.to_str());
+    for n in 1..10_000u32 {
+        let candidate_name = if n == 1 {
+            name.to_string()
+        } else {
+            match ext {
+                Some(e) => format!("{stem} ({n}).{e}"),
+                None => format!("{stem} ({n})"),
+            }
+        };
+        let candidate = dir.join(&candidate_name);
+        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+            Ok(file) => return Ok((candidate, file)),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RfbError::Io(e)),
+        }
+    }
+    Err(RfbError::Protocol(format!(
+        "could not allocate unique download filename for {name:?}"
+    )))
+}
+
+fn create_new_unique_dir(dir: &Path, name: &str) -> Result<PathBuf, RfbError> {
+    for n in 1..10_000u32 {
+        let candidate_name = if n == 1 {
+            name.to_string()
+        } else {
+            format!("{name} ({n})")
+        };
+        let candidate = dir.join(&candidate_name);
+        match fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(RfbError::Io(e)),
+        }
+    }
+    Err(RfbError::Protocol(format!(
+        "could not allocate unique download folder name for {name:?}"
+    )))
 }
 
 /// Pick a non-colliding path inside `dir` (e.g. `report.pdf`, `report (2).pdf`, ...).
@@ -688,43 +772,70 @@ impl DownloadReceiver {
 
         let safe_name = validate_single_component(name)?;
         let lvl = usize::from(level);
-        if lvl >= self.folder_stack.len() {
+        if lvl > 64 || lvl >= self.folder_stack.len() {
             return Err(RfbError::Protocol(format!(
                 "FileCopy download folder level {lvl} out of bounds"
             )));
         }
         let parent = self.folder_stack[lvl].clone();
-        let target = if lvl == 0 {
-            let p = unique_dest_path(&parent, safe_name);
-            self.root_name = p
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(safe_name)
-                .to_string();
-            self.root_path = Some(p.clone());
-            p
-        } else {
-            parent.join(safe_name)
-        };
 
         match kind {
             item_type::FOLDER => {
-                fs::create_dir_all(&target).map_err(RfbError::Io)?;
+                let target = if lvl == 0 {
+                    fs::create_dir_all(&parent).map_err(RfbError::Io)?;
+                    let p = create_new_unique_dir(&parent, safe_name)?;
+                    self.root_name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(safe_name)
+                        .to_string();
+                    self.root_path = Some(p.clone());
+                    p
+                } else {
+                    let p = parent.join(safe_name);
+                    match fs::symlink_metadata(&p) {
+                        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                            return Err(RfbError::Protocol(format!(
+                                "refusing to descend into non-directory or symlink: {safe_name:?}"
+                            )));
+                        }
+                        Ok(_) => {}
+                        Err(e) if e.kind() == ErrorKind::NotFound => {
+                            fs::create_dir(&p).map_err(RfbError::Io)?;
+                        }
+                        Err(e) => return Err(RfbError::Io(e)),
+                    }
+                    p
+                };
                 self.folder_stack.truncate(lvl + 1);
                 self.folder_stack.push(target);
             }
             item_type::FILE => {
-                if let Some(p) = target.parent() {
-                    fs::create_dir_all(p).map_err(RfbError::Io)?;
-                }
-                let file = File::create(&target).map_err(RfbError::Io)?;
+                // `create_new(true)` (`O_CREAT | O_EXCL`) atomically refuses symlinks and overwrites.
+                let file = if lvl == 0 {
+                    fs::create_dir_all(&parent).map_err(RfbError::Io)?;
+                    let (p, f) = create_new_unique_file(&parent, safe_name)?;
+                    self.root_name = p
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(safe_name)
+                        .to_string();
+                    self.root_path = Some(p);
+                    f
+                } else {
+                    let target = parent.join(safe_name);
+                    OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(&target)
+                        .map_err(RfbError::Io)?
+                };
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
-                    let safe_mode = u32::from(posix_mode & 0o0777);
-                    if safe_mode != 0 {
-                        let _ = file.set_permissions(fs::Permissions::from_mode(safe_mode));
-                    }
+                    // Strip setuid/setgid/sticky and group/world write bits; always keep owner rw.
+                    let safe_mode = (u32::from(posix_mode) & 0o0755) | 0o0600;
+                    let _ = file.set_permissions(fs::Permissions::from_mode(safe_mode));
                 }
                 #[cfg(not(unix))]
                 let _ = posix_mode;
@@ -942,6 +1053,10 @@ mod tests {
 
         let mut rx = DownloadReceiver::new(1, tmp.clone(), "fallback".to_string());
         assert!(rx.on_new_item(item_type::FILE, 0, "../evil.txt", 4, 0, 0o644).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "CON.txt", 4, 0, 0o644).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "file.txt:ads", 4, 0, 0o644).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "trailing.", 4, 0, 0o644).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "bad\x01name", 4, 0, 0o644).is_err());
 
         let payload = b"Blick native RFB file transfer over port 5900!";
         rx.on_item_info(payload.len() as u64);

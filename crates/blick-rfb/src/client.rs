@@ -20,7 +20,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, BufReader, BufWriter};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::apple_media::{
     MediaOfferState, MediaReply, MediaStreamHandle, MediaStreamParams, start_media_stream,
@@ -244,6 +244,20 @@ async fn run_session_inner(
         let mut offered = vec![0u8; num_types as usize];
         reader.read_exact(&mut offered).await?;
         debug!(?offered, "Server offered RFB security types");
+
+        let has_pinned_rsa = config
+            .expected_rsa_fingerprint
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
+        if has_pinned_rsa
+            && !config.ask_for_permission
+            && (!has_user || !has_pass || !offered.contains(&SEC_APPLE_RSA_SRP))
+        {
+            return Err(RfbError::AuthFailed(
+                "This Mac has a pinned RSA host key, but the server did not offer RSA-SRP (Type 33). Refusing to downgrade authentication — reset the RSA pin in Edit Host if the server configuration changed."
+                    .to_string(),
+            ));
+        }
 
         let chosen = if config.ask_for_permission {
             if config.observe_only && offered.contains(&SEC_APPLE_ASK_OBSERVE) {
@@ -560,7 +574,12 @@ async fn run_session_inner(
         let fb_height = reader.read_u16().await? as u32;
         let mut server_pf = [0u8; 16];
         reader.read_exact(&mut server_pf).await?;
-        let name_len = (reader.read_u32().await? as usize).min(64 * 1024);
+        let name_len = reader.read_u32().await? as usize;
+        if name_len > 64 * 1024 {
+            return Err(RfbError::Protocol(format!(
+                "ServerInit desktop name length too large ({name_len} bytes)"
+            )));
+        }
         let mut name_raw = vec![0u8; name_len];
         reader.read_exact(&mut name_raw).await?;
 
@@ -574,7 +593,7 @@ async fn run_session_inner(
         let mut supports_assist_cursor = false;
         let mut supports_hid_report = false;
         let mut encrypted = false;
-        let mut v2_key_session_key: Option<[u8; 16]> = ard_wrap_key.as_ref().map(|k| **k);
+        let mut v2_key_session_key: Option<Zeroizing<[u8; 16]>> = ard_wrap_key.clone();
 
         let desktop_name = if apple_889 {
             let ext = parse_extended_server_init(&name_raw);
@@ -620,10 +639,12 @@ async fn run_session_inner(
                 writer.flush().await?;
 
                 // Wait for cleartext `0x44f` rekey rectangle (stepping over any MiscStatus `0x14`).
-                let (key, iv) = read_initial_rekey(&mut reader, wrap_key).await?;
+                let (mut key, mut iv) = read_initial_rekey(&mut reader, wrap_key).await?;
                 reader.enable_encryption(&key, iv);
                 writer.enable_encryption(&key, iv);
-                v2_key_session_key = Some(key);
+                v2_key_session_key = Some(Zeroizing::new(key));
+                key.zeroize();
+                iv.zeroize();
                 encrypted = true;
                 profiler.milestone("rekey_done", "AES-128-CBC+SHA1 record layer active");
                 debug!("Apple RFB 003.889 AES-128-CBC + SHA-1 record layer active");
@@ -1995,11 +2016,19 @@ async fn run_session_inner(
                         reader.read_exact(&mut pad).await?;
                         let raw_len = reader.read_i32().await?;
                         if raw_len >= 0 {
-                            let len = (raw_len as usize).min(4 * 1024 * 1024);
-                            let mut bytes = vec![0u8; len];
-                            reader.read_exact(&mut bytes).await?;
-                            let text = decode_cut_text(&bytes);
-                            let _ = event_tx.send(RfbEvent::ClipboardText(text));
+                            let len = raw_len as usize;
+                            if len <= 4 * 1024 * 1024 {
+                                let mut bytes = vec![0u8; len];
+                                reader.read_exact(&mut bytes).await?;
+                                let text = decode_cut_text(&bytes);
+                                let _ = event_tx.send(RfbEvent::ClipboardText(text));
+                            } else if len <= 64 * 1024 * 1024 {
+                                skip_exact(&mut reader, len).await?;
+                            } else {
+                                break Err(RfbError::Protocol(format!(
+                                    "ServerCutText payload too large ({len} bytes)"
+                                )));
+                            }
                         } else {
                             let ext_len = raw_len.unsigned_abs() as usize;
                             if ext_len <= 4 * 1024 * 1024 {
@@ -2008,6 +2037,12 @@ async fn run_session_inner(
                                 if let Some(text) = parse_extended_clipboard(&payload) {
                                     let _ = event_tx.send(RfbEvent::ClipboardText(text));
                                 }
+                            } else if ext_len <= 64 * 1024 * 1024 {
+                                skip_exact(&mut reader, ext_len).await?;
+                            } else {
+                                break Err(RfbError::Protocol(format!(
+                                    "Extended ServerCutText payload too large ({ext_len} bytes)"
+                                )));
                             }
                         }
                     }
@@ -2571,8 +2606,12 @@ fn encoding_label(enc_id: i32, pf: PixelFormatMode) -> Option<&'static str> {
 
 async fn read_rfb_string<R: AsyncRead + Unpin>(reader: &mut R) -> Result<String, RfbError> {
     let len = reader.read_u32().await? as usize;
-    let clamped = len.min(64 * 1024);
-    let mut buf = vec![0u8; clamped];
+    if len > 64 * 1024 {
+        return Err(RfbError::Protocol(format!(
+            "RFB string length too large ({len} bytes)"
+        )));
+    }
+    let mut buf = vec![0u8; len];
     reader.read_exact(&mut buf).await?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }

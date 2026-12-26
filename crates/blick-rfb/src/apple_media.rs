@@ -19,6 +19,7 @@ use sha1::{Digest as _, Sha1};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
+use zeroize::Zeroize;
 
 use crate::{RfbError, RfbEvent};
 
@@ -611,32 +612,39 @@ struct SessionKeys {
     salt: u128,
 }
 
+impl Drop for SessionKeys {
+    fn drop(&mut self) {
+        self.salt.zeroize();
+    }
+}
+
 impl SessionKeys {
     fn derive(master: &MasterKey, base: u8) -> Self {
         let mut master_key = [0u8; 32];
         master_key.copy_from_slice(&master[..32]);
         let master_cipher = Aes256::new(&master_key.into());
+        master_key.zeroize();
 
         let mut master_salt = [0u8; 16];
         master_salt[2..].copy_from_slice(&master[32..46]);
         let x = u128::from_be_bytes(master_salt);
+        master_salt.zeroize();
 
-        let derive_label = |label: u8, n: usize| {
-            let mut out = vec![0u8; n];
+        let derive_label = |label: u8, dst: &mut [u8]| {
+            dst.fill(0);
             aes_ctr_xor(
                 &master_cipher,
                 (x ^ (u128::from(label) << 48)) << 16,
-                &mut out,
+                dst,
             );
-            out
         };
 
         let mut key = [0u8; 32];
-        key.copy_from_slice(&derive_label(base, 32));
+        derive_label(base, &mut key);
         let mut auth = [0u8; 20];
-        auth.copy_from_slice(&derive_label(base + 1, 20));
+        derive_label(base + 1, &mut auth);
         let mut salt = [0u8; 16];
-        salt[2..].copy_from_slice(&derive_label(base + 2, 14));
+        derive_label(base + 2, &mut salt[2..]);
 
         let mut ipad = [0x36u8; 64];
         let mut opad = [0x5cu8; 64];
@@ -649,11 +657,19 @@ impl SessionKeys {
         let mut hmac_outer = Sha1::new();
         hmac_outer.update(opad);
 
+        let cipher = Aes256::new(&key.into());
+        let salt_word = u128::from_be_bytes(salt);
+        key.zeroize();
+        auth.zeroize();
+        salt.zeroize();
+        ipad.zeroize();
+        opad.zeroize();
+
         Self {
-            cipher: Aes256::new(&key.into()),
+            cipher,
             hmac_inner,
             hmac_outer,
-            salt: u128::from_be_bytes(salt),
+            salt: salt_word,
         }
     }
 
@@ -895,6 +911,9 @@ impl SrtcpSender {
     }
 
     pub fn protect(&mut self, report: &[u8]) -> Vec<u8> {
+        if report.len() < 8 {
+            return Vec::new();
+        }
         let ssrc = u32::from_be_bytes([report[4], report[5], report[6], report[7]]);
         let mut out = report.to_vec();
         let iv = self.keys.iv(ssrc, u64::from(self.index));
@@ -936,6 +955,9 @@ impl SrtcpReceiver {
                 & 0x7fff_ffff;
         if self.last.get(&ssrc).is_some_and(|&prev| idx <= prev) {
             return Err(SrtpError::Stale);
+        }
+        if !self.last.contains_key(&ssrc) && self.last.len() >= 16 {
+            self.last.clear();
         }
         self.last.insert(ssrc, idx);
         Ok(())
