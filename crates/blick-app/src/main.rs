@@ -26,6 +26,7 @@ mod theme;
 mod updater;
 mod url_handler;
 mod vault_modal;
+mod virtual_display_window;
 mod window_state;
 #[cfg(target_os = "windows")]
 mod windows_audio;

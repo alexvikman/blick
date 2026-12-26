@@ -194,6 +194,7 @@ pub struct ScreenView {
     surface_dirty: bool,
     media_worker: Option<MediaDecodeWorker>,
     _media_worker_task: Option<Task<()>>,
+    secondary_window: Option<gpui::WindowHandle<crate::virtual_display_window::VirtualDisplayWindow>>,
     #[cfg(not(target_os = "macos"))]
     gpu_tiles: HashMap<(u32, u32), TileTexture>,
     remote_cursor_gen: u64,
@@ -389,6 +390,7 @@ impl ScreenView {
             surface_dirty: true,
             media_worker: None,
             _media_worker_task: None,
+            secondary_window: None,
             #[cfg(not(target_os = "macos"))]
             gpu_tiles: HashMap::new(),
             remote_cursor_gen: 0,
@@ -508,12 +510,181 @@ impl ScreenView {
             if let Some(ref worker) = self.media_worker {
                 worker.set_active_display(0);
             }
+            self.close_secondary_window(cx);
         }
         if let Some(ref session) = self.session {
             session.set_virtual_display_count(next);
         }
         cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
+    }
+
+    /// Open (or focus) the dedicated Virtual Display #2 window sharing this RFB session.
+    pub fn open_or_focus_secondary_window(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.secondary_window {
+            let still_open = handle
+                .update(cx, |win, window, cx| {
+                    window.activate_window();
+                    win.mark_frame_ready(cx);
+                })
+                .is_ok();
+            if still_open {
+                return;
+            }
+            self.secondary_window = None;
+        }
+        let primary = cx.entity();
+        crate::virtual_display_window::VirtualDisplayWindow::open(
+            primary,
+            self.desktop_name.clone(),
+            self.theme.clone(),
+            cx,
+        );
+    }
+
+    pub fn attach_secondary_window(
+        &mut self,
+        handle: gpui::WindowHandle<crate::virtual_display_window::VirtualDisplayWindow>,
+        cx: &mut Context<Self>,
+    ) {
+        self.secondary_window = Some(handle);
+        if let Some(ref worker) = self.media_worker {
+            worker.set_secondary_window_open(true);
+        }
+        cx.notify();
+    }
+
+    /// Close the dedicated Virtual Display #2 window if it is currently open.
+    pub fn close_secondary_window(&mut self, cx: &mut App) {
+        if let Some(handle) = self.secondary_window.take() {
+            let _ = handle.update(cx, |_win, window, _cx| {
+                window.remove_window();
+            });
+        }
+        if let Some(ref worker) = self.media_worker {
+            worker.set_secondary_window_open(false);
+        }
+    }
+
+    /// Called by [`crate::virtual_display_window::VirtualDisplayWindow`] when closed by the user.
+    pub fn on_secondary_window_closed(&mut self) {
+        self.secondary_window = None;
+        if let Some(ref worker) = self.media_worker {
+            worker.set_secondary_window_open(false);
+        }
+    }
+
+    fn notify_secondary_window(&mut self, cx: &mut App) {
+        if let Some(handle) = self.secondary_window
+            && handle
+                .update(cx, |win, _window, cx| {
+                    win.mark_frame_ready(cx);
+                })
+                .is_err()
+        {
+            self.secondary_window = None;
+            if let Some(ref worker) = self.media_worker {
+                worker.set_secondary_window_open(false);
+            }
+        }
+    }
+
+    pub fn desktop_name_snapshot(&self) -> String {
+        self.desktop_name.clone()
+    }
+
+    pub fn secondary_display_info(
+        &self,
+    ) -> (u32, u32, Vec<RemoteScreen>, bool, CursorStyle) {
+        (
+            self.fb_width,
+            self.fb_height,
+            self.screens.clone(),
+            self.hp_active,
+            self.remote_cursor_style,
+        )
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn secondary_hp_surface(&self) -> Option<CFRetained<CVPixelBuffer>> {
+        if !self.hp_active {
+            return None;
+        }
+        self.media_worker.as_ref().and_then(|w| w.latest_surface(1))
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn take_secondary_bgra(&self) -> Option<(u32, u32, u64, Vec<u8>)> {
+        self.media_worker
+            .as_ref()
+            .and_then(|w| w.take_secondary_bgra())
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn session_ref(&self) -> Option<&RfbSession> {
+        self.session.as_ref()
+    }
+
+    pub fn forward_secondary_pointer(&mut self, rx: u16, ry: u16, buttons: u8) {
+        if self.observe_only {
+            return;
+        }
+        if let Some(ref session) = self.session {
+            session.send_pointer(rx, ry, buttons);
+        }
+    }
+
+    pub fn forward_secondary_scroll(
+        &mut self,
+        dx_pts: i32,
+        dy_pts: i32,
+        rx: u16,
+        ry: u16,
+        continuous: bool,
+        phase: u32,
+    ) {
+        if self.observe_only {
+            return;
+        }
+        if let Some(ref session) = self.session {
+            session.send_scroll_with_phase(dx_pts, dy_pts, rx, ry, continuous, phase, 0);
+        }
+    }
+
+    pub fn forward_secondary_pinch(&mut self, delta: f64, rx: u16, ry: u16, phase: u64) {
+        if self.observe_only || !self.apple_889 {
+            return;
+        }
+        if let Some(ref session) = self.session {
+            session.send_pinch(delta, rx, ry, phase);
+        }
+    }
+
+    pub fn forward_secondary_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_key_down(event, window, cx);
+    }
+
+    pub fn forward_secondary_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_key_up(event, window, cx);
+    }
+
+    pub fn forward_secondary_modifiers(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.on_modifiers_changed(event, window, cx);
     }
 
     /// Switch which virtual display stream (`0` = Display 1, `1` = Display 2) is shown in the canvas.
@@ -569,10 +740,13 @@ impl ScreenView {
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let worker = MediaDecodeWorker::spawn(self.audio_muted, tx);
 
+        worker.set_secondary_window_open(self.secondary_window.is_some());
         self.media_worker = Some(worker);
         self._media_worker_task = Some(cx.spawn(async move |weak, cx| {
             while let Some(first) = rx.recv().await {
-                let mut latest_ready: Option<(u8, u32, u32)> = None;
+                let mut latest_primary: Option<(u32, u32)> = None;
+                let mut last_disp_idx: Option<u8> = None;
+                let mut secondary_ready = false;
                 let mut unavail: Option<String> = None;
                 match first {
                     MediaWorkerEvent::FrameReady {
@@ -580,7 +754,11 @@ impl ScreenView {
                         width,
                         height,
                     } => {
-                        latest_ready = Some((display_index, width, height));
+                        if display_index == 1 {
+                            secondary_ready = true;
+                        }
+                        last_disp_idx = Some(display_index);
+                        latest_primary = Some((width, height));
                     }
                     MediaWorkerEvent::DecoderUnavailable(e) => unavail = Some(e),
                 }
@@ -591,7 +769,11 @@ impl ScreenView {
                             width,
                             height,
                         } => {
-                            latest_ready = Some((display_index, width, height));
+                            if display_index == 1 {
+                                secondary_ready = true;
+                            }
+                            last_disp_idx = Some(display_index);
+                            latest_primary = Some((width, height));
                         }
                         MediaWorkerEvent::DecoderUnavailable(e) => unavail = Some(e),
                     }
@@ -602,7 +784,7 @@ impl ScreenView {
                     };
                     entity.update(cx, |this, cx| {
                         if let Some(err) = unavail {
-                            tracing::warn!(error = %err, "Hardware H.264 decoder unavailable; falling back to Adaptive DCT");
+                            tracing::warn!(error = %err, "Hardware video decoder unavailable; falling back to Adaptive DCT");
                             this.config.high_performance = false;
                             this.clear_hp_media_state();
                             if let Some(ref session) = this.session {
@@ -612,7 +794,10 @@ impl ScreenView {
                             cx.notify();
                             return;
                         }
-                        if let Some((disp_idx, w, h)) = latest_ready
+                        if secondary_ready {
+                            this.notify_secondary_window(cx);
+                        }
+                        if let (Some(disp_idx), Some((w, h))) = (last_disp_idx, latest_primary)
                             && disp_idx == this.active_virtual_display
                         {
                             if w > 0 && h > 0 {
@@ -1283,6 +1468,7 @@ impl ScreenView {
                 {
                     self.selected_display = None;
                 }
+                self.notify_secondary_window(cx);
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
@@ -1294,6 +1480,7 @@ impl ScreenView {
                         cx.emit(ScreenViewEvent::ToolbarStateChanged);
                     }
                 }
+                self.notify_secondary_window(cx);
                 cx.notify();
             }
             RfbEvent::ClipboardText(text) => {
@@ -1482,6 +1669,7 @@ impl ScreenView {
             RfbEvent::Error(err) => {
                 self.state = ConnectionState::Error(err);
                 self.session = None;
+                self.close_secondary_window(cx);
                 cx.notify();
             }
             RfbEvent::Disconnected => {
@@ -1489,6 +1677,7 @@ impl ScreenView {
                     self.state = ConnectionState::Disconnected;
                 }
                 self.session = None;
+                self.close_secondary_window(cx);
                 cx.notify();
             }
         }
@@ -2502,6 +2691,19 @@ impl ScreenView {
                                                     theme,
                                                     cx.listener(|this, _, _, cx| {
                                                         this.select_virtual_display(1, cx);
+                                                    }),
+                                                ))
+                                                .child(toolbar_pill(
+                                                    "pop-vd-popout-2",
+                                                    if self.secondary_window.is_some() {
+                                                        "Focus Win 2"
+                                                    } else {
+                                                        "Window 2"
+                                                    },
+                                                    self.secondary_window.is_some(),
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.open_or_focus_secondary_window(cx);
                                                     }),
                                                 )),
                                             theme,

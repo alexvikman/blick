@@ -8,7 +8,9 @@
 #![allow(unsafe_code)]
 
 use std::sync::mpsc as std_mpsc;
-#[cfg(target_os = "macos")]
+#[cfg(target_os = "windows")]
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -64,6 +66,10 @@ pub struct MediaDecodeWorker {
     tx: std_mpsc::Sender<MediaWork>,
     #[cfg(target_os = "macos")]
     latest_surfaces: Arc<Mutex<[Option<SendPixelBuffer>; 2]>>,
+    #[cfg(target_os = "windows")]
+    secondary_bgra: Arc<Mutex<Option<(u32, u32, u64, Vec<u8>)>>>,
+    #[cfg(target_os = "windows")]
+    secondary_window_open: Arc<AtomicBool>,
     join: Option<JoinHandle<()>>,
 }
 
@@ -150,6 +156,11 @@ impl MediaDecodeWorker {
         bgra_sink: impl Fn(u32, u32, &[u8]) + Send + 'static,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
+        let secondary_bgra: Arc<Mutex<Option<(u32, u32, u64, Vec<u8>)>>> =
+            Arc::new(Mutex::new(None));
+        let secondary_window_open = Arc::new(AtomicBool::new(false));
+        let sec_bgra_bg = Arc::clone(&secondary_bgra);
+        let sec_open_bg = Arc::clone(&secondary_window_open);
 
         let join = std::thread::Builder::new()
             .name("blick-media-dec".to_string())
@@ -161,6 +172,7 @@ impl MediaDecodeWorker {
                 let mut active_display: u8 = 0;
                 let mut bgra_scratch: Vec<u8> = Vec::new();
                 let mut failed = false;
+                let sec_gen = AtomicU64::new(1);
 
                 while let Ok(work) = rx.recv() {
                     match work {
@@ -182,14 +194,26 @@ impl MediaDecodeWorker {
                             }
                             if let Some(ref mut dec) = decoders[idx]
                                 && let Some((w, h)) = dec.decode(&frame, &mut bgra_scratch)
-                                && idx as u8 == active_display
                             {
-                                bgra_sink(w, h, &bgra_scratch);
-                                let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
-                                    display_index: idx as u8,
-                                    width: w,
-                                    height: h,
-                                });
+                                let mut emitted = false;
+                                if idx as u8 == active_display {
+                                    bgra_sink(w, h, &bgra_scratch);
+                                    emitted = true;
+                                }
+                                if idx == 1 && sec_open_bg.load(Ordering::Relaxed) {
+                                    let g = sec_gen.fetch_add(1, Ordering::Relaxed);
+                                    if let Ok(mut guard) = sec_bgra_bg.lock() {
+                                        *guard = Some((w, h, g, bgra_scratch.clone()));
+                                    }
+                                    emitted = true;
+                                }
+                                if emitted {
+                                    let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
+                                        display_index: idx as u8,
+                                        width: w,
+                                        height: h,
+                                    });
+                                }
                             }
                         }
                         MediaWork::Audio(pkt) => {
@@ -220,6 +244,9 @@ impl MediaDecodeWorker {
                             audio = None;
                             audio_init_failed = false;
                             failed = false;
+                            if let Ok(mut guard) = sec_bgra_bg.lock() {
+                                *guard = None;
+                            }
                         }
                         MediaWork::Shutdown => break,
                     }
@@ -227,7 +254,12 @@ impl MediaDecodeWorker {
             })
             .ok();
 
-        Self { tx, join }
+        Self {
+            tx,
+            secondary_bgra,
+            secondary_window_open,
+            join,
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -262,6 +294,18 @@ impl MediaDecodeWorker {
             guard[1] = None;
         }
         let _ = self.tx.send(MediaWork::Reset);
+    }
+
+    /// Notify the worker whether a dedicated Virtual Display #2 window is currently open.
+    pub fn set_secondary_window_open(&self, _open: bool) {
+        #[cfg(target_os = "windows")]
+        self.secondary_window_open.store(_open, Ordering::Relaxed);
+    }
+
+    /// Take the latest decoded BGRA frame for Virtual Display #2 on Windows.
+    #[cfg(target_os = "windows")]
+    pub fn take_secondary_bgra(&self) -> Option<(u32, u32, u64, Vec<u8>)> {
+        self.secondary_bgra.lock().ok().and_then(|mut g| g.take())
     }
 
     /// Return the latest hardware-decoded `CVPixelBuffer` for `display_index` (`0` or `1`)
