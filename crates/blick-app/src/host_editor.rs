@@ -1,6 +1,6 @@
 //! Modal editor for creating and updating saved Mac host profiles in the encrypted vault.
 
-use blick_vault::MacHost;
+use blick_vault::{DisplayMode, MacHost};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
     prelude::*, px,
@@ -58,7 +58,7 @@ pub struct HostEditorModal {
     ssh_host: TextField,
     ssh_user: TextField,
     pinned_observe: bool,
-    high_performance: bool,
+    display_mode: Option<DisplayMode>,
     active: Field,
     error: Option<String>,
 }
@@ -102,7 +102,10 @@ impl HostEditorModal {
             ssh_host: TextField::with_text(host.ssh_host.clone().unwrap_or_default(), false),
             ssh_user: TextField::with_text(host.ssh_username.clone().unwrap_or_default(), false),
             pinned_observe: host.pinned_observe,
-            high_performance: host.high_performance,
+            display_mode: host.display_mode.or_else(|| {
+                host.high_performance
+                    .then_some(DisplayMode::VirtualHighPerformance)
+            }),
             active: if host.name.is_empty() {
                 Field::Name
             } else {
@@ -179,7 +182,10 @@ impl HostEditorModal {
         host.ssh_host = opt(self.ssh_host.text());
         host.ssh_username = opt(self.ssh_user.text());
         host.pinned_observe = self.pinned_observe;
-        host.high_performance = self.high_performance;
+        host.display_mode = self.display_mode;
+        host.high_performance = self
+            .display_mode
+            .is_some_and(DisplayMode::is_virtual_hp);
 
         cx.emit(HostEditorEvent::Save(Box::new(host)));
     }
@@ -395,15 +401,23 @@ impl Render for HostEditorModal {
                             ))
                             .child(toggle_pill(
                                 "he-hp-toggle",
-                                if self.high_performance {
-                                    "[x] High Performance (60 fps Video + Audio)"
-                                } else {
-                                    "[ ] High Performance (60 fps Video + Audio)"
+                                match self.display_mode {
+                                    None => "Display: Default (from Settings)",
+                                    Some(DisplayMode::Physical) => "Display: Physical (Fastest)",
+                                    Some(DisplayMode::VirtualHighPerformance) => {
+                                        "Display: Virtual Retina + 60 fps"
+                                    }
                                 },
-                                self.high_performance,
+                                self.display_mode.is_some(),
                                 theme,
                                 cx.listener(|this, _, _, cx| {
-                                    this.high_performance = !this.high_performance;
+                                    this.display_mode = match this.display_mode {
+                                        None => Some(DisplayMode::Physical),
+                                        Some(DisplayMode::Physical) => {
+                                            Some(DisplayMode::VirtualHighPerformance)
+                                        }
+                                        Some(DisplayMode::VirtualHighPerformance) => None,
+                                    };
                                     cx.notify();
                                 }),
                             ))

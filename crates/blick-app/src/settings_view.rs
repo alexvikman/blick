@@ -2,7 +2,7 @@
 
 use std::path::PathBuf;
 
-use blick_vault::{LocalAppConfig, QualityPreset, ScalingMode, WindowsModifierMap};
+use blick_vault::{DisplayMode, LocalAppConfig, QualityPreset, ScalingMode, WindowsModifierMap};
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
     prelude::*, px,
@@ -598,6 +598,61 @@ impl Render for SettingsView {
                     // Remote Desktop Defaults card
                     .child(
                         section_card(theme, "Remote Desktop Defaults")
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("Default Display Mode"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(6.0))
+                                                    .child(choice_chip(
+                                                        "disp-physical",
+                                                        "Physical (Fastest)",
+                                                        self.config.default_display_mode
+                                                            == DisplayMode::Physical,
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.config.default_display_mode =
+                                                                DisplayMode::Physical;
+                                                            this.emit_save(cx);
+                                                        }),
+                                                    ))
+                                                    .child(choice_chip(
+                                                        "disp-virtual-hp",
+                                                        "Virtual Retina + 60 fps",
+                                                        self.config.default_display_mode
+                                                            == DisplayMode::VirtualHighPerformance,
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.config.default_display_mode =
+                                                                DisplayMode::VirtualHighPerformance;
+                                                            this.emit_save(cx);
+                                                        }),
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(
+                                                "Physical connects fastest and never locks the Mac on disconnect. Virtual Retina + 60 fps matches your window size with hardware video & audio.",
+                                            ),
+                                    ),
+                            )
                             .child(
                                 div()
                                     .flex()

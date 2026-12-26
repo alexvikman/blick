@@ -401,9 +401,11 @@ impl ScreenView {
         cx.notify();
     }
 
-    /// Toggle between native Window-Matched Virtual Display (`0x1d`) and Physical Display mode.
+    /// Toggle between native Window-Matched Virtual Display (`0x1d` + High Performance 60 fps)
+    /// and Physical Display mode.
     pub fn toggle_virtual_display(&mut self, cx: &mut Context<Self>) {
         self.config.virtual_display = !self.config.virtual_display;
+        self.config.high_performance = self.config.virtual_display;
         self.last_requested_viewport = None;
         cx.emit(ScreenViewEvent::ToolbarStateChanged);
         self.reconnect(cx);

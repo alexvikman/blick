@@ -335,6 +335,7 @@ async fn loopback_889_encrypted_session_virtual_display_and_keystroke_roundtrip(
         Some("alex".to_string()),
         Some("secret123".to_string()),
     );
+    cfg.virtual_display = true;
     cfg.initial_viewport = Some((1280, 800, 2.0));
 
     let (session, mut rx) = RfbSession::connect(cfg);
@@ -486,6 +487,7 @@ async fn loopback_889_high_performance_negotiation_and_error_fallback() {
         Some("alex".to_string()),
         Some("pw".to_string()),
     );
+    cfg.virtual_display = true;
     cfg.high_performance = true;
     cfg.preferred_media_codec = MediaCodec::Hevc;
     cfg.initial_viewport = Some((1280, 800, 2.0));

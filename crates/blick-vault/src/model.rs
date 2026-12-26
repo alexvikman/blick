@@ -48,6 +48,29 @@ pub enum ScalingMode {
     Native,
 }
 
+/// Remote display mode for Apple `RFB 003.889` Macs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum DisplayMode {
+    /// Share the Mac's existing display directly (fastest connect, ~90 fps, never locks on disconnect).
+    #[default]
+    Physical,
+    /// Create a Retina virtual display matched to the window with 60 fps High Performance video + audio.
+    VirtualHighPerformance,
+}
+
+impl DisplayMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Physical => "Physical (Fastest)",
+            Self::VirtualHighPerformance => "Virtual Retina + 60 fps",
+        }
+    }
+
+    pub fn is_virtual_hp(self) -> bool {
+        matches!(self, Self::VirtualHighPerformance)
+    }
+}
+
 /// Quality preset trading off bandwidth vs sharpness for LAN and VPN connections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum QualityPreset {
@@ -98,6 +121,9 @@ pub struct MacHost {
     /// Prefer High Performance 60 fps hardware video + audio streaming (`1010`) on Apple Silicon Macs.
     #[serde(default)]
     pub high_performance: bool,
+    /// Optional per-Mac display mode override (`None` inherits `LocalAppConfig::default_display_mode`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_mode: Option<DisplayMode>,
     #[serde(default)]
     pub default_quality: QualityPreset,
     #[serde(default)]
@@ -143,11 +169,22 @@ impl MacHost {
             color: None,
             pinned_observe: false,
             high_performance: false,
+            display_mode: None,
             default_quality: QualityPreset::Auto,
             default_scaling: ScalingMode::Fit,
             notes: String::new(),
             updated_at: now_millis(),
             deleted: false,
+        }
+    }
+
+    pub fn resolved_display_mode(&self, default: DisplayMode) -> DisplayMode {
+        if let Some(mode) = self.display_mode {
+            mode
+        } else if self.high_performance {
+            DisplayMode::VirtualHighPerformance
+        } else {
+            default
         }
     }
 
@@ -284,6 +321,7 @@ pub struct LocalAppConfig {
     pub theme_id: String,
     pub default_scaling: ScalingMode,
     pub default_quality: QualityPreset,
+    pub default_display_mode: DisplayMode,
     pub windows_modifier_map: WindowsModifierMap,
     pub sync_clipboard: bool,
     pub sidebar_open: bool,
@@ -299,6 +337,7 @@ impl Default for LocalAppConfig {
             theme_id: "slate".to_string(),
             default_scaling: ScalingMode::Fit,
             default_quality: QualityPreset::Auto,
+            default_display_mode: DisplayMode::Physical,
             windows_modifier_map: WindowsModifierMap::SuperToCommand,
             sync_clipboard: true,
             sidebar_open: true,

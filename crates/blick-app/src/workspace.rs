@@ -10,8 +10,8 @@ use blick_net::{
 };
 use blick_rfb::{ConnectionConfig, QualityProfile};
 use blick_vault::{
-    LocalAppConfig, MacHost, QualityPreset, RecentHost, VaultSnapshot, VaultStore, keychain,
-    start_vault_watcher,
+    DisplayMode, LocalAppConfig, MacHost, QualityPreset, RecentHost, VaultSnapshot, VaultStore,
+    keychain, start_vault_watcher,
 };
 use gpui::{
     App, Bounds, Context, Entity, FocusHandle, Focusable, KeyDownEvent, MouseButton, PathBuilder,
@@ -268,7 +268,12 @@ impl Workspace {
                     .cloned();
                 if let Some(host) = matched {
                     if new_window {
-                        let (conn, ssh) = build_host_connection(&host, use_vpn, false);
+                        let (conn, ssh) = build_host_connection(
+                            &host,
+                            use_vpn,
+                            false,
+                            self.config.default_display_mode,
+                        );
                         crate::open_session_window(cx, conn, ssh);
                     } else {
                         self.connect_saved_host(&host, use_vpn, false, window, cx);
@@ -413,7 +418,12 @@ impl Workspace {
                             .cloned()
                         {
                             if *pop_out {
-                                let (conn, ssh) = build_host_connection(&host, false, false);
+                                let (conn, ssh) = build_host_connection(
+                                    &host,
+                                    false,
+                                    false,
+                                    this.config.default_display_mode,
+                                );
                                 crate::open_session_window(cx, conn, ssh);
                             } else {
                                 this.connect_saved_host(&host, false, false, window, cx);
@@ -941,7 +951,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let (conn, ssh) = build_host_connection(host, use_vpn, observe_only);
+        let (conn, ssh) = build_host_connection(
+            host,
+            use_vpn,
+            observe_only,
+            self.config.default_display_mode,
+        );
         self.config
             .record_recent(&conn.host, conn.port, conn.username.as_deref());
         let _ = self.config.save();
@@ -974,8 +989,17 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let theme = self.theme.clone();
+        let default_display_mode = self.config.default_display_mode;
         let modal = cx.new(|cx| {
-            QuickConnectModal::new(prefill_host, prefill_port, prefill_user, theme, window, cx)
+            QuickConnectModal::new(
+                prefill_host,
+                prefill_port,
+                prefill_user,
+                default_display_mode,
+                theme,
+                window,
+                cx,
+            )
         });
         let sub = cx.subscribe_in(
             &modal,
@@ -2942,6 +2966,7 @@ fn build_host_connection(
     host: &MacHost,
     use_vpn: bool,
     observe_only: bool,
+    default_display_mode: DisplayMode,
 ) -> (ConnectionConfig, Option<SshConnectConfig>) {
     let addr = host.display_address(use_vpn).to_string();
     let mut conn = ConnectionConfig::new(
@@ -2952,7 +2977,9 @@ fn build_host_connection(
     );
     conn.quality = map_quality_preset(host.default_quality);
     conn.observe_only = observe_only;
-    conn.high_performance = host.high_performance;
+    let virtual_hp = host.resolved_display_mode(default_display_mode).is_virtual_hp();
+    conn.virtual_display = virtual_hp;
+    conn.high_performance = virtual_hp;
 
     let ssh = if host.use_ssh_tunnel {
         let ssh_host = host

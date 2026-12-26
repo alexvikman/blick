@@ -1,6 +1,7 @@
 //! Keyboard-first Quick Connect modal for Apple Remote Desktop / macOS Screen Sharing.
 
 use blick_rfb::{ConnectionConfig, QualityProfile};
+use blick_vault::DisplayMode;
 use gpui::{
     App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, SharedString, Window, div,
     prelude::*, px,
@@ -57,7 +58,7 @@ pub struct QuickConnectModal {
     password: TextField,
     active_field: ActiveField,
     quality: QualityProfile,
-    high_performance: bool,
+    display_mode: DisplayMode,
     observe_only: bool,
     open_in_new_window: bool,
     error: Option<String>,
@@ -76,6 +77,7 @@ impl QuickConnectModal {
         prefill_host: Option<&str>,
         prefill_port: Option<u16>,
         prefill_user: Option<&str>,
+        default_display_mode: DisplayMode,
         theme: Theme,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -103,7 +105,7 @@ impl QuickConnectModal {
             password: TextField::new(true),
             active_field: initial_focus,
             quality: QualityProfile::Auto,
-            high_performance: false,
+            display_mode: default_display_mode,
             observe_only: false,
             open_in_new_window: false,
             error: None,
@@ -170,7 +172,8 @@ impl QuickConnectModal {
 
         let mut config = ConnectionConfig::new(host, port, username, password);
         config.quality = self.quality;
-        config.high_performance = self.high_performance;
+        config.virtual_display = self.display_mode.is_virtual_hp();
+        config.high_performance = self.display_mode.is_virtual_hp();
         config.observe_only = self.observe_only;
 
         self.error = None;
@@ -397,15 +400,18 @@ impl Render for QuickConnectModal {
                             ))
                             .child(option_chip(
                                 "qc-opt-hp",
-                                if self.high_performance {
-                                    "Video: High Performance (60 fps)".to_string()
-                                } else {
-                                    "Video: Standard (Adaptive DCT)".to_string()
-                                },
-                                self.high_performance,
+                                format!("Display: {}", self.display_mode.label()),
+                                self.display_mode.is_virtual_hp(),
                                 theme,
                                 cx.listener(|this, _, _, cx| {
-                                    this.high_performance = !this.high_performance;
+                                    this.display_mode = match this.display_mode {
+                                        DisplayMode::Physical => {
+                                            DisplayMode::VirtualHighPerformance
+                                        }
+                                        DisplayMode::VirtualHighPerformance => {
+                                            DisplayMode::Physical
+                                        }
+                                    };
                                     cx.notify();
                                 }),
                             ))

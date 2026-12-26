@@ -120,7 +120,7 @@ impl ConnectionConfig {
             quality: QualityProfile::Auto,
             observe_only: false,
             allow_no_auth: false,
-            virtual_display: true,
+            virtual_display: false,
             initial_viewport: None,
             high_performance: false,
             preferred_media_codec,
