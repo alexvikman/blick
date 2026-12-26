@@ -1118,7 +1118,7 @@ impl Workspace {
         })
     }
 
-    fn sync_tab_labels_from_vault(&mut self, cx: &App) {
+    fn sync_tab_labels_from_vault(&mut self, cx: &mut Context<Self>) {
         let mut updates: Vec<(usize, Uuid, String, HostIcon)> = Vec::new();
         for (idx, tab) in self.tabs.iter().enumerate() {
             if let Some(hid) = tab.saved_host_id {
@@ -1141,8 +1141,11 @@ impl Workspace {
         for (idx, host_id, name, icon) in updates {
             if let Some(tab) = self.tabs.get_mut(idx) {
                 tab.saved_host_id = Some(host_id);
-                tab.title = name;
+                tab.title = name.clone();
                 tab.icon = icon;
+                tab.view.update(cx, |v, cx| {
+                    v.set_display_title(Some(name), cx);
+                });
             }
         }
     }
@@ -1157,10 +1160,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let id = Uuid::new_v4();
-        let (saved_host_id, initial_title) = match saved_host {
-            Some((hid, name)) if !name.trim().is_empty() => (Some(hid), name),
-            Some((hid, _)) => (Some(hid), conn.host.clone()),
-            None => (None, conn.host.clone()),
+        let (saved_host_id, initial_title, saved_display_title) = match saved_host {
+            Some((hid, name)) if !name.trim().is_empty() => (Some(hid), name.clone(), Some(name)),
+            Some((hid, _)) => (Some(hid), conn.host.clone(), None),
+            None => (None, conn.host.clone(), None),
         };
         let scaling = self.config.default_scaling;
         let sync_clipboard = self.config.sync_clipboard;
@@ -1169,7 +1172,7 @@ impl Workspace {
         let theme = self.theme.clone();
 
         let view = cx.new(|cx| {
-            ScreenView::new(
+            let mut v = ScreenView::new(
                 conn,
                 ssh_tunnel,
                 scaling,
@@ -1179,7 +1182,11 @@ impl Workspace {
                 theme,
                 window,
                 cx,
-            )
+            );
+            if saved_display_title.is_some() {
+                v.set_display_title(saved_display_title, cx);
+            }
+            v
         });
 
         let sub = cx.subscribe_in(

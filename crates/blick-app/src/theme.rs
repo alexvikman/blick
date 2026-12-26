@@ -28,7 +28,6 @@ pub struct Theme {
     pub status_error: Hsla,
     pub danger_soft: Hsla,
     pub overlay_backdrop: Hsla,
-    pub drawer_glass_bg: Hsla,
     pub canvas_bg: Hsla,
 }
 
@@ -77,7 +76,6 @@ impl Theme {
             status_error: rgb(0xf87171).into(),
             danger_soft: rgba(0xf8717124).into(),
             overlay_backdrop: rgba(0x04070db8).into(),
-            drawer_glass_bg: rgba(0x121620ee).into(),
             canvas_bg: rgb(0x07090d).into(),
         }
     }
@@ -107,7 +105,6 @@ impl Theme {
             status_error: rgb(0xdc2626).into(),
             danger_soft: rgba(0xdc26261c).into(),
             overlay_backdrop: rgba(0x0f172a66).into(),
-            drawer_glass_bg: rgba(0xf8f9fcf2).into(),
             canvas_bg: rgb(0x12151e).into(),
         }
     }

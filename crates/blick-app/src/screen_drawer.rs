@@ -149,15 +149,20 @@ impl ScreenView {
                     .right_0()
                     .bottom_0()
                     .w(px(336.0))
-                    .bg(theme.drawer_glass_bg)
+                    .overflow_hidden()
+                    .bg(theme.surface_bg)
                     .border_l_1()
                     .border_color(theme.border)
+                    .shadow_lg()
                     .flex()
                     .flex_col()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     // Drawer header + Controls / Diagnostics tab bar
                     .child(
                         div()
+                            .w_full()
+                            .min_w_0()
+                            .flex_shrink_0()
                             .px(px(14.0))
                             .pt(px(12.0))
                             .pb(px(10.0))
@@ -179,7 +184,7 @@ impl ScreenView {
                                             .truncate()
                                             .text_size(px(13.0))
                                             .text_color(theme.text_primary)
-                                            .child(SharedString::from(self.desktop_name.clone())),
+                                            .child(SharedString::from(self.display_name())),
                                     )
                                     .child(
                                         div()
@@ -238,21 +243,30 @@ impl ScreenView {
                                     )),
                             ),
                     )
-                    // Scrollable body
+                    // Scrollable body (padding lives on an inner container so w_full children
+                    // never expand past the drawer's right edge under overflow_y_scroll)
                     .child(
                         div()
                             .id("drawer-scroll-body")
                             .flex_1()
+                            .w_full()
+                            .min_w_0()
+                            .min_h_0()
                             .overflow_y_scroll()
-                            .p(px(14.0))
-                            .flex()
-                            .flex_col()
-                            .gap(px(14.0))
-                            .child(if is_controls {
-                                self.render_controls_tab(cx).into_any_element()
-                            } else {
-                                self.render_diagnostics_tab(cx).into_any_element()
-                            }),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(14.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(14.0))
+                                    .child(if is_controls {
+                                        self.render_controls_tab(cx).into_any_element()
+                                    } else {
+                                        self.render_diagnostics_tab(cx).into_any_element()
+                                    }),
+                            ),
                     ),
             )
     }
@@ -270,12 +284,16 @@ impl ScreenView {
         };
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(14.0))
             // Display group
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(px(7.0))
@@ -871,6 +889,8 @@ impl ScreenView {
         let log_dir_str = LocalAppConfig::config_dir().display().to_string();
 
         div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(14.0))
@@ -1187,6 +1207,8 @@ fn ctrl_row(
     theme: &Theme,
 ) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
         .px(px(10.0))
         .py(px(8.0))
         .rounded(px(9.0))

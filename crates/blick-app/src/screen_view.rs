@@ -174,6 +174,7 @@ pub struct ScreenView {
     theme: Theme,
     state: ConnectionState,
     desktop_name: String,
+    display_title: Option<String>,
     fb_width: u32,
     fb_height: u32,
     display_density: f32,
@@ -393,6 +394,7 @@ impl ScreenView {
             theme,
             state: ConnectionState::Connecting("Connecting…".to_string()),
             desktop_name: initial_name,
+            display_title: None,
             fb_width: 0,
             fb_height: 0,
             display_density: 1.0,
@@ -489,6 +491,17 @@ impl ScreenView {
         cfg.quality = self.quality;
         cfg.observe_only = self.observe_only;
         (cfg, self.ssh_tunnel_cfg.clone())
+    }
+
+    pub fn set_display_title(&mut self, title: Option<String>, cx: &mut Context<Self>) {
+        self.display_title = title.filter(|t| !t.trim().is_empty());
+        cx.notify();
+    }
+
+    pub fn display_name(&self) -> String {
+        self.display_title
+            .clone()
+            .unwrap_or_else(|| self.desktop_name.clone())
     }
 
     pub fn host_label(&self) -> String {
@@ -994,7 +1007,7 @@ impl ScreenView {
             )
         });
         cx.emit(ScreenViewEvent::OpenFileTransfer {
-            host_label: self.desktop_name.clone(),
+            host_label: self.display_name(),
             ssh,
         });
     }
