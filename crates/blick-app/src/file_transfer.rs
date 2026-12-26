@@ -283,8 +283,17 @@ impl FileTransferModal {
     }
 
     fn download_entry_sftp(&mut self, entry: &SftpEntry, cx: &mut Context<Self>) {
+        let safe_name = match blick_rfb::file_copy::validate_single_component(&entry.name) {
+            Ok(name) => name,
+            Err(err) => {
+                self.error = Some(err.to_string());
+                self.status = "Download blocked".to_string();
+                cx.notify();
+                return;
+            }
+        };
         let local_dir = self.local_download_dir.clone();
-        let local_path = local_dir.join(&entry.name);
+        let local_path = blick_rfb::file_copy::unique_dest_path(&local_dir, safe_name);
         let remote_path = entry.full_path.clone();
 
         self.busy = true;

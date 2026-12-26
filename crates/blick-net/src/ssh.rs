@@ -113,6 +113,11 @@ impl Handler for BlickSshHandler {
 
         // Check ~/.ssh/known_hosts (TOFU: accept matching key, learn unseen key, reject changed key).
         let check = tokio::task::spawn_blocking(move || {
+            if !is_safe_known_hosts_token(&host) {
+                return Err(format!(
+                    "SSH host {host:?} contains invalid characters for known_hosts verification"
+                ));
+            }
             match russh::keys::known_hosts::check_known_hosts(&host, port, &pubkey) {
                 Ok(true) => Ok(true),
                 Ok(false) => {
@@ -123,10 +128,16 @@ impl Handler for BlickSshHandler {
                 Err(russh::keys::Error::KeyChanged { line }) => Err(format!(
                     "SSH host key changed for {host}:{port} (known_hosts line {line}, fingerprint {fp}) — refusing connection"
                 )),
-                Err(err) => {
-                    warn!(%err, "known_hosts check warning; allowing TOFU key");
+                Err(russh::keys::Error::IO(ref io_err))
+                    if io_err.kind() == std::io::ErrorKind::NotFound =>
+                {
+                    // ~/.ssh/known_hosts does not exist yet: learn first key via TOFU.
+                    let _ = russh::keys::known_hosts::learn_known_hosts(&host, port, &pubkey);
                     Ok(true)
                 }
+                Err(err) => Err(format!(
+                    "SSH known_hosts verification failed for {host}:{port} ({err}) — refusing connection"
+                )),
             }
         })
         .await
@@ -134,6 +145,14 @@ impl Handler for BlickSshHandler {
 
         check.map_err(SshHandlerError)
     }
+}
+
+fn is_safe_known_hosts_token(host: &str) -> bool {
+    !host.is_empty()
+        && host.len() <= 255
+        && !host
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b',' | b'#' | b'*' | b'?' | b'!'))
 }
 
 /// Race all resolved IP addresses (IPv4 first with 25 ms Happy Eyeballs stagger) so dead
@@ -270,9 +289,20 @@ pub(crate) async fn connect_ssh_handle(
                         return Ok(handle);
                     }
                     KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
-                        let answers: Vec<String> =
+                        // Only answer non-echoing password prompts (never send passwords into
+                        // echoing prompts that could be logged by a remote PAM module).
+                        if prompts.len() > 2 || prompts.iter().any(|p| p.echo) {
+                            break;
+                        }
+                        let mut answers: Vec<String> =
                             prompts.iter().map(|_| password.clone()).collect();
-                        match handle.authenticate_keyboard_interactive_respond(answers).await {
+                        let res = handle
+                            .authenticate_keyboard_interactive_respond(answers.clone())
+                            .await;
+                        for a in &mut answers {
+                            a.zeroize();
+                        }
+                        match res {
                             Ok(next) => resp = next,
                             Err(_) => break,
                         }

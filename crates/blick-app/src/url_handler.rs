@@ -26,6 +26,12 @@ pub enum BlickUrlAction {
 /// Parse a `blick://` URL into a [`BlickUrlAction`].
 pub fn parse_blick_url(raw: &str) -> Result<BlickUrlAction, String> {
     let trimmed = raw.trim();
+    if trimmed.len() > 2048 {
+        return Err("blick:// URL exceeds maximum length".to_string());
+    }
+    if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("blick:// URL contains invalid control characters".to_string());
+    }
     let rest = trimmed
         .strip_prefix("blick://")
         .ok_or_else(|| "URL must start with blick://".to_string())?;
@@ -61,7 +67,21 @@ pub fn parse_blick_url(raw: &str) -> Result<BlickUrlAction, String> {
             if target.is_empty() {
                 return Err("blick://connect/<host> requires a host".to_string());
             }
-            let (host, port) = if let Some((h, p)) = target.rsplit_once(':')
+            let (host, port) = if let Some(rest_v6) = target.strip_prefix('[') {
+                let (addr, after) = rest_v6
+                    .split_once(']')
+                    .ok_or_else(|| "unterminated IPv6 address in blick:// URL".to_string())?;
+                let port = if let Some(p_str) = after.strip_prefix(':') {
+                    p_str
+                        .parse::<u16>()
+                        .map_err(|_| "invalid port in blick:// URL".to_string())?
+                } else if after.is_empty() {
+                    5900
+                } else {
+                    return Err("invalid host syntax in blick:// URL".to_string());
+                };
+                (addr.to_string(), port)
+            } else if let Some((h, p)) = target.rsplit_once(':')
                 && !h.contains(':')
                 && let Ok(parsed) = p.parse::<u16>()
             {
@@ -69,17 +89,34 @@ pub fn parse_blick_url(raw: &str) -> Result<BlickUrlAction, String> {
             } else {
                 (target, 5900)
             };
+            if host.is_empty()
+                || host.len() > 255
+                || host
+                    .bytes()
+                    .any(|b| b <= 0x20 || b == 0x7f || matches!(b, b'/' | b'\\' | b'@' | b'?'))
+            {
+                return Err("blick://connect host contains invalid characters".to_string());
+            }
+            if port == 0 {
+                return Err("blick://connect port must be between 1 and 65535".to_string());
+            }
+            let username = params.get("user").filter(|u| !u.is_empty()).cloned();
+            if let Some(ref u) = username
+                && (u.len() > 128 || u.bytes().any(|b| b < 0x20 || b == 0x7f))
+            {
+                return Err("blick://connect user contains invalid characters".to_string());
+            }
             Ok(BlickUrlAction::Connect {
                 host,
                 port,
-                username: params.get("user").filter(|u| !u.is_empty()).cloned(),
+                username,
                 observe_only: flag("observe"),
                 new_window: flag("window"),
             })
         }
         "host" => {
-            if target.is_empty() {
-                return Err("blick://host/<name> requires a saved host name or ID".to_string());
+            if target.is_empty() || target.len() > 255 || target.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err("blick://host/<name> requires a valid saved host name or ID".to_string());
             }
             Ok(BlickUrlAction::SavedHost {
                 query: target,
@@ -141,5 +178,18 @@ mod tests {
             BlickUrlAction::OpenObserveGrid
         );
         assert!(parse_blick_url("https://example.com").is_err());
+        assert!(parse_blick_url("blick://connect/mac.local:0").is_err());
+        assert!(parse_blick_url("blick://connect/mac%20evil").is_err());
+        assert!(parse_blick_url("blick://connect/mac%0aevil").is_err());
+        assert_eq!(
+            parse_blick_url("blick://connect/[::1]:5901").unwrap(),
+            BlickUrlAction::Connect {
+                host: "::1".to_string(),
+                port: 5901,
+                username: None,
+                observe_only: false,
+                new_window: false,
+            }
+        );
     }
 }

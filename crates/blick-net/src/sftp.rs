@@ -39,6 +39,7 @@ const ATTR_EXTENDED: u32 = 0x8000_0000;
 
 const CHUNK_SIZE: usize = 32 * 1024;
 const MAX_PACKET_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DIR_ENTRIES: usize = 20_000;
 
 /// A single remote file or directory returned by SFTP `READDIR`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,8 +150,11 @@ impl SftpClient {
                         let name = c.read_string()?;
                         let _longname = c.read_string()?;
                         let (size, is_dir) = c.read_attrs()?;
-                        if name == "." || name == ".." {
+                        if !is_safe_sftp_entry_name(&name) {
                             continue;
+                        }
+                        if entries.len() >= MAX_DIR_ENTRIES {
+                            break;
                         }
                         let full_path = join_remote(dir_path, &name);
                         entries.push(SftpEntry {
@@ -159,6 +163,9 @@ impl SftpClient {
                             size,
                             is_dir,
                         });
+                    }
+                    if entries.len() >= MAX_DIR_ENTRIES {
+                        break;
                     }
                 }
                 SSH_FXP_STATUS => {
@@ -261,7 +268,18 @@ impl SftpClient {
         let _id = cur.read_u32()?;
         let handle = cur.read_bytes()?;
 
-        let mut out_file = tokio::fs::File::create(local_path).await?;
+        // Create atomically with `create_new(true)` so a symlink or existing file is never clobbered.
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        opts.mode(0o600);
+        let mut out_file = match opts.open(local_path).await {
+            Ok(f) => f,
+            Err(err) => {
+                let _ = self.close_handle(&handle).await;
+                return Err(NetError::Io(err));
+            }
+        };
         let mut offset = 0u64;
         loop {
             let rid = self.alloc_id();
@@ -352,6 +370,50 @@ fn put_str(out: &mut Vec<u8>, s: &str) {
     put_bytes(out, s.as_bytes());
 }
 
+/// Validate a single filename component returned by an SFTP server.
+pub fn is_safe_sftp_entry_name(name: &str) -> bool {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.len() > 255
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+        || name.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || name.ends_with('.')
+        || name.ends_with(' ')
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 fn join_remote(base: &str, name: &str) -> String {
     if base.ends_with('/') {
         format!("{base}{name}")
@@ -382,20 +444,28 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_u32(&mut self) -> Result<u32, NetError> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| NetError::Sftp("SFTP packet offset overflow".to_string()))?;
         let slice = self
             .buf
-            .get(self.pos..self.pos + 4)
+            .get(self.pos..end)
             .ok_or_else(|| NetError::Sftp("unexpected EOF in SFTP packet".to_string()))?;
-        self.pos += 4;
+        self.pos = end;
         Ok(u32::from_be_bytes([slice[0], slice[1], slice[2], slice[3]]))
     }
 
     fn read_u64(&mut self) -> Result<u64, NetError> {
+        let end = self
+            .pos
+            .checked_add(8)
+            .ok_or_else(|| NetError::Sftp("SFTP packet offset overflow".to_string()))?;
         let slice = self
             .buf
-            .get(self.pos..self.pos + 8)
+            .get(self.pos..end)
             .ok_or_else(|| NetError::Sftp("unexpected EOF in SFTP packet".to_string()))?;
-        self.pos += 8;
+        self.pos = end;
         Ok(u64::from_be_bytes([
             slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
         ]))
@@ -403,11 +473,15 @@ impl<'a> Cursor<'a> {
 
     fn read_bytes(&mut self) -> Result<Vec<u8>, NetError> {
         let len = self.read_u32()? as usize;
+        let end = self
+            .pos
+            .checked_add(len)
+            .ok_or_else(|| NetError::Sftp("SFTP byte length overflow".to_string()))?;
         let slice = self
             .buf
-            .get(self.pos..self.pos + len)
+            .get(self.pos..end)
             .ok_or_else(|| NetError::Sftp("unexpected EOF reading SFTP bytes".to_string()))?;
-        self.pos += len;
+        self.pos = end;
         Ok(slice.to_vec())
     }
 
@@ -443,5 +517,26 @@ impl<'a> Cursor<'a> {
             }
         }
         Ok((size, is_dir))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_unsafe_sftp_entry_names_and_overflow_packets() {
+        assert!(is_safe_sftp_entry_name("report.pdf"));
+        assert!(!is_safe_sftp_entry_name("."));
+        assert!(!is_safe_sftp_entry_name(".."));
+        assert!(!is_safe_sftp_entry_name("../.ssh/authorized_keys"));
+        assert!(!is_safe_sftp_entry_name("dir\\evil.bat"));
+        assert!(!is_safe_sftp_entry_name("CON.txt"));
+        assert!(!is_safe_sftp_entry_name("file:ads"));
+        assert!(!is_safe_sftp_entry_name("trailing."));
+
+        let overflow_pkt = [0xffu8, 0xff, 0xff, 0xff];
+        let mut cur = Cursor::new(&overflow_pkt);
+        assert!(cur.read_bytes().is_err());
     }
 }
