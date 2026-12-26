@@ -555,8 +555,18 @@ async fn run_phase(
                         }
                         if let Some(ref mut dec) = mf_decoder {
                             let mut apply_us = 0u64;
+                            let mut dirty_tiles_count = 0u32;
+                            let wire_bytes: u64 =
+                                frame.nalus.iter().map(|n| n.len() as u64).sum();
                             match dec.decode_with_nv12(&frame, &mut nv12_cache, |cache, diff| {
                                 let t_apply = Instant::now();
+                                dirty_tiles_count = if diff.full_frame {
+                                    let tx = cache.width.div_ceil(blick_rfb::TILE_SIZE as usize);
+                                    let ty = cache.height.div_ceil(blick_rfb::TILE_SIZE as usize);
+                                    (tx * ty) as u32
+                                } else {
+                                    diff.dirty_tiles.len() as u32
+                                };
                                 let changed = cache.apply_diff_to_handle(&fb_handle, diff);
                                 apply_us = t_apply.elapsed().as_micros() as u64;
                                 changed
@@ -567,15 +577,41 @@ async fn run_phase(
                                     mft_us,
                                     nv12_us,
                                 } => {
+                                    let nv12_diff_us = nv12_us.saturating_sub(apply_us);
                                     hp_mft_us.push(mft_us);
                                     // `nv12_us` covers NV12 tile diff + direct AVX2 tile write;
                                     // `apply_us` isolates the Framebuffer mutex-locked BGRA tile write.
-                                    hp_nv12_us.push(nv12_us.saturating_sub(apply_us));
+                                    hp_nv12_us.push(nv12_diff_us);
                                     hp_diff_us.push(apply_us);
+                                    session.profiler().media_frame_decoded(
+                                        frame.codec.label(),
+                                        frame.display_index,
+                                        w,
+                                        h,
+                                        mft_us,
+                                        nv12_diff_us,
+                                        apply_us,
+                                        dirty_tiles_count,
+                                        wire_bytes,
+                                        frame.is_keyframe,
+                                    );
                                     let t_pull = Instant::now();
                                     let delta = session.pull_delta();
-                                    hp_pull_us.push(t_pull.elapsed().as_micros() as u64);
-                                    hp_dirty_tiles.push(delta.dirty_tiles.len() as u64);
+                                    let pull_us = t_pull.elapsed().as_micros() as u64;
+                                    hp_pull_us.push(pull_us);
+                                    let pulled_tiles = delta.dirty_tiles.len() as u32;
+                                    hp_dirty_tiles.push(u64::from(pulled_tiles));
+                                    if pulled_tiles > 0 || delta.resized {
+                                        session.profiler().frame_presented_with_tiles(
+                                            delta.generation,
+                                            pull_us,
+                                            pulled_tiles,
+                                            delta.fb_width,
+                                            delta.fb_height,
+                                            delta.fb_width,
+                                            delta.fb_height,
+                                        );
+                                    }
                                     if let Some(sent) = resize_sent_at
                                         && resize_saw_layout
                                         && resize_turnaround_ms.is_none()
@@ -615,6 +651,9 @@ async fn run_phase(
                 }
                 RfbEvent::MediaAudioFrame(audio) => {
                     hp_audio_packets += 1;
+                    session
+                        .profiler()
+                        .media_audio_packet(audio.payload.len() as u64);
                     if let Some(ref mut dec) = hp_audio_decoder
                         && dec.decode_f32(&audio.payload).is_ok_and(|pcm| !pcm.is_empty())
                     {

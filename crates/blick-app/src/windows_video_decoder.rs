@@ -467,6 +467,94 @@ impl WindowsVideoDecoder {
         }
     }
 
+    /// Decode an access unit through Media Foundation only (updating the H.264/HEVC DPB and
+    /// handling stream format changes) without performing NV12 diffing or BGRA conversion.
+    /// Used by `MediaDecodeWorker` when a newer frame for the same display is already queued.
+    pub fn decode_dpb_only(&mut self, frame: &EncodedVideoFrame) -> WindowsDecodeOutcome {
+        if frame.codec != self.codec || frame.nalus.is_empty() {
+            return WindowsDecodeOutcome::Error;
+        }
+        build_annex_b_access_unit(frame.codec, &frame.nalus, &mut self.annex_b);
+        if self.annex_b.is_empty() {
+            return WindowsDecodeOutcome::Error;
+        }
+        unsafe {
+            let t_mft = Instant::now();
+            if frame.width > 0
+                && frame.height > 0
+                && (frame.width, frame.height) != self.stream_dims
+            {
+                let _ = self
+                    .transform
+                    .ProcessMessage(MFT_MESSAGE_COMMAND_FLUSH, 0);
+                self.stream_dims = (frame.width, frame.height);
+            }
+            let Some(in_sample) = self.prepare_input_sample(self.annex_b.len()) else {
+                return WindowsDecodeOutcome::Error;
+            };
+            if let Err(err) = self.transform.ProcessInput(0, &in_sample, 0) {
+                debug!(codec = ?self.codec, error = %err, "MFT ProcessInput error (dpb_only)");
+                return WindowsDecodeOutcome::Error;
+            }
+            let mut got_sample = false;
+            let mut saw_error = false;
+            for _ in 0..4 {
+                let sample_opt = if self.mft_provides_samples {
+                    None
+                } else {
+                    match self.take_or_create_output_sample() {
+                        Some(s) => Some(s),
+                        None => {
+                            saw_error = true;
+                            break;
+                        }
+                    }
+                };
+                let mut out_bufs = [MFT_OUTPUT_DATA_BUFFER {
+                    dwStreamID: 0,
+                    pSample: ManuallyDrop::new(sample_opt),
+                    dwStatus: 0,
+                    pEvents: ManuallyDrop::new(None),
+                }];
+                let mut status: u32 = 0;
+                let res = self.transform.ProcessOutput(0, &mut out_bufs, &mut status);
+                let out_sample: Option<IMFSample> = ManuallyDrop::take(&mut out_bufs[0].pSample);
+                let _events = ManuallyDrop::take(&mut out_bufs[0].pEvents);
+                if !self.mft_provides_samples && out_sample.is_some() {
+                    self.reusable_out_sample = out_sample;
+                }
+                match res {
+                    Ok(()) => got_sample = true,
+                    Err(e) if e.code() == MF_E_TRANSFORM_STREAM_CHANGE => {
+                        if let Err(err) = self.select_nv12_output() {
+                            warn!(codec = ?self.codec, error = %err, "Failed to renegotiate NV12 output after stream change");
+                            saw_error = true;
+                            break;
+                        }
+                    }
+                    Err(e) if e.code() == MF_E_TRANSFORM_NEED_MORE_INPUT => break,
+                    Err(e) => {
+                        debug!(codec = ?self.codec, error = %e, "MFT ProcessOutput error (dpb_only)");
+                        saw_error = true;
+                        break;
+                    }
+                }
+            }
+            if got_sample {
+                WindowsDecodeOutcome::Frame {
+                    width: self.coded_width,
+                    height: self.coded_height,
+                    mft_us: t_mft.elapsed().as_micros() as u64,
+                    nv12_us: 0,
+                }
+            } else if saw_error {
+                WindowsDecodeOutcome::Error
+            } else {
+                WindowsDecodeOutcome::NeedMoreInput
+            }
+        }
+    }
+
     /// Decode an H.264 or HEVC access unit, diff the decoded NV12 planes per 256×256 tile
     /// against `nv12_cache` lock-free, and invoke `on_diff(nv12_cache, diff)` to convert ONLY
     /// changed tiles directly into target framebuffer(s) without an intermediate BGRA buffer.

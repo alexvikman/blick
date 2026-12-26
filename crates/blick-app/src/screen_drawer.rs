@@ -69,12 +69,31 @@ impl ScreenView {
             .remote_keyboard_source
             .as_deref()
             .unwrap_or("unknown");
+        let telem = self
+            .session
+            .as_ref()
+            .map(|s| s.profiler().live_telemetry())
+            .unwrap_or_default();
+        let pipeline_str = if telem.decode_us > 0 || telem.present_us > 0 {
+            format!(
+                "decode={:.2}ms (diff={:.2}ms, write={:.2}ms) | present={:.2}ms | tiles={} | lag={}ms",
+                telem.decode_us as f64 / 1000.0,
+                telem.nv12_diff_us as f64 / 1000.0,
+                telem.tile_write_us as f64 / 1000.0,
+                telem.present_us as f64 / 1000.0,
+                telem.dirty_tiles,
+                telem.lag_ms,
+            )
+        } else {
+            "idle".to_string()
+        };
 
         format!(
             "Blick Diagnostic Snapshot ({os}/{arch})\n\
              Host: {host} | Protocol: {proto} | Security: {security}\n\
              Display: {w}x{h} (@{d:.1}x) | Virtual={vd} (streams={streams}) | HDR={hdr}\n\
              Stream: {codec} | {fps} fps | Presenter: {presenter}\n\
+             Pipeline: {pipeline_str}\n\
              Audio: muted={muted} | Keyboard: {kb} | Capture={cap} | FileCopy={fc}",
             os = std::env::consts::OS,
             arch = std::env::consts::ARCH,
@@ -106,7 +125,7 @@ impl ScreenView {
         #[cfg(target_os = "windows")]
         {
             if self.hp_active {
-                "Media Foundation + Lock-Free AVX2 NV12"
+                "MF + AVX2 NV12 (D3D11)"
             } else {
                 "Dirty-Tile D3D11"
             }
@@ -886,6 +905,22 @@ impl ScreenView {
             super::ConnectionState::Error(_) => "Error",
             super::ConnectionState::Disconnected => "Disconnected",
         };
+        let telem = self
+            .session
+            .as_ref()
+            .map(|s| s.profiler().live_telemetry())
+            .unwrap_or_default();
+        let pipeline_timing_label = if telem.decode_us > 0 || telem.present_us > 0 {
+            let total_dec_ms = (telem.decode_us + telem.nv12_diff_us + telem.tile_write_us) as f64 / 1000.0;
+            let pres_ms = telem.present_us as f64 / 1000.0;
+            if telem.dirty_tiles > 0 {
+                format!("{total_dec_ms:.1} ms dec · {pres_ms:.1} ms gpu ({} tiles)", telem.dirty_tiles)
+            } else {
+                format!("{total_dec_ms:.1} ms dec · {pres_ms:.1} ms gpu")
+            }
+        } else {
+            "—".to_string()
+        };
         let log_dir_str = LocalAppConfig::config_dir().display().to_string();
 
         div()
@@ -966,6 +1001,7 @@ impl ScreenView {
                             .child(kv_row("Transport", transport_label, theme))
                             .child(kv_row("Codec", codec_label, theme))
                             .child(kv_row("Presenter", self.presenter_label(), theme))
+                            .child(kv_row("Pipeline", pipeline_timing_label, theme))
                             .child(kv_row("Resolution", res_label, theme))
                             .child(kv_row(
                                 "Streams",
@@ -1038,6 +1074,20 @@ impl ScreenView {
                                                 Some("Saved summary (path copied)".to_string());
                                         } else {
                                             p.start_recording();
+                                            p.milestone(
+                                                "profile_recording_started",
+                                                format!(
+                                                    "{}x{} (@{:.0}x) hp={} codec={} presenter={}",
+                                                    this.fb_width,
+                                                    this.fb_height,
+                                                    this.display_density,
+                                                    this.hp_active,
+                                                    this.hp_codec
+                                                        .map(|c| c.label())
+                                                        .unwrap_or(this.stats.encoding),
+                                                    this.presenter_label(),
+                                                ),
+                                            );
                                             this.push_diag_event(
                                                 "Profiler recording -> latest.jsonl",
                                             );
@@ -1407,19 +1457,24 @@ fn kv_card(theme: &Theme) -> gpui::Div {
 
 fn kv_row(label: &'static str, value: impl Into<SharedString>, theme: &Theme) -> impl IntoElement {
     div()
+        .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(10.0))
         .child(
             div()
+                .flex_shrink_0()
                 .text_size(px(11.0))
                 .text_color(theme.text_muted)
                 .child(label),
         )
         .child(
             div()
-                .max_w(px(195.0))
+                .flex_1()
+                .min_w_0()
+                .text_right()
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .truncate()

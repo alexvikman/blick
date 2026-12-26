@@ -7,15 +7,21 @@
 
 #![allow(unsafe_code)]
 
+#[cfg(target_os = "windows")]
+use std::collections::VecDeque;
 use std::sync::mpsc as std_mpsc;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use std::time::Instant;
 
 #[cfg(target_os = "windows")]
 use blick_rfb::{FrameDelta, Framebuffer, FramebufferHandle};
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+use blick_rfb::SessionProfiler;
 use blick_rfb::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec, TILE_SIZE};
 use blick_vault::VideoCodecPreference;
 #[cfg(target_os = "macos")]
@@ -92,6 +98,7 @@ impl MediaDecodeWorker {
     pub fn spawn(
         initial_muted: bool,
         notify_tx: tokio_mpsc::UnboundedSender<MediaWorkerEvent>,
+        profiler: Arc<SessionProfiler>,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
         let latest_surfaces: Arc<Mutex<[MacSurfaceSlot; 2]>> =
@@ -110,11 +117,27 @@ impl MediaDecodeWorker {
                     match work {
                         MediaWork::Video(frame) => {
                             let idx = usize::from(frame.display_index.min(1));
+                            let wire_bytes: u64 =
+                                frame.nalus.iter().map(|n| n.len() as u64).sum();
+                            let t_dec = Instant::now();
                             if let Some(pixel_buf) = decoders[idx].decode(&frame) {
+                                let dec_us = t_dec.elapsed().as_micros() as u64;
                                 let g = frame_gen.fetch_add(1, Ordering::Relaxed);
                                 if let Ok(mut guard) = slots_bg.lock() {
                                     guard[idx] = Some((SendPixelBuffer(pixel_buf), g));
                                 }
+                                profiler.media_frame_decoded(
+                                    frame.codec.label(),
+                                    idx as u8,
+                                    frame.width,
+                                    frame.height,
+                                    dec_us,
+                                    0,
+                                    0,
+                                    0,
+                                    wire_bytes,
+                                    frame.is_keyframe,
+                                );
                                 let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
                                     display_index: idx as u8,
                                     width: frame.width,
@@ -123,6 +146,7 @@ impl MediaDecodeWorker {
                             }
                         }
                         MediaWork::Audio(pkt) => {
+                            profiler.media_audio_packet(pkt.payload.len() as u64);
                             if !muted {
                                 if audio.is_none() {
                                     audio = MacAudioPlayer::new(false);
@@ -172,6 +196,7 @@ impl MediaDecodeWorker {
         initial_muted: bool,
         notify_tx: tokio_mpsc::UnboundedSender<MediaWorkerEvent>,
         primary_fb: FramebufferHandle,
+        profiler: Arc<SessionProfiler>,
     ) -> Self {
         let (tx, rx) = std_mpsc::channel::<MediaWork>();
         let secondary_gen = Arc::new(AtomicU64::new(0));
@@ -199,8 +224,23 @@ impl MediaDecodeWorker {
                 let mut muted = initial_muted;
                 let mut active_display: u8 = 0;
                 let mut failed = false;
+                let mut pending: VecDeque<MediaWork> = VecDeque::with_capacity(16);
 
-                while let Ok(work) = rx.recv() {
+                loop {
+                    if pending.is_empty() {
+                        match rx.recv() {
+                            Ok(w) => pending.push_back(w),
+                            Err(_) => break,
+                        }
+                    }
+                    // Drain any already-queued items so we can coalesce superseded video frames.
+                    while let Ok(w) = rx.try_recv() {
+                        pending.push_back(w);
+                    }
+                    let Some(work) = pending.pop_front() else {
+                        continue;
+                    };
+
                     match work {
                         MediaWork::Video(frame) => {
                             if failed {
@@ -228,18 +268,45 @@ impl MediaDecodeWorker {
                             let Some(ref mut dec) = decoders[idx] else {
                                 continue;
                             };
+
+                            // If a newer video frame for this same display is already queued,
+                            // feed this frame through MFT only (to keep H.264/HEVC DPB valid)
+                            // and skip NV12 diff + BGRA write + Framebuffer lock on the stale frame!
+                            let superseded = pending.iter().any(|w| {
+                                matches!(
+                                    w,
+                                    MediaWork::Video(f) if usize::from(f.display_index.min(1)) == idx
+                                )
+                            });
+                            if superseded {
+                                let _ = dec.decode_dpb_only(&frame);
+                                continue;
+                            }
+
+                            let wire_bytes: u64 =
+                                frame.nalus.iter().map(|n| n.len() as u64).sum();
                             let is_primary = idx as u8 == active_display;
                             let want_secondary =
                                 idx == 1 && sec_open_bg.load(Ordering::Relaxed);
                             let force_primary_full =
                                 is_primary && primary_synced_disp != Some(idx as u8);
                             let force_sec_full = want_secondary && !secondary_synced;
+                            let mut tile_write_us = 0u64;
+                            let mut dirty_count = 0u32;
 
                             let outcome = dec.decode_with_nv12(
                                 &frame,
                                 &mut disp_nv12[idx],
                                 |cache, diff| {
+                                    let t_write = Instant::now();
                                     let mut emitted = false;
+                                    dirty_count = if diff.full_frame || force_primary_full {
+                                        let tx = cache.width.div_ceil(TILE_SIZE as usize);
+                                        let ty = cache.height.div_ceil(TILE_SIZE as usize);
+                                        (tx * ty) as u32
+                                    } else {
+                                        diff.dirty_tiles.len() as u32
+                                    };
                                     if is_primary {
                                         if force_primary_full {
                                             cache.write_full_to_handle(&primary_fb);
@@ -262,6 +329,7 @@ impl MediaDecodeWorker {
                                             emitted = true;
                                         }
                                     }
+                                    tile_write_us = t_write.elapsed().as_micros() as u64;
                                     emitted
                                 },
                             );
@@ -269,18 +337,33 @@ impl MediaDecodeWorker {
                             if let WindowsDecodeOutcome::Frame {
                                 width: w,
                                 height: h,
-                                ..
+                                mft_us,
+                                nv12_us,
                             } = outcome
-                                && (is_primary || want_secondary)
                             {
-                                let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
-                                    display_index: idx as u8,
-                                    width: w,
-                                    height: h,
-                                });
+                                profiler.media_frame_decoded(
+                                    frame.codec.label(),
+                                    idx as u8,
+                                    w,
+                                    h,
+                                    mft_us,
+                                    nv12_us.saturating_sub(tile_write_us),
+                                    tile_write_us,
+                                    dirty_count,
+                                    wire_bytes,
+                                    frame.is_keyframe,
+                                );
+                                if is_primary || want_secondary {
+                                    let _ = notify_tx.send(MediaWorkerEvent::FrameReady {
+                                        display_index: idx as u8,
+                                        width: w,
+                                        height: h,
+                                    });
+                                }
                             }
                         }
                         MediaWork::Audio(pkt) => {
+                            profiler.media_audio_packet(pkt.payload.len() as u64);
                             if !muted && !audio_init_failed {
                                 if audio.is_none() {
                                     audio = WindowsAudioPlayer::new(false);
@@ -561,6 +644,8 @@ pub struct Nv12TileDiffCache {
     y: Vec<u8>,
     uv: Vec<u8>,
     scratch_diff: Nv12TileDiff,
+    row_changed: Vec<bool>,
+    row_edges: Vec<u8>,
 }
 
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
@@ -573,6 +658,8 @@ impl Nv12TileDiffCache {
             y: Vec::new(),
             uv: Vec::new(),
             scratch_diff: Nv12TileDiff::default(),
+            row_changed: Vec::new(),
+            row_edges: Vec::new(),
         }
     }
 
@@ -642,6 +729,8 @@ impl Nv12TileDiffCache {
         let tiles_x = even_w.div_ceil(tile_sz);
         let tiles_y = even_h.div_ceil(tile_sz);
         let tight_strides = y_stride == even_w && uv_stride == even_w;
+        self.row_changed.resize(tiles_x, false);
+        self.row_edges.resize(tiles_x, 0);
 
         for ty in 0..tiles_y {
             let py0 = ty * tile_sz;
@@ -659,58 +748,83 @@ impl Nv12TileDiffCache {
                 continue;
             }
 
-            for tx in 0..tiles_x {
-                let px0 = tx * tile_sz;
-                let tw = (even_w - px0).min(tile_sz);
-                let mut changed = false;
-                let mut edges = 0u8;
+            self.row_changed[..tiles_x].fill(false);
+            self.row_edges[..tiles_x].fill(0);
 
-                for r in 0..th {
-                    let sy = py0 + r;
-                    let src_row = &y_plane[sy * y_stride + px0..sy * y_stride + px0 + tw];
-                    let dst_row = &mut self.y[sy * even_w + px0..sy * even_w + px0 + tw];
-                    if dst_row != src_row {
-                        changed = true;
+            // Single-pass sequential row-major Y scan: skips unchanged rows across the entire
+            // width (e.g. 3840 px ultrawide) in one SIMD memcmp without striding across tiles.
+            for r in 0..th {
+                let sy = py0 + r;
+                let src_full = &y_plane[sy * y_stride..sy * y_stride + even_w];
+                let dst_full = &mut self.y[sy * even_w..(sy + 1) * even_w];
+                if dst_full == src_full {
+                    continue;
+                }
+                for tx in 0..tiles_x {
+                    let px0 = tx * tile_sz;
+                    let tw = (even_w - px0).min(tile_sz);
+                    let src_seg = &src_full[px0..px0 + tw];
+                    let dst_seg = &mut dst_full[px0..px0 + tw];
+                    if dst_seg != src_seg {
+                        self.row_changed[tx] = true;
+                        let mut e = self.row_edges[tx];
                         if r == 0 {
-                            edges |= EDGE_TOP;
+                            e |= EDGE_TOP;
                         }
                         if r + 1 == th {
-                            edges |= EDGE_BOTTOM;
+                            e |= EDGE_BOTTOM;
                         }
-                        if dst_row[0] != src_row[0] {
-                            edges |= EDGE_LEFT;
+                        if dst_seg[0] != src_seg[0] {
+                            e |= EDGE_LEFT;
                         }
-                        if dst_row[tw - 1] != src_row[tw - 1] {
-                            edges |= EDGE_RIGHT;
+                        if dst_seg[tw - 1] != src_seg[tw - 1] {
+                            e |= EDGE_RIGHT;
                         }
-                        dst_row.copy_from_slice(src_row);
+                        self.row_edges[tx] = e;
+                        dst_seg.copy_from_slice(src_seg);
                     }
                 }
+            }
 
-                for ur in 0..uv_th {
-                    let suy = uv_py0 + ur;
-                    let src_uv = &uv_plane[suy * uv_stride + px0..suy * uv_stride + px0 + tw];
-                    let dst_uv = &mut self.uv[suy * even_w + px0..suy * even_w + px0 + tw];
-                    if dst_uv != src_uv {
-                        changed = true;
+            // Single-pass sequential row-major UV scan.
+            for ur in 0..uv_th {
+                let suy = uv_py0 + ur;
+                let src_full = &uv_plane[suy * uv_stride..suy * uv_stride + even_w];
+                let dst_full = &mut self.uv[suy * even_w..(suy + 1) * even_w];
+                if dst_full == src_full {
+                    continue;
+                }
+                for tx in 0..tiles_x {
+                    let px0 = tx * tile_sz;
+                    let tw = (even_w - px0).min(tile_sz);
+                    let src_seg = &src_full[px0..px0 + tw];
+                    let dst_seg = &mut dst_full[px0..px0 + tw];
+                    if dst_seg != src_seg {
+                        self.row_changed[tx] = true;
+                        let mut e = self.row_edges[tx];
                         if ur == 0 {
-                            edges |= EDGE_TOP;
+                            e |= EDGE_TOP;
                         }
                         if ur + 1 == uv_th {
-                            edges |= EDGE_BOTTOM;
+                            e |= EDGE_BOTTOM;
                         }
-                        if dst_uv[0..2] != src_uv[0..2] {
-                            edges |= EDGE_LEFT;
+                        if dst_seg[0..2] != src_seg[0..2] {
+                            e |= EDGE_LEFT;
                         }
-                        if dst_uv[tw - 2..tw] != src_uv[tw - 2..tw] {
-                            edges |= EDGE_RIGHT;
+                        if dst_seg[tw - 2..tw] != src_seg[tw - 2..tw] {
+                            e |= EDGE_RIGHT;
                         }
-                        dst_uv.copy_from_slice(src_uv);
+                        self.row_edges[tx] = e;
+                        dst_seg.copy_from_slice(src_seg);
                     }
                 }
+            }
 
-                if changed {
-                    self.scratch_diff.dirty_tiles.push((tx, ty, edges));
+            for tx in 0..tiles_x {
+                if self.row_changed[tx] {
+                    self.scratch_diff
+                        .dirty_tiles
+                        .push((tx, ty, self.row_edges[tx]));
                 }
             }
         }

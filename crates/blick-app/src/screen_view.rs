@@ -3,7 +3,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
-#[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -855,13 +854,23 @@ impl ScreenView {
         }
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<MediaWorkerEvent>();
         #[cfg(target_os = "macos")]
-        let worker = MediaDecodeWorker::spawn(self.audio_muted, tx);
+        let worker = {
+            let Some(ref session) = self.session else {
+                return;
+            };
+            MediaDecodeWorker::spawn(self.audio_muted, tx, Arc::clone(session.profiler()))
+        };
         #[cfg(target_os = "windows")]
         let worker = {
             let Some(ref session) = self.session else {
                 return;
             };
-            MediaDecodeWorker::spawn(self.audio_muted, tx, session.framebuffer_handle())
+            MediaDecodeWorker::spawn(
+                self.audio_muted,
+                tx,
+                session.framebuffer_handle(),
+                Arc::clone(session.profiler()),
+            )
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         let worker = MediaDecodeWorker::spawn(self.audio_muted, tx);
@@ -1662,9 +1671,12 @@ impl ScreenView {
                 input_source_id, ..
             } => {
                 if !input_source_id.is_empty() {
+                    let changed = self.remote_keyboard_source.as_deref() != Some(input_source_id.as_str());
                     let short = short_keyboard_source_label(&input_source_id);
                     self.remote_keyboard_source = Some(input_source_id);
-                    self.push_diag_event(format!("Keyboard layout: {short}"));
+                    if changed {
+                        self.push_diag_event(format!("Keyboard layout: {short}"));
+                    }
                     cx.notify();
                 }
             }
@@ -1672,17 +1684,21 @@ impl ScreenView {
                 on_virtual_display,
                 density,
             } => {
+                let changed = self.on_virtual_display != on_virtual_display
+                    || (self.display_density - density).abs() > 0.05;
                 self.on_virtual_display = on_virtual_display;
                 self.display_density = density;
-                self.push_diag_event(format!(
-                    "Display mode: {} (@{:.0}x)",
-                    if on_virtual_display {
-                        "Virtual"
-                    } else {
-                        "Physical"
-                    },
-                    density
-                ));
+                if changed {
+                    self.push_diag_event(format!(
+                        "Display mode: {} (@{:.0}x)",
+                        if on_virtual_display {
+                            "Virtual"
+                        } else {
+                            "Physical"
+                        },
+                        density
+                    ));
+                }
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
@@ -3525,6 +3541,7 @@ impl Element for ScreenCanvasElement {
                             view.fb_height = delta.fb_height;
                         }
 
+                        let dirty_count = delta.dirty_tiles.len() as u32;
                         for tile in delta.dirty_tiles {
                             let padded_w = tile.width + tile.border * 2;
                             let padded_h = tile.height + tile.border * 2;
@@ -3549,15 +3566,18 @@ impl Element for ScreenCanvasElement {
                             }
                         }
 
-                        let upload_us = t_upload.elapsed().as_micros() as u64;
-                        session.profiler().frame_presented(
-                            cur_gen,
-                            upload_us,
-                            delta.fb_width,
-                            delta.fb_height,
-                            delta.fb_width,
-                            delta.fb_height,
-                        );
+                        if dirty_count > 0 || delta.resized {
+                            let upload_us = t_upload.elapsed().as_micros() as u64;
+                            session.profiler().frame_presented_with_tiles(
+                                cur_gen,
+                                upload_us,
+                                dirty_count,
+                                delta.fb_width,
+                                delta.fb_height,
+                                delta.fb_width,
+                                delta.fb_height,
+                            );
+                        }
                         if let Some(cur) = delta.cursor {
                             update_remote_cursor(view, &cur);
                         }
