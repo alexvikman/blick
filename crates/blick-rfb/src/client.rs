@@ -110,13 +110,16 @@ async fn run_session_inner(
     )));
 
     let addr = format!("{}:{}", config.host, config.port);
-    let stream = tokio::time::timeout(CONNECT_TIMEOUT, TcpStream::connect(&addr))
+    let stream = tokio::time::timeout(CONNECT_TIMEOUT, connect_happy_eyeballs(&addr))
         .await
         .map_err(|_| RfbError::Timeout(addr.clone()))?
         .map_err(RfbError::Io)?;
     let _ = stream.set_nodelay(true);
-    let peer_ip = stream.peer_addr().map(|a| a.ip()).ok();
-    profiler.milestone("tcp_connected", &addr);
+    let peer_addr = stream.peer_addr().ok();
+    profiler.milestone(
+        "tcp_connected",
+        format!("{addr} -> {}", peer_addr.map(|a| a.to_string()).unwrap_or_default()),
+    );
 
     let (read_half, write_half) = stream.into_split();
     let mut reader = SessionReader::new(BufReader::with_capacity(1024 * 1024, read_half));
@@ -346,23 +349,24 @@ async fn run_session_inner(
         PixelFormatMode::Bgrx32
     };
 
-    // Create the virtual display directly at the window's exact target size & Retina density
-    // with dynamic=true so macOS only spins up ONE virtual display (cuts connect time from ~10s to ~1s).
+    // Create the virtual display at the window's exact target size & Retina density.
+    // Initial creation uses `dynamic = false` so subsequent `dynamic = true` resizes take effect.
     if let Some(mode) = initial_vd_mode {
         profiler.vd_resize_sent(
             mode.scaled.0,
             mode.scaled.1,
             mode.pixels.0,
             mode.pixels.1,
-            true,
+            false,
         );
         writer
-            .write_all(&apple_proto::set_display_configuration(mode, true))
+            .write_all(&apple_proto::set_display_configuration(mode, false))
             .await?;
     }
 
-    let mut hp_enabled = use_virtual_display && config.high_performance && peer_ip.is_some();
+    let mut hp_enabled = use_virtual_display && config.high_performance && peer_addr.is_some();
     let hp_fallback_flag = Arc::new(AtomicBool::new(false));
+    let hp_frames_counter = Arc::new(AtomicU32::new(0));
     let mut media_handle: Option<MediaStreamHandle> = None;
     let mut active_media_codec = config.preferred_media_codec;
 
@@ -768,7 +772,7 @@ async fn run_session_inner(
                                         height: 1,
                                     });
                                     if let Some(h) = media_handle.take() {
-                                        h.stop();
+                                        h.stop().await;
                                     }
                                     let _ = wire_tx_ui.send(WireOut::AppleSetDisplayConfig {
                                         mode: target,
@@ -779,12 +783,12 @@ async fn run_session_inner(
                         }
                     }
                     Some(RfbCommand::SetHighPerformance(enable)) => {
-                        if use_virtual_display && peer_ip.is_some() {
+                        if use_virtual_display && peer_addr.is_some() {
                             if enable && !hp_enabled {
                                 hp_enabled = true;
                                 hp_fallback_flag.store(false, Ordering::Release);
                                 if let Some(h) = media_handle.take() {
-                                    h.stop();
+                                    h.stop().await;
                                 }
                                 let _ = wire_tx_ui.send(WireOut::SendEncodings {
                                     quality: reader_quality,
@@ -804,7 +808,7 @@ async fn run_session_inner(
                                 hp_enabled = false;
                                 hp_fallback_flag.store(false, Ordering::Release);
                                 if let Some(h) = media_handle.take() {
-                                    h.stop();
+                                    h.stop().await;
                                 }
                                 let _ = wire_tx_ui.send(WireOut::SendEncodings {
                                     quality: reader_quality,
@@ -953,66 +957,84 @@ async fn run_session_inner(
                                             video_port,
                                             ..
                                         } => {
-                                            if hp_enabled && let Some(ip) = peer_ip {
-                                                if let Some(h) = media_handle.take() {
-                                                    h.stop();
-                                                }
-                                                hp_fallback_flag.store(false, Ordering::Release);
-                                                let codec = config.preferred_media_codec;
-                                                active_media_codec = codec;
-                                                match MediaOfferState::generate(codec) {
-                                                    Ok(offer) => {
-                                                        let config_msg = offer.build_config_message(
-                                                            cur_width as u16,
-                                                            cur_height as u16,
-                                                        );
-                                                        match start_media_stream(MediaStreamParams {
-                                                            peer_ip: ip,
-                                                            video_port,
-                                                            audio_port,
-                                                            width: cur_width as u16,
-                                                            height: cur_height as u16,
-                                                            offer,
-                                                            event_tx: event_tx.clone(),
-                                                            on_fallback: Arc::clone(&hp_fallback_flag),
-                                                        })
-                                                        .await
-                                                        {
-                                                            Ok(handle) => {
-                                                                media_handle = Some(handle);
-                                                                let _ = wire_tx.send(
-                                                                    WireOut::AppleMediaConfig(
-                                                                        config_msg,
-                                                                    ),
-                                                                );
-                                                            }
-                                                            Err(err) => {
-                                                                warn!(error = %err, "Failed to start High Performance UDP stream; falling back");
-                                                                hp_enabled = false;
-                                                                let _ = wire_tx.send(
-                                                                    WireOut::SendEncodings {
-                                                                        quality: reader_quality,
-                                                                        high_performance: false,
-                                                                    },
-                                                                );
-                                                                let _ = wire_tx.send(
-                                                                    WireOut::FbUpdateReq {
-                                                                        incremental: false,
-                                                                        width: cur_width as u16,
-                                                                        height: cur_height as u16,
-                                                                    },
-                                                                );
-                                                                let _ = event_tx.send(
-                                                                    RfbEvent::MediaStreamFallback(
-                                                                        err.to_string(),
-                                                                    ),
-                                                                );
+                                            if hp_enabled && let Some(peer) = peer_addr {
+                                                // macOS often sends a duplicate Ports reply right after
+                                                // layout arming; keep the active UDP stream bound on those ports.
+                                                if media_handle.as_ref().is_some_and(|h| {
+                                                    h.matches(
+                                                        video_port,
+                                                        audio_port,
+                                                        cur_width as u16,
+                                                        cur_height as u16,
+                                                    )
+                                                }) {
+                                                    debug!(
+                                                        video_port,
+                                                        audio_port,
+                                                        "Ignoring duplicate MediaReply::Ports for active stream"
+                                                    );
+                                                } else {
+                                                    if let Some(h) = media_handle.take() {
+                                                        h.stop().await;
+                                                    }
+                                                    hp_fallback_flag.store(false, Ordering::Release);
+                                                    let codec = config.preferred_media_codec;
+                                                    active_media_codec = codec;
+                                                    match MediaOfferState::generate(codec) {
+                                                        Ok(offer) => {
+                                                            let config_msg = offer.build_config_message(
+                                                                cur_width as u16,
+                                                                cur_height as u16,
+                                                            );
+                                                            match start_media_stream(MediaStreamParams {
+                                                                peer_addr: peer,
+                                                                video_port,
+                                                                audio_port,
+                                                                width: cur_width as u16,
+                                                                height: cur_height as u16,
+                                                                offer,
+                                                                event_tx: event_tx.clone(),
+                                                                on_fallback: Arc::clone(&hp_fallback_flag),
+                                                                frames_counter: Arc::clone(&hp_frames_counter),
+                                                            })
+                                                            .await
+                                                            {
+                                                                Ok(handle) => {
+                                                                    media_handle = Some(handle);
+                                                                    let _ = wire_tx.send(
+                                                                        WireOut::AppleMediaConfig(
+                                                                            config_msg,
+                                                                        ),
+                                                                    );
+                                                                }
+                                                                Err(err) => {
+                                                                    warn!(error = %err, "Failed to start High Performance UDP stream; falling back");
+                                                                    hp_enabled = false;
+                                                                    let _ = wire_tx.send(
+                                                                        WireOut::SendEncodings {
+                                                                            quality: reader_quality,
+                                                                            high_performance: false,
+                                                                        },
+                                                                    );
+                                                                    let _ = wire_tx.send(
+                                                                        WireOut::FbUpdateReq {
+                                                                            incremental: false,
+                                                                            width: cur_width as u16,
+                                                                            height: cur_height as u16,
+                                                                        },
+                                                                    );
+                                                                    let _ = event_tx.send(
+                                                                        RfbEvent::MediaStreamFallback(
+                                                                            err.to_string(),
+                                                                        ),
+                                                                    );
+                                                                }
                                                             }
                                                         }
-                                                    }
-                                                    Err(err) => {
-                                                        warn!(error = %err, "Media offer generation failed");
-                                                        hp_enabled = false;
+                                                        Err(err) => {
+                                                            warn!(error = %err, "Media offer generation failed");
+                                                            hp_enabled = false;
+                                                        }
                                                     }
                                                 }
                                             }
@@ -1043,7 +1065,7 @@ async fn run_session_inner(
                                             );
                                             hp_enabled = false;
                                             if let Some(h) = media_handle.take() {
-                                                h.stop();
+                                                h.stop().await;
                                             }
                                             let _ = wire_tx.send(WireOut::SendEncodings {
                                                 quality: reader_quality,
@@ -1288,7 +1310,7 @@ async fn run_session_inner(
                 if hp_enabled && hp_fallback_flag.swap(false, Ordering::AcqRel) {
                     hp_enabled = false;
                     if let Some(h) = media_handle.take() {
-                        h.stop();
+                        h.stop().await;
                     }
                     let _ = wire_tx.send(WireOut::SendEncodings {
                         quality: reader_quality,
@@ -1310,8 +1332,9 @@ async fn run_session_inner(
                         height: cur_height as u16,
                     });
                 }
+                let hp_fps = hp_frames_counter.swap(0, Ordering::Relaxed);
                 let _ = event_tx.send(RfbEvent::Stats(SessionStats {
-                    fps: frames_in_window,
+                    fps: frames_in_window.saturating_add(hp_fps),
                     rects_per_sec: rects_in_window,
                     frame_ms: last_frame_ms,
                     encoding: last_encoding_name,
@@ -1323,11 +1346,60 @@ async fn run_session_inner(
     };
 
     if let Some(h) = media_handle.take() {
-        h.stop();
+        h.stop().await;
     }
     let _ = wire_tx.send(WireOut::Shutdown);
     let _ = writer_handle.await;
     read_res
+}
+
+/// Race all resolved IP addresses (preferring IPv4 first with 25 ms Happy Eyeballs stagger)
+/// so unreachable mDNS IPv6 link-local or stale secondary interfaces never stall connects for 5-10s.
+async fn connect_happy_eyeballs(addr: &str) -> std::io::Result<TcpStream> {
+    let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no addresses resolved for {addr}"),
+        ));
+    }
+    // Prefer IPv4 LAN/VPN addresses before IPv6 link-local addresses while still racing all of them.
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    if addrs.len() == 1 {
+        return TcpStream::connect(addrs[0]).await;
+    }
+
+    let (tx, mut rx) = mpsc::channel::<std::io::Result<TcpStream>>(addrs.len());
+    let mut tasks = Vec::with_capacity(addrs.len());
+    for (idx, sock_addr) in addrs.into_iter().enumerate() {
+        let tx_c = tx.clone();
+        tasks.push(tokio::spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis((idx as u64) * 25)).await;
+            }
+            let res = TcpStream::connect(sock_addr).await;
+            let _ = tx_c.send(res).await;
+        }));
+    }
+    drop(tx);
+
+    let mut last_err = None;
+    while let Some(res) = rx.recv().await {
+        match res {
+            Ok(stream) => {
+                for t in tasks {
+                    t.abort();
+                }
+                return Ok(stream);
+            }
+            Err(err) => {
+                last_err = Some(err);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "all connect attempts failed")
+    }))
 }
 
 /// Wait in cleartext for the server's initial `0x44f` rekey update, stepping over any

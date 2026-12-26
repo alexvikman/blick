@@ -130,6 +130,9 @@ pub fn run_cli(args: &[String]) -> i32 {
         let rep = rt.block_on(run_phase(&opts, "standard_adaptive_dct", false, opts.resize_test));
         print_phase_report(&rep);
         phases.push(rep);
+        if run_hp {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
     }
     if run_hp {
         let rep = rt.block_on(run_phase(&opts, "high_performance_srtp", true, false));
@@ -635,6 +638,7 @@ fn load_probe_env_files() -> HashMap<String, String> {
     if let Some(cfg_dir) = dirs::config_dir() {
         candidates.push(cfg_dir.join("Blick").join("probe.env"));
     }
+    candidates.push(PathBuf::from(".env"));
     candidates.push(PathBuf::from(".probe.env"));
 
     for path in candidates {

@@ -8,7 +8,7 @@
 
 use std::collections::HashMap;
 use std::io::Write as _;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1267,18 +1267,34 @@ impl VideoDepacketizer {
 pub struct MediaStreamHandle {
     stop: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<()>,
+    video_port: u16,
+    audio_port: u16,
+    width: u16,
+    height: u16,
 }
 
 impl MediaStreamHandle {
-    pub fn stop(self) {
+    pub fn matches(&self, video_port: u16, audio_port: u16, width: u16, height: u16) -> bool {
+        self.video_port == video_port
+            && self.audio_port == audio_port
+            && self.width == width
+            && self.height == height
+            && !self.task.is_finished()
+    }
+
+    /// Abort the UDP receiver task and wait for its sockets to be fully closed by the OS
+    /// so the same local UDP ports can be re-bound immediately without `AddrInUse`.
+    pub async fn stop(self) {
         self.stop.store(true, Ordering::Release);
         self.task.abort();
+        let _ = self.task.await;
     }
 }
 
 /// Parameters for spawning a High Performance SRTP/SRTCP UDP receiver.
 pub struct MediaStreamParams {
-    pub peer_ip: IpAddr,
+    /// Full remote socket address from the TCP session (preserves IPv6 `scope_id`).
+    pub peer_addr: SocketAddr,
     pub video_port: u16,
     pub audio_port: u16,
     pub width: u16,
@@ -1286,12 +1302,30 @@ pub struct MediaStreamParams {
     pub offer: MediaOfferState,
     pub event_tx: mpsc::UnboundedSender<RfbEvent>,
     pub on_fallback: Arc<AtomicBool>,
+    pub frames_counter: Arc<std::sync::atomic::AtomicU32>,
+}
+
+async fn bind_media_socket(peer_addr: SocketAddr, preferred_port: u16) -> Result<UdpSocket, std::io::Error> {
+    let make_bind = |port: u16| match peer_addr {
+        SocketAddr::V4(_) => SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port),
+        SocketAddr::V6(v6) => {
+            SocketAddr::V6(SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, port, 0, v6.scope_id()))
+        }
+    };
+    match UdpSocket::bind(make_bind(preferred_port)).await {
+        Ok(sock) => Ok(sock),
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+            debug!(preferred_port, "UDP port already in use locally; binding ephemeral port");
+            UdpSocket::bind(make_bind(0)).await
+        }
+        Err(err) => Err(err),
+    }
 }
 
 /// Bind UDP sockets matching the negotiated ports and spawn the SRTP video + audio receiver loop.
 pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStreamHandle, RfbError> {
     let MediaStreamParams {
-        peer_ip,
+        peer_addr,
         video_port,
         audio_port,
         width,
@@ -1299,22 +1333,20 @@ pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStream
         offer,
         event_tx,
         on_fallback,
+        frames_counter,
     } = params;
-    let bind_ip = match peer_ip {
-        IpAddr::V4(_) => IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
-        IpAddr::V6(_) => IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
-    };
 
-    // macOS sends to the same port numbers it advertised in MediaReply::Ports.
-    let video_sock = UdpSocket::bind(SocketAddr::new(bind_ip, video_port))
+    let video_sock = bind_media_socket(peer_addr, video_port)
         .await
         .map_err(|e| RfbError::Protocol(format!("UDP bind video port {video_port} failed: {e}")))?;
-    let audio_sock = UdpSocket::bind(SocketAddr::new(bind_ip, audio_port))
+    let audio_sock = bind_media_socket(peer_addr, audio_port)
         .await
         .map_err(|e| RfbError::Protocol(format!("UDP bind audio port {audio_port} failed: {e}")))?;
 
-    let video_peer = SocketAddr::new(peer_ip, video_port);
-    let audio_peer = SocketAddr::new(peer_ip, audio_port);
+    let mut video_peer = peer_addr;
+    video_peer.set_port(video_port);
+    let mut audio_peer = peer_addr;
+    audio_peer.set_port(audio_port);
     video_sock
         .connect(video_peer)
         .await
@@ -1355,10 +1387,17 @@ pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStream
         let mut tick_50ms = tokio::time::interval(Duration::from_millis(50));
         let mut tick_1s = tokio::time::interval(Duration::from_secs(1));
 
+        let local_video = video_sock.local_addr().ok();
+        let local_audio = audio_sock.local_addr().ok();
+        let mut raw_video_pkts = 0u64;
+        let mut raw_audio_pkts = 0u64;
+        let mut forged_video_pkts = 0u64;
+
         info!(
-            %peer_ip,
-            video_port,
-            audio_port,
+            ?local_video,
+            ?local_audio,
+            %video_peer,
+            %audio_peer,
             codec = offer.codec.label(),
             "High Performance SRTP UDP media stream started"
         );
@@ -1367,9 +1406,21 @@ pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStream
             tokio::select! {
                 res = video_sock.recv(&mut v_buf) => {
                     let Ok(n) = res else { continue };
+                    raw_video_pkts += 1;
                     let pkt = &mut v_buf[..n];
                     match v_srtp.unprotect(pkt) {
                         Ok(hdr) => {
+                            if raw_video_pkts <= 3 {
+                                debug!(
+                                    raw_video_pkts,
+                                    pt = hdr.payload_type,
+                                    seq = hdr.sequence,
+                                    ts = hdr.timestamp,
+                                    marker = hdr.marker,
+                                    len = hdr.payload.1 - hdr.payload.0,
+                                    "First decrypted HP SRTP video RTP packet"
+                                );
+                            }
                             let now = Instant::now();
                             media_video_ssrc = Some(hdr.ssrc);
                             rate_fb.received(hdr.ssrc, hdr.timestamp, now);
@@ -1395,6 +1446,7 @@ pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStream
                                 DepacketizeOutcome::Unit { nalus, is_keyframe, timestamp, ack_picture } => {
                                     got_first_video = true;
                                     need_recovery = false;
+                                    frames_counter.fetch_add(1, Ordering::Relaxed);
                                     if let Some(pic) = ack_picture {
                                         let ack = v_srtcp_tx.protect(&rtcp_reference_ack(offer.video_ssrc, pic));
                                         let _ = video_sock.send(&ack).await;
@@ -1417,11 +1469,18 @@ pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStream
                         Err(SrtpError::Rtcp) => {
                             let _ = v_srtcp_rx.authenticate(pkt);
                         }
-                        Err(SrtpError::Forged | SrtpError::NotRtp | SrtpError::Stale) => {}
+                        Err(SrtpError::Forged) => {
+                            forged_video_pkts += 1;
+                            if forged_video_pkts <= 3 {
+                                warn!(n, forged_video_pkts, "HP video SRTP packet failed auth tag");
+                            }
+                        }
+                        Err(SrtpError::NotRtp | SrtpError::Stale) => {}
                     }
                 }
                 res = audio_sock.recv(&mut a_buf) => {
                     let Ok(n) = res else { continue };
+                    raw_audio_pkts += 1;
                     let pkt = &mut a_buf[..n];
                     match a_srtp.unprotect(pkt) {
                         Ok(hdr) => {
@@ -1465,20 +1524,32 @@ pub async fn start_media_stream(params: MediaStreamParams) -> Result<MediaStream
                     let _ = audio_sock.send(&a_rr).await;
 
                     if !got_first_video && started_at.elapsed() >= Duration::from_secs(4) {
-                        warn!("High Performance UDP video stream timed out after 4s; triggering fallback");
+                        warn!(
+                            raw_video_pkts,
+                            raw_audio_pkts,
+                            forged_video_pkts,
+                            "High Performance UDP video stream timed out after 4s; triggering fallback"
+                        );
                         on_fallback.store(true, Ordering::Release);
                         let _ = event_tx.send(RfbEvent::MediaStreamFallback(
                             "UDP media stream timed out — switched to Adaptive DCT".to_string(),
                         ));
                         break;
                     }
-                    debug!(got_first_video, "High Performance SRTCP keepalive sent");
+                    debug!(got_first_video, raw_video_pkts, raw_audio_pkts, "High Performance SRTCP keepalive sent");
                 }
             }
         }
     });
 
-    Ok(MediaStreamHandle { stop, task })
+    Ok(MediaStreamHandle {
+        stop,
+        task,
+        video_port,
+        audio_port,
+        width,
+        height,
+    })
 }
 
 #[cfg(test)]
