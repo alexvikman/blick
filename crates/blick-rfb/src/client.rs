@@ -39,6 +39,10 @@ use crate::file_copy::{
 use crate::framebuffer::Framebuffer;
 use crate::profiler::SessionProfiler;
 use crate::record::{SessionReader, SessionWriter, unwrap_rekey};
+use crate::srp::{
+    self, MAX_SRP_MESSAGE_BYTES, SEC_APPLE_SRP, compute_srp_client_response,
+    encode_srp_step1_request, parse_srp_step1_challenge, parse_srp_step2_verify,
+};
 use crate::{ConnectionConfig, QualityProfile, RfbCommand, RfbError, RfbEvent, SessionStats};
 
 const SEC_NONE: u8 = 1;
@@ -189,13 +193,15 @@ async fn run_session_inner(
     reader.read_exact(&mut offered).await?;
     debug!(?offered, "Server offered RFB security types");
 
-    let chosen = if has_user && has_pass && offered.contains(&SEC_APPLE_DH) {
+    let chosen = if has_user && has_pass && offered.contains(&SEC_APPLE_SRP) {
+        SEC_APPLE_SRP
+    } else if has_user && has_pass && offered.contains(&SEC_APPLE_DH) {
         SEC_APPLE_DH
     } else if has_pass && offered.contains(&SEC_VNC_AUTH) {
         SEC_VNC_AUTH
     } else if config.allow_no_auth && offered.contains(&SEC_NONE) {
         SEC_NONE
-    } else if offered.contains(&SEC_APPLE_DH) {
+    } else if offered.contains(&SEC_APPLE_SRP) || offered.contains(&SEC_APPLE_DH) {
         return Err(RfbError::AuthFailed(
             "This Mac requires a macOS username and password (ARD authentication).".to_string(),
         ));
@@ -209,7 +215,7 @@ async fn run_session_inner(
         )));
     };
 
-    if chosen != SEC_APPLE_DH {
+    if chosen != SEC_APPLE_SRP && chosen != SEC_APPLE_DH {
         apple_889 = false;
     }
 
@@ -226,6 +232,68 @@ async fn run_session_inner(
             let resp = compute_vnc_des_response(&challenge, pass);
             writer.write_all(&resp).await?;
             writer.flush().await?;
+        }
+        SEC_APPLE_SRP => {
+            let user = config.username.as_deref().unwrap_or_default();
+            let pass = Zeroizing::new(config.password.as_deref().unwrap_or_default().to_string());
+
+            // Step 1: send client identity buffer (`"%s%s%s%o"`).
+            let step1_req = encode_srp_step1_request(user)?;
+            writer.write_all(&step1_req).await?;
+            writer.flush().await?;
+
+            // Step 1 reply: read server challenge (`"%c%m%m%o%m%q%s"`).
+            let ch_len = reader.read_u32().await? as usize;
+            if !(4..=MAX_SRP_MESSAGE_BYTES).contains(&ch_len) {
+                return Err(RfbError::Protocol(format!(
+                    "invalid SRP challenge length ({ch_len} bytes)"
+                )));
+            }
+            let mut ch_buf = vec![0u8; ch_len];
+            reader.read_exact(&mut ch_buf).await?;
+            let challenge = parse_srp_step1_challenge(&ch_buf)?;
+            debug!(
+                prime_bits = challenge.n.bits(),
+                salt_len = challenge.salt.len(),
+                iterations = challenge.iterations,
+                options = %challenge.server_options,
+                "Received RFB 003.889 SRP Type 36 challenge"
+            );
+
+            // Offload PBKDF2-HMAC-SHA512 + 4096-bit SRP-6a math to a blocking thread.
+            let (step2_wire, pending_verify) = tokio::task::spawn_blocking(move || {
+                compute_srp_client_response(&challenge, &pass)
+            })
+            .await
+            .map_err(|e| RfbError::Crypto(format!("SRP worker task failed: {e}")))??;
+
+            // Step 2: send client public key A + proof M1 + options + cIV.
+            writer.write_all(&step2_wire).await?;
+            writer.flush().await?;
+
+            // Step 2 reply: read server verification (`"%o%o%s%u"`) or reject on early SecurityResult.
+            let verify_len = reader.read_u32().await? as usize;
+            if verify_len == 1 {
+                // Server sent RFB SecurityResult = 1 (auth failed) directly without Step 2 reply.
+                return Err(RfbError::AuthFailed(
+                    "Authentication rejected by remote Mac (check credentials and Screen Sharing / Remote Management permissions)".to_string(),
+                ));
+            }
+            if !(4..=MAX_SRP_MESSAGE_BYTES).contains(&verify_len) {
+                return Err(RfbError::Protocol(format!(
+                    "invalid SRP verification length ({verify_len} bytes)"
+                )));
+            }
+            let mut verify_buf = vec![0u8; verify_len];
+            reader.read_exact(&mut verify_buf).await?;
+            let server_verify = parse_srp_step2_verify(&verify_buf)?;
+            let wrap_key = pending_verify.verify_server(&server_verify)?;
+            debug!(
+                ttl = server_verify.ttl,
+                "RFB 003.889 SRP Type 36 mutual authentication verified"
+            );
+            let _ = srp::SEC_APPLE_SRP;
+            ard_wrap_key = Some(wrap_key);
         }
         SEC_APPLE_DH => {
             let generator = reader.read_u16().await?;

@@ -14,6 +14,7 @@ pub mod framebuffer;
 pub mod keysym;
 pub mod profiler;
 pub mod record;
+pub mod srp;
 
 use std::fmt;
 use std::path::PathBuf;
