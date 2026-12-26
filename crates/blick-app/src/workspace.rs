@@ -644,13 +644,19 @@ impl Workspace {
                 window,
                 |this, _view, event: &SettingsEvent, window, cx| match event {
                     SettingsEvent::ConfigUpdated(new_cfg) => {
+                        let scaling_changed =
+                            new_cfg.default_scaling != this.config.default_scaling;
                         this.config = new_cfg.clone();
                         this.apply_resolved_theme(window, cx);
                         for tab in &this.tabs {
                             let sync_clip = this.config.sync_clipboard;
                             let win_map = this.config.windows_modifier_map;
+                            let new_scaling = this.config.default_scaling;
                             tab.view.update(cx, |v, cx| {
                                 v.set_input_preferences(sync_clip, win_map, cx);
+                                if scaling_changed {
+                                    v.set_scaling(new_scaling, cx);
+                                }
                             });
                         }
                         cx.notify();
@@ -1110,6 +1116,14 @@ impl Workspace {
                     cx.notify();
                 }
                 ScreenViewEvent::ToolbarStateChanged => {
+                    cx.notify();
+                }
+                ScreenViewEvent::ScalingChanged(mode) => {
+                    if this.config.default_scaling != *mode {
+                        this.config.default_scaling = *mode;
+                        let _ = this.config.save();
+                        this.sync_settings_view(cx);
+                    }
                     cx.notify();
                 }
                 ScreenViewEvent::OpenFileTransfer { host_label, ssh } => {

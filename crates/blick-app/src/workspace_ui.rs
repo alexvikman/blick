@@ -5,7 +5,7 @@ use blick_net::DiscoveredMac;
 use blick_vault::{HostIcon, MacHost, RecentHost};
 use gpui::{
     App, Bounds, Context, Hsla, KeyDownEvent, MouseButton, PathBuilder, Pixels, SharedString,
-    Window, WindowControlArea, canvas, div, point, prelude::*, px, rgb, rgba,
+    Window, WindowControlArea, canvas, deferred, div, point, prelude::*, px, rgb, rgba,
 };
 
 use super::{ActiveModal, ActiveTab, Workspace};
@@ -1107,74 +1107,85 @@ impl Workspace {
                                                     .child("⋯"),
                                             ),
                                     )
-                                    // Anchored right-aligned overflow dropdown for this row
+                                    // Anchored right-aligned overflow dropdown (deferred so it always
+                                    // paints above the table border and subsequent rows)
                                     .when(menu_open, |row| {
                                         row.child(
-                                            div()
-                                                .id(("row-menu-card", id_u64))
-                                                .absolute()
-                                                .top(px(44.0))
-                                                .right(px(14.0))
-                                                .w(px(176.0))
-                                                .p(px(5.0))
-                                                .rounded(px(10.0))
-                                                .bg(theme.card_bg)
-                                                .border_1()
-                                                .border_color(theme.border)
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(2.0))
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation()
-                                                })
-                                                .when(has_vpn, |menu| {
-                                                    menu.child(row_menu_item(
-                                                        ("rm-vpn", id_u64),
-                                                        "Connect via VPN",
+                                            deferred(
+                                                div()
+                                                    .id(("row-menu-card", id_u64))
+                                                    .occlude()
+                                                    .absolute()
+                                                    .top_full()
+                                                    .mt(px(4.0))
+                                                    .right(px(14.0))
+                                                    .w(px(176.0))
+                                                    .p(px(5.0))
+                                                    .rounded(px(10.0))
+                                                    .bg(theme.card_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .shadow_md()
+                                                    .flex()
+                                                    .flex_col()
+                                                    .gap(px(2.0))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        |_, _, cx| cx.stop_propagation(),
+                                                    )
+                                                    .when(has_vpn, |menu| {
+                                                        menu.child(row_menu_item(
+                                                            ("rm-vpn", id_u64),
+                                                            "Connect via VPN",
+                                                            theme,
+                                                            cx.listener(
+                                                                move |this, _, window, cx| {
+                                                                    this.open_row_menu = None;
+                                                                    this.connect_saved_host(
+                                                                        &h_vpn, true, false,
+                                                                        window, cx,
+                                                                    );
+                                                                },
+                                                            ),
+                                                        ))
+                                                    })
+                                                    .child(row_menu_item(
+                                                        ("rm-observe", id_u64),
+                                                        "Observe Only",
                                                         theme,
                                                         cx.listener(move |this, _, window, cx| {
                                                             this.open_row_menu = None;
                                                             this.connect_saved_host(
-                                                                &h_vpn, true, false, window, cx,
+                                                                &h_obs, false, true, window, cx,
                                                             );
                                                         }),
                                                     ))
-                                                })
-                                                .child(row_menu_item(
-                                                    ("rm-observe", id_u64),
-                                                    "Observe Only",
-                                                    theme,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.open_row_menu = None;
-                                                        this.connect_saved_host(
-                                                            &h_obs, false, true, window, cx,
-                                                        );
-                                                    }),
-                                                ))
-                                                .when(has_wol, |menu| {
-                                                    menu.child(row_menu_item(
-                                                        ("rm-wol", id_u64),
-                                                        "Send Wake-on-LAN",
+                                                    .when(has_wol, |menu| {
+                                                        menu.child(row_menu_item(
+                                                            ("rm-wol", id_u64),
+                                                            "Send Wake-on-LAN",
+                                                            theme,
+                                                            cx.listener(move |this, _, _, cx| {
+                                                                this.open_row_menu = None;
+                                                                this.send_wol_for_host(&h_wol, cx);
+                                                            }),
+                                                        ))
+                                                    })
+                                                    .child(row_menu_item(
+                                                        ("rm-edit", id_u64),
+                                                        "Edit Host…",
                                                         theme,
-                                                        cx.listener(move |this, _, _, cx| {
+                                                        cx.listener(move |this, _, window, cx| {
                                                             this.open_row_menu = None;
-                                                            this.send_wol_for_host(&h_wol, cx);
+                                                            this.open_host_editor(
+                                                                Some(h_edit.clone()),
+                                                                window,
+                                                                cx,
+                                                            );
                                                         }),
-                                                    ))
-                                                })
-                                                .child(row_menu_item(
-                                                    ("rm-edit", id_u64),
-                                                    "Edit Host…",
-                                                    theme,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.open_row_menu = None;
-                                                        this.open_host_editor(
-                                                            Some(h_edit.clone()),
-                                                            window,
-                                                            cx,
-                                                        );
-                                                    }),
-                                                )),
+                                                    )),
+                                            )
+                                            .with_priority(10),
                                         )
                                     })
                             }))

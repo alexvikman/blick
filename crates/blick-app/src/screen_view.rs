@@ -55,6 +55,7 @@ enum DrawerTab {
 pub enum ScreenViewEvent {
     TitleChanged(String),
     ToolbarStateChanged,
+    ScalingChanged(ScalingMode),
     OpenFileTransfer {
         host_label: String,
         ssh: SshConnectConfig,
@@ -1273,11 +1274,20 @@ impl ScreenView {
         cx.notify();
     }
 
+    pub fn set_scaling(&mut self, scaling: ScalingMode, cx: &mut Context<Self>) {
+        if self.scaling != scaling {
+            self.scaling = scaling;
+            cx.notify();
+        }
+    }
+
     pub fn toggle_scaling(&mut self, cx: &mut Context<Self>) {
         self.scaling = match self.scaling {
             ScalingMode::Fit => ScalingMode::Native,
             ScalingMode::Native => ScalingMode::Fit,
         };
+        cx.emit(ScreenViewEvent::ScalingChanged(self.scaling));
+        cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
     }
 
