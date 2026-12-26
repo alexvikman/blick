@@ -2769,6 +2769,7 @@ impl Render for Workspace {
                                 .id("session-drawer-backdrop")
                                 .absolute()
                                 .inset_0()
+                                .occlude()
                                 .flex()
                                 .child(self.render_sidebar(cx))
                                 .child(
@@ -2783,13 +2784,31 @@ impl Render for Workspace {
                                                 this.session_drawer_open = false;
                                                 this.focus_active_view(window, cx);
                                                 cx.notify();
+                                                cx.stop_propagation();
                                             }),
                                         ),
                                 ),
                         )
                     }),
             )
-            .when_some(modal_el, |el, m| el.child(m))
+            .when_some(modal_el, |el, m| {
+                el.child(
+                    div()
+                        .id("workspace-modal-layer")
+                        .absolute()
+                        .inset_0()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_up(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                        .on_mouse_move(|_, _, cx| cx.stop_propagation())
+                        .on_scroll(|_, _, cx| cx.stop_propagation())
+                        .child(m),
+                )
+            })
     }
 }
 

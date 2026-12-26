@@ -226,11 +226,11 @@ impl ScreenView {
         let quality = config.quality;
         let observe_only = config.observe_only;
 
-        // Release any held remote keys/modifiers and disable OS-level hotkey capture on blur.
+        // Release any held remote keys, mouse buttons, and modifiers on blur (e.g. when a modal opens).
         let _blur_sub = cx.on_blur(&focus_handle, window, |this, _window, _cx| {
             crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
             crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
-            this.release_all_modifiers();
+            this.release_all_input();
         });
         _blur_sub.detach();
 
@@ -246,7 +246,7 @@ impl ScreenView {
             } else {
                 crate::macos_hotkeys::deactivate_if_owner(this.macos_hotkey_owner_id);
                 crate::windows_keyboard_hook::deactivate_if_owner(this.win_hook_owner_id);
-                this.release_all_modifiers();
+                this.release_all_input();
             }
         });
         _win_act_sub.detach();
@@ -1012,6 +1012,20 @@ impl ScreenView {
         self.sync_local_modifiers(local);
     }
 
+    /// Release all held remote keyboard modifiers, pressed keys, and mouse buttons.
+    pub fn release_all_input(&mut self) {
+        self.release_all_modifiers();
+        if self.mouse_buttons != 0 {
+            self.mouse_buttons = 0;
+            if let Some(pos) = self.hover_pos
+                && let Some((rx, ry)) = self.map_window_point_to_remote(pos)
+                && let Some(ref session) = self.session
+            {
+                session.send_pointer(rx, ry, 0);
+            }
+        }
+    }
+
     fn flush_pressed_keys(&mut self) {
         if self.pressed_keys.is_empty() {
             return;
@@ -1133,6 +1147,10 @@ impl ScreenView {
             return;
         }
         let bit = mouse_button_bit(event.button);
+        // Ignore stray MouseUp events whose MouseDown was consumed by an overlay modal or titlebar.
+        if (self.mouse_buttons & bit) == 0 {
+            return;
+        }
         self.mouse_buttons &= !bit;
         if let Some((rx, ry)) = self.map_window_point_to_remote(event.position)
             && let Some(ref session) = self.session

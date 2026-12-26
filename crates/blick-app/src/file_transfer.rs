@@ -377,21 +377,39 @@ impl Render for FileTransferModal {
                             ),
                     )
                     .when_some(self.error.clone(), |el, err| {
+                        let retry_path = self.current_path.clone();
                         el.child(
                             div()
-                                .p(px(8.0))
-                                .rounded(px(6.0))
+                                .p(px(10.0))
+                                .rounded(px(8.0))
                                 .bg(theme.input_bg)
                                 .border_1()
                                 .border_color(theme.status_error)
-                                .text_size(px(11.0))
-                                .text_color(theme.status_error)
-                                .child(SharedString::from(err)),
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(10.0))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_size(px(11.5))
+                                        .text_color(theme.status_error)
+                                        .child(SharedString::from(err)),
+                                )
+                                .child(nav_chip(
+                                    "sftp-retry",
+                                    "Retry",
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.load_dir(&retry_path, cx);
+                                    }),
+                                )),
                         )
                     })
                     // File list
                     .child(
                         div()
+                            .id("sftp-file-list")
                             .flex_1()
                             .w_full()
                             .rounded(px(8.0))
@@ -399,11 +417,33 @@ impl Render for FileTransferModal {
                             .border_1()
                             .border_color(theme.border_subtle)
                             .p(px(6.0))
-                            .overflow_hidden()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap(px(2.0))
-                            .children(entries.into_iter().take(18).enumerate().map(|(idx, entry)| {
+                            .when(entries.is_empty() && self.busy, |el| {
+                                el.items_center().justify_center().child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child(SharedString::from(format!(
+                                            "Connecting via SFTP to {}:{}…",
+                                            self.ssh_cfg.host, self.ssh_cfg.port
+                                        ))),
+                                )
+                            })
+                            .when(
+                                entries.is_empty() && !self.busy && self.error.is_none(),
+                                |el| {
+                                    el.items_center().justify_center().child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .text_color(theme.text_muted)
+                                            .child("Empty folder"),
+                                    )
+                                },
+                            )
+                            .children(entries.into_iter().enumerate().map(|(idx, entry)| {
                                 let is_dir = entry.is_dir;
                                 let path_c = entry.full_path.clone();
                                 let entry_dl = entry.clone();

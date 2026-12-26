@@ -5,17 +5,17 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use russh::client::{self, AuthResult, Handle, Handler};
+use russh::client::{self, AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::{HashAlg, PublicKeyOrCertificate, load_secret_key};
-use tokio::net::TcpListener;
+use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tracing::{debug, info, warn};
 use zeroize::Zeroize;
 
 use crate::NetError;
 
-const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const SSH_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Shared background Tokio runtime for SSH tunnels and SFTP transfers.
 pub fn net_runtime() -> &'static Runtime {
@@ -136,7 +136,53 @@ impl Handler for BlickSshHandler {
     }
 }
 
-/// Connect and authenticate an SSH client session (tries SSH agent -> local keys -> password).
+/// Race all resolved IP addresses (IPv4 first with 25 ms Happy Eyeballs stagger) so dead
+/// mDNS IPv6 link-local addresses never stall SSH/SFTP connects.
+async fn connect_tcp_happy_eyeballs(addr: &str) -> std::io::Result<TcpStream> {
+    let mut addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(addr).await?.collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("no addresses resolved for {addr}"),
+        ));
+    }
+    addrs.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
+    if addrs.len() == 1 {
+        return TcpStream::connect(addrs[0]).await;
+    }
+
+    let (tx, mut rx) = mpsc::channel::<std::io::Result<TcpStream>>(addrs.len());
+    let mut tasks = Vec::with_capacity(addrs.len());
+    for (idx, sock_addr) in addrs.into_iter().enumerate() {
+        let tx_c = tx.clone();
+        tasks.push(tokio::spawn(async move {
+            if idx > 0 {
+                tokio::time::sleep(Duration::from_millis((idx as u64) * 25)).await;
+            }
+            let _ = tx_c.send(TcpStream::connect(sock_addr).await).await;
+        }));
+    }
+    drop(tx);
+
+    let mut last_err = None;
+    while let Some(res) = rx.recv().await {
+        match res {
+            Ok(stream) => {
+                for t in tasks {
+                    t.abort();
+                }
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "all SSH connect attempts failed")
+    }))
+}
+
+/// Connect and authenticate an SSH client session (tries local keys -> password -> keyboard-interactive).
 pub(crate) async fn connect_ssh_handle(
     cfg: &SshConnectConfig,
 ) -> Result<Handle<BlickSshHandler>, NetError> {
@@ -152,12 +198,29 @@ pub(crate) async fn connect_ssh_handle(
     };
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
+    let tcp = tokio::time::timeout(SSH_CONNECT_TIMEOUT, connect_tcp_happy_eyeballs(&addr))
+        .await
+        .map_err(|_| {
+            NetError::Ssh(format!(
+                "Timed out connecting to SSH on {addr}. Enable \"Remote Login\" in macOS System Settings → General → Sharing (and allow SSH in Firewall) to use SFTP File Transfer."
+            ))
+        })?
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::ConnectionRefused {
+                NetError::Ssh(format!(
+                    "SSH connection refused on {addr}. Enable \"Remote Login\" in macOS System Settings → General → Sharing to use SFTP File Transfer."
+                ))
+            } else {
+                NetError::Ssh(format!("SSH connect failed to {addr}: {e}"))
+            }
+        })?;
+
     let mut handle = tokio::time::timeout(
         SSH_CONNECT_TIMEOUT,
-        client::connect(russh_cfg, addr.as_str(), handler),
+        client::connect_stream(russh_cfg, tcp, handler),
     )
     .await
-    .map_err(|_| NetError::Ssh(format!("SSH connection timed out to {addr}")))?
+    .map_err(|_| NetError::Ssh(format!("SSH handshake timed out with {addr}")))?
     .map_err(|e| NetError::Ssh(e.to_string()))?;
 
     // 1. Try default unencrypted private keys from ~/.ssh/
@@ -186,22 +249,42 @@ pub(crate) async fn connect_ssh_handle(
         }
     }
 
-    // 2. Try password authentication if provided
+    // 2. Try password authentication, then keyboard-interactive (macOS sshd default via PAM)
     if let Some(ref password) = cfg.password
         && !password.is_empty()
     {
-        let auth = handle
-            .authenticate_password(&cfg.username, password)
-            .await
-            .map_err(|e| NetError::Ssh(format!("SSH password auth error: {e}")))?;
-        if matches!(auth, AuthResult::Success) {
+        if let Ok(AuthResult::Success) = handle.authenticate_password(&cfg.username, password).await
+        {
             debug!("Authenticated SSH with password");
             return Ok(handle);
+        }
+
+        if let Ok(mut resp) = handle
+            .authenticate_keyboard_interactive_start(&cfg.username, None)
+            .await
+        {
+            for _ in 0..4 {
+                match resp {
+                    KeyboardInteractiveAuthResponse::Success => {
+                        debug!("Authenticated SSH with keyboard-interactive (PAM)");
+                        return Ok(handle);
+                    }
+                    KeyboardInteractiveAuthResponse::InfoRequest { prompts, .. } => {
+                        let answers: Vec<String> =
+                            prompts.iter().map(|_| password.clone()).collect();
+                        match handle.authenticate_keyboard_interactive_respond(answers).await {
+                            Ok(next) => resp = next,
+                            Err(_) => break,
+                        }
+                    }
+                    KeyboardInteractiveAuthResponse::Failure { .. } => break,
+                }
+            }
         }
     }
 
     Err(NetError::Ssh(format!(
-        "SSH authentication failed for {}@{}:{} (tried ~/.ssh keys and password)",
+        "SSH authentication failed for {}@{}:{} (tried ~/.ssh keys, password, and keyboard-interactive)",
         cfg.username, cfg.host, cfg.port
     )))
 }
