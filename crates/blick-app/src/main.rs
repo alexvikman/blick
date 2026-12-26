@@ -81,19 +81,16 @@ fn init_logging(cli_args: &[String]) {
         let dir_ok = match std::fs::symlink_metadata(&log_dir) {
             Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
             Err(_) => {
-                if std::fs::create_dir_all(&log_dir).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(
-                            &log_dir,
-                            std::fs::Permissions::from_mode(0o700),
-                        );
-                    }
-                    true
-                } else {
-                    false
+                let created = std::fs::create_dir_all(&log_dir).is_ok();
+                #[cfg(unix)]
+                if created {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(
+                        &log_dir,
+                        std::fs::Permissions::from_mode(0o700),
+                    );
                 }
+                created
             }
         };
         let log_path = log_dir.join("debug.log");
