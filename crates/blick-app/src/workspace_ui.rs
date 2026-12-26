@@ -1,6 +1,7 @@
 //! Rendering for Blick's unified seamless chrome frame (40 px continuous topbar + collapsible
 //! 76 px C2 hardware-icon sidebar rail + clean Home directory + inset rounded stage).
 
+use blick_net::DiscoveredMac;
 use blick_vault::{HostIcon, MacHost, RecentHost};
 use gpui::{
     App, Bounds, Context, Hsla, KeyDownEvent, MouseButton, PathBuilder, Pixels, SharedString,
@@ -48,6 +49,32 @@ fn host_icon_tint(icon: HostIcon, is_dark: bool) -> (Hsla, Hsla) {
             },
         ),
     }
+}
+
+fn normalize_host_id(s: &str) -> String {
+    s.trim().trim_end_matches('.').to_ascii_lowercase()
+}
+
+fn is_discovered_mac_saved(mac: &DiscoveredMac, saved_hosts: &[MacHost]) -> bool {
+    let mac_name = mac.name.trim().to_ascii_lowercase();
+    let mac_host = normalize_host_id(&mac.hostname);
+    let mac_ips: Vec<String> = mac.addresses.iter().map(|ip| ip.to_string()).collect();
+
+    saved_hosts.iter().any(|h| {
+        let h_name = h.name.trim().to_ascii_lowercase();
+        let h_host = normalize_host_id(&h.hostname);
+        let h_vpn = h
+            .vpn_hostname
+            .as_deref()
+            .map(normalize_host_id)
+            .filter(|v| !v.is_empty());
+
+        (!mac_name.is_empty() && h_name == mac_name)
+            || (!mac_host.is_empty() && (h_host == mac_host || h_vpn.as_deref() == Some(&mac_host)))
+            || mac_ips
+                .iter()
+                .any(|ip| h_host == *ip || h_vpn.as_deref() == Some(ip.as_str()))
+    })
 }
 
 fn host_location_text(host: &MacHost) -> &'static str {
@@ -662,7 +689,24 @@ impl Workspace {
             })
             .cloned()
             .collect();
-        let nearby = self.discovered_macs.clone();
+        let nearby: Vec<DiscoveredMac> = self
+            .discovered_macs
+            .iter()
+            .filter(|mac| !is_discovered_mac_saved(mac, &self.vault_snapshot.hosts))
+            .filter(|mac| {
+                if query.is_empty() {
+                    return true;
+                }
+                mac.name.to_ascii_lowercase().contains(&query)
+                    || mac.hostname.to_ascii_lowercase().contains(&query)
+                    || mac
+                        .addresses
+                        .iter()
+                        .any(|ip| ip.to_string().contains(&query))
+            })
+            .cloned()
+            .collect();
+        let show_nearby_section = !nearby.is_empty() || self.discovered_macs.is_empty();
         let recents: Vec<RecentHost> = self.config.recent_hosts.clone();
         let vault_unlocked = self.vault.is_unlocked();
         let vault_exists = self.vault.exists();
@@ -1137,114 +1181,124 @@ impl Workspace {
                             .into_any_element()
                     }),
             )
-            // Nearby on this network (Bonjour / mDNS)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("NEARBY ON THIS NETWORK"),
-                    )
-                    .child(if nearby.is_empty() {
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.text_muted)
-                            .child("Scanning local network for Macs with Screen Sharing enabled…")
-                            .into_any_element()
-                    } else {
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .children(nearby.into_iter().enumerate().map(|(idx, mac)| {
-                                let addr = mac.preferred_address();
-                                let port = mac.port;
-                                let save_draft = MacHost::new(
-                                    mac.name.clone(),
-                                    mac.hostname.clone(),
-                                    mac.port,
-                                    None,
-                                );
-                                div()
-                                    .id(("home-nearby", idx))
-                                    .px(px(11.0))
-                                    .py(px(7.0))
-                                    .rounded(px(10.0))
-                                    .bg(theme.card_bg)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .child(render_icon(ICON_MAC_MINI, 16.0, theme.text_secondary))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_primary)
-                                            .child(SharedString::from(mac.name)),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .child(SharedString::from(addr.clone())),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("home-nearby-save", idx))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.surface_bg)
-                                            .border_1()
-                                            .border_color(theme.border)
-                                            .text_size(px(11.0))
-                                            .text_color(theme.text_secondary)
-                                            .cursor_pointer()
-                                            .hover(|s| {
-                                                s.bg(theme.card_hover_bg)
-                                                    .text_color(theme.text_primary)
-                                            })
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.open_host_editor(
-                                                    Some(save_draft.clone()),
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("Save"),
-                                    )
-                                    .child(
-                                        div()
-                                            .id(("home-nearby-conn", idx))
-                                            .px(px(8.0))
-                                            .py(px(3.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.accent_soft)
-                                            .text_size(px(11.0))
-                                            .text_color(theme.accent)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                cx.stop_propagation();
-                                                this.open_quick_connect(
-                                                    Some(&addr),
-                                                    Some(port),
-                                                    None,
-                                                    window,
-                                                    cx,
-                                                );
-                                            }))
-                                            .child("Connect"),
-                                    )
-                            }))
-                            .into_any_element()
-                    }),
-            )
+            // Nearby on this network (Bonjour / mDNS) — hides Macs already saved in the vault
+            .when(show_nearby_section, |el| {
+                el.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(theme.text_muted)
+                                .child("NEARBY ON THIS NETWORK"),
+                        )
+                        .child(if nearby.is_empty() {
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child("Scanning local network for Macs with Screen Sharing enabled…")
+                                .into_any_element()
+                        } else {
+                            div()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(8.0))
+                                .children(nearby.into_iter().enumerate().map(|(idx, mac)| {
+                                    let addr = mac.preferred_address();
+                                    let port = mac.port;
+                                    let save_draft = MacHost::new(
+                                        mac.name.clone(),
+                                        mac.hostname.clone(),
+                                        mac.port,
+                                        None,
+                                    );
+                                    div()
+                                        .id(("home-nearby", idx))
+                                        .px(px(11.0))
+                                        .py(px(7.0))
+                                        .rounded(px(10.0))
+                                        .bg(theme.card_bg)
+                                        .border_1()
+                                        .border_color(theme.border)
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(render_icon(
+                                            ICON_MAC_MINI,
+                                            16.0,
+                                            theme.text_secondary,
+                                        ))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_primary)
+                                                .child(SharedString::from(mac.name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_muted)
+                                                .child(SharedString::from(addr.clone())),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("home-nearby-save", idx))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.surface_bg)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(theme.card_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_host_editor(
+                                                            Some(save_draft.clone()),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("Save"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id(("home-nearby-conn", idx))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent_soft)
+                                                .text_size(px(11.0))
+                                                .text_color(theme.accent)
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_quick_connect(
+                                                            Some(&addr),
+                                                            Some(port),
+                                                            None,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    },
+                                                ))
+                                                .child("Connect"),
+                                        )
+                                }))
+                                .into_any_element()
+                        }),
+                )
+            })
             // Recent connections strip
             .when(!recents.is_empty(), |el| {
                 el.child(

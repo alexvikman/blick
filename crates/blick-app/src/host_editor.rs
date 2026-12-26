@@ -36,7 +36,6 @@ const BASIC_FIELDS: &[Field] = &[
     Field::Name,
     Field::Hostname,
     Field::Port,
-    Field::VpnHostname,
     Field::Username,
     Field::Password,
 ];
@@ -45,9 +44,9 @@ const ALL_FIELDS: &[Field] = &[
     Field::Name,
     Field::Hostname,
     Field::Port,
-    Field::VpnHostname,
     Field::Username,
     Field::Password,
+    Field::VpnHostname,
     Field::MacAddress,
     Field::SshHost,
     Field::SshUser,
@@ -97,11 +96,11 @@ impl HostEditorModal {
 
         let is_edit = existing.is_some();
         let host = existing.unwrap_or_else(|| MacHost::new("", "", 5900, None));
-        let has_advanced = host.mac_address.as_deref().is_some_and(|s| !s.is_empty())
+        let has_advanced = host.vpn_hostname.as_deref().is_some_and(|s| !s.is_empty())
+            || host.mac_address.as_deref().is_some_and(|s| !s.is_empty())
             || host.use_ssh_tunnel
             || host.pinned_observe
-            || host.ask_for_permission
-            || host.rsa_host_fingerprint.is_some();
+            || host.ask_for_permission;
         let icon = host.resolved_icon();
 
         Self {
@@ -286,8 +285,8 @@ impl Render for HostEditorModal {
                 div()
                     .id("host-editor-card")
                     .w(px(530.0))
-                    .max_h(px(680.0))
-                    .overflow_y_scroll()
+                    .max_h(px(660.0))
+                    .overflow_hidden()
                     .p(px(22.0))
                     .rounded(px(15.0))
                     .bg(theme.card_bg)
@@ -295,7 +294,7 @@ impl Render for HostEditorModal {
                     .border_color(theme.border)
                     .flex()
                     .flex_col()
-                    .gap(px(13.0))
+                    .gap(px(14.0))
                     .on_click(|_, _, cx| cx.stop_propagation())
                     // Header
                     .child(
@@ -347,400 +346,440 @@ impl Render for HostEditorModal {
                                     .child("✕"),
                             ),
                     )
-                    // Name + Hardware Icon picker
-                    .child(labeled_field(
-                        "he-name",
-                        "Name",
-                        self.name
-                            .render("e.g. Mac mini M4", self.active == Field::Name, theme),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.active = Field::Name;
-                            cx.notify();
-                        }),
-                    ))
+                    // Scrollable form body so the Save/Cancel footer always stays visible
                     .child(
                         div()
+                            .id("he-scroll-body")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Icon"),
-                            )
-                            .child(div().flex().gap(px(6.0)).children(
-                                HostIcon::ALL.into_iter().map(|icon| {
-                                    let active = self.icon == icon;
-                                    div()
-                                        .id(("he-icon", icon as usize))
-                                        .flex_1()
-                                        .py(px(6.0))
-                                        .px(px(8.0))
-                                        .rounded(px(8.0))
-                                        .bg(if active {
-                                            theme.accent_soft
-                                        } else {
-                                            theme.input_bg
-                                        })
-                                        .border_1()
-                                        .border_color(if active {
-                                            theme.accent
-                                        } else {
-                                            theme.border
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(6.0))
-                                        .cursor_pointer()
-                                        .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.icon = icon;
-                                            cx.notify();
-                                        }))
-                                        .child(render_icon(
-                                            host_icon_path(icon),
-                                            15.0,
-                                            if active {
-                                                theme.accent
-                                            } else {
-                                                theme.text_secondary
-                                            },
-                                        ))
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(if active {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text_secondary
-                                                })
-                                                .child(icon.label()),
-                                        )
-                                }),
-                            )),
-                    )
-                    // Hostname + Port
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.0))
+                            .gap(px(13.0))
+                            // Name + Hardware Icon picker
                             .child(labeled_field(
-                                "he-host",
-                                "Hostname or IP (LAN)",
-                                self.hostname.render(
-                                    "mac-mini.local or 172.16.12.154",
-                                    self.active == Field::Hostname,
+                                "he-name",
+                                "Name",
+                                self.name.render(
+                                    "e.g. Mac mini M4",
+                                    self.active == Field::Name,
                                     theme,
                                 ),
                                 theme,
                                 cx.listener(|this, _, _, cx| {
-                                    this.active = Field::Hostname;
+                                    this.active = Field::Name;
                                     cx.notify();
                                 }),
                             ))
                             .child(
-                                div().w(px(90.0)).child(labeled_field(
-                                    "he-port",
-                                    "Port",
-                                    self.port.render("5900", self.active == Field::Port, theme),
-                                    theme,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.active = Field::Port;
-                                        cx.notify();
-                                    }),
-                                )),
-                            ),
-                    )
-                    // Optional VPN Hostname
-                    .child(labeled_field(
-                        "he-vpn",
-                        "VPN Hostname or IP (optional)",
-                        self.vpn_hostname.render(
-                            "100.64.x.x or vpn.example.com",
-                            self.active == Field::VpnHostname,
-                            theme,
-                        ),
-                        theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.active = Field::VpnHostname;
-                            cx.notify();
-                        }),
-                    ))
-                    // Username + Password
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.0))
-                            .child(labeled_field(
-                                "he-user",
-                                "macOS Username",
-                                self.username.render(
-                                    "alexander",
-                                    self.active == Field::Username,
-                                    theme,
-                                ),
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active = Field::Username;
-                                    cx.notify();
-                                }),
-                            ))
-                            .child(labeled_field(
-                                "he-pass",
-                                "Password",
-                                self.password.render(
-                                    "Stored encrypted in vault",
-                                    self.active == Field::Password,
-                                    theme,
-                                ),
-                                theme,
-                                cx.listener(|this, _, _, cx| {
-                                    this.active = Field::Password;
-                                    cx.notify();
-                                }),
-                            )),
-                    )
-                    // Display Mode segmented picker
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .text_color(theme.text_secondary)
-                                    .child("Display Mode"),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .p(px(2.0))
-                                    .rounded(px(8.0))
-                                    .bg(theme.chrome_bg)
-                                    .border_1()
-                                    .border_color(theme.border_subtle)
                                     .flex()
-                                    .child(mode_seg_btn(
-                                        "he-mode-default",
-                                        "Use Default",
-                                        self.display_mode.is_none(),
-                                        theme,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.display_mode = None;
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(mode_seg_btn(
-                                        "he-mode-virtual",
-                                        "Match Window",
-                                        self.display_mode
-                                            == Some(DisplayMode::VirtualHighPerformance),
-                                        theme,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.display_mode =
-                                                Some(DisplayMode::VirtualHighPerformance);
-                                            cx.notify();
-                                        }),
-                                    ))
-                                    .child(mode_seg_btn(
-                                        "he-mode-physical",
-                                        "Mac's Screen",
-                                        self.display_mode == Some(DisplayMode::Physical),
-                                        theme,
-                                        cx.listener(|this, _, _, cx| {
-                                            this.display_mode = Some(DisplayMode::Physical);
-                                            cx.notify();
-                                        }),
-                                    )),
-                            ),
-                    )
-                    // Collapsible Advanced section
-                    .child(
-                        div()
-                            .pt(px(8.0))
-                            .border_t_1()
-                            .border_color(theme.border_subtle)
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .id("he-advanced-toggle")
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.advanced_open = !this.advanced_open;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_secondary)
-                                            .child("Advanced (Wake-on-LAN, SSH Tunnel, Security)"),
-                                    )
+                                    .flex_col()
+                                    .gap(px(5.0))
                                     .child(
                                         div()
                                             .text_size(px(11.0))
-                                            .text_color(theme.text_muted)
-                                            .child(if self.advanced_open { "▴" } else { "▾" }),
-                                    ),
+                                            .text_color(theme.text_secondary)
+                                            .child("Icon"),
+                                    )
+                                    .child(div().flex().gap(px(6.0)).children(
+                                        HostIcon::ALL.into_iter().map(|icon| {
+                                            let active = self.icon == icon;
+                                            div()
+                                                .id(("he-icon", icon as usize))
+                                                .flex_1()
+                                                .py(px(6.0))
+                                                .px(px(8.0))
+                                                .rounded(px(8.0))
+                                                .bg(if active {
+                                                    theme.accent_soft
+                                                } else {
+                                                    theme.input_bg
+                                                })
+                                                .border_1()
+                                                .border_color(if active {
+                                                    theme.accent
+                                                } else {
+                                                    theme.border
+                                                })
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.icon = icon;
+                                                    cx.notify();
+                                                }))
+                                                .child(render_icon(
+                                                    host_icon_path(icon),
+                                                    15.0,
+                                                    if active {
+                                                        theme.accent
+                                                    } else {
+                                                        theme.text_secondary
+                                                    },
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .text_color(if active {
+                                                            theme.accent
+                                                        } else {
+                                                            theme.text_secondary
+                                                        })
+                                                        .child(icon.label()),
+                                                )
+                                        }),
+                                    )),
                             )
-                            .when(self.advanced_open, |adv| {
-                                adv.child(labeled_field(
-                                    "he-mac",
-                                    "MAC Address (Wake-on-LAN)",
-                                    self.mac_address.render(
-                                        "aa:bb:cc:dd:ee:ff",
-                                        self.active == Field::MacAddress,
+                            // Hostname + Port
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(10.0))
+                                    .child(labeled_field(
+                                        "he-host",
+                                        "Hostname or IP",
+                                        self.hostname.render(
+                                            "mac-mini.local or 172.16.12.154",
+                                            self.active == Field::Hostname,
+                                            theme,
+                                        ),
                                         theme,
-                                    ),
-                                    theme,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.active = Field::MacAddress;
-                                        cx.notify();
-                                    }),
-                                ))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_wrap()
-                                        .gap(px(7.0))
-                                        .child(toggle_pill(
-                                            "he-observe-pin",
-                                            if self.pinned_observe {
-                                                "Pin to Observe: On"
-                                            } else {
-                                                "Pin to Observe: Off"
-                                            },
-                                            self.pinned_observe,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active = Field::Hostname;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(
+                                        div().w(px(90.0)).child(labeled_field(
+                                            "he-port",
+                                            "Port",
+                                            self.port.render(
+                                                "5900",
+                                                self.active == Field::Port,
+                                                theme,
+                                            ),
                                             theme,
                                             cx.listener(|this, _, _, cx| {
-                                                this.pinned_observe = !this.pinned_observe;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "he-ask-perm",
-                                            if self.ask_for_permission {
-                                                "Ask for Permission: On"
-                                            } else {
-                                                "Ask for Permission: Off"
-                                            },
-                                            self.ask_for_permission,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.ask_for_permission = !this.ask_for_permission;
-                                                cx.notify();
-                                            }),
-                                        ))
-                                        .child(toggle_pill(
-                                            "he-ssh-toggle",
-                                            if self.use_ssh_tunnel {
-                                                "SSH Tunnel: On"
-                                            } else {
-                                                "SSH Tunnel: Off"
-                                            },
-                                            self.use_ssh_tunnel,
-                                            theme,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.use_ssh_tunnel = !this.use_ssh_tunnel;
+                                                this.active = Field::Port;
                                                 cx.notify();
                                             }),
                                         )),
-                                )
-                                .when(self.use_ssh_tunnel, |el| {
-                                    el.child(
+                                    ),
+                            )
+                            // Username + Password
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(10.0))
+                                    .child(labeled_field(
+                                        "he-user",
+                                        "macOS Username",
+                                        self.username.render(
+                                            "alexander",
+                                            self.active == Field::Username,
+                                            theme,
+                                        ),
+                                        theme,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active = Field::Username;
+                                            cx.notify();
+                                        }),
+                                    ))
+                                    .child(labeled_field(
+                                        "he-pass",
+                                        "Password",
+                                        self.password.render(
+                                            "Stored encrypted in vault",
+                                            self.active == Field::Password,
+                                            theme,
+                                        ),
+                                        theme,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.active = Field::Password;
+                                            cx.notify();
+                                        }),
+                                    )),
+                            )
+                            // Display Mode segmented picker
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(5.0))
+                                    .child(
                                         div()
-                                            .flex()
-                                            .gap(px(10.0))
-                                            .child(labeled_field(
-                                                "he-ssh-host",
-                                                "SSH Tunnel Host",
-                                                self.ssh_host.render(
-                                                    "bastion.example.com",
-                                                    self.active == Field::SshHost,
-                                                    theme,
-                                                ),
-                                                theme,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.active = Field::SshHost;
-                                                    cx.notify();
-                                                }),
-                                            ))
-                                            .child(labeled_field(
-                                                "he-ssh-user",
-                                                "SSH User",
-                                                self.ssh_user.render(
-                                                    "alexander",
-                                                    self.active == Field::SshUser,
-                                                    theme,
-                                                ),
-                                                theme,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.active = Field::SshUser;
-                                                    cx.notify();
-                                                }),
-                                            )),
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_secondary)
+                                            .child("Display Mode"),
                                     )
-                                })
-                                .when_some(self.rsa_host_fingerprint.clone(), |el, fp| {
-                                    let short_fp = blick_rfb::short_rsa_fingerprint(&fp);
-                                    el.child(
+                                    .child(
                                         div()
-                                            .px(px(10.0))
-                                            .py(px(8.0))
-                                            .rounded(px(9.0))
-                                            .bg(theme.surface_bg)
+                                            .w_full()
+                                            .p(px(2.0))
+                                            .rounded(px(8.0))
+                                            .bg(theme.chrome_bg)
                                             .border_1()
                                             .border_color(theme.border_subtle)
                                             .flex()
+                                            .child(mode_seg_btn(
+                                                "he-mode-default",
+                                                "Use Default",
+                                                self.display_mode.is_none(),
+                                                theme,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.display_mode = None;
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(mode_seg_btn(
+                                                "he-mode-virtual",
+                                                "Match Window",
+                                                self.display_mode
+                                                    == Some(DisplayMode::VirtualHighPerformance),
+                                                theme,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.display_mode =
+                                                        Some(DisplayMode::VirtualHighPerformance);
+                                                    cx.notify();
+                                                }),
+                                            ))
+                                            .child(mode_seg_btn(
+                                                "he-mode-physical",
+                                                "Mac's Screen",
+                                                self.display_mode == Some(DisplayMode::Physical),
+                                                theme,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.display_mode =
+                                                        Some(DisplayMode::Physical);
+                                                    cx.notify();
+                                                }),
+                                            )),
+                                    ),
+                            )
+                            // Collapsible Advanced section
+                            .child(
+                                div()
+                                    .pt(px(8.0))
+                                    .border_t_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .id("he-advanced-toggle")
+                                            .flex()
                                             .items_center()
                                             .justify_between()
-                                            .gap(px(8.0))
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.advanced_open = !this.advanced_open;
+                                                cx.notify();
+                                            }))
                                             .child(
                                                 div()
-                                                    .flex()
-                                                    .flex_col()
-                                                    .gap(px(2.0))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(10.5))
-                                                            .text_color(theme.text_muted)
-                                                            .child("Pinned RSA Host Key"),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .text_color(theme.text_primary)
-                                                            .child(SharedString::from(short_fp)),
-                                                    ),
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .child("Advanced (VPN, Wake-on-LAN, SSH Tunnel, Security)"),
                                             )
                                             .child(
                                                 div()
-                                                    .id("he-reset-rsa-pin")
-                                                    .px(px(9.0))
-                                                    .py(px(4.0))
-                                                    .rounded(px(7.0))
-                                                    .bg(theme.card_bg)
-                                                    .border_1()
-                                                    .border_color(theme.border)
                                                     .text_size(px(11.0))
-                                                    .text_color(theme.text_secondary)
-                                                    .cursor_pointer()
-                                                    .on_click(cx.listener(|this, _, _, cx| {
-                                                        this.rsa_host_fingerprint = None;
-                                                        cx.notify();
-                                                    }))
-                                                    .child("Reset Pin"),
+                                                    .text_color(theme.text_muted)
+                                                    .child(if self.advanced_open {
+                                                        "▴"
+                                                    } else {
+                                                        "▾"
+                                                    }),
                                             ),
                                     )
-                                })
-                            }),
+                                    .when(self.advanced_open, |adv| {
+                                        adv.child(
+                                            div()
+                                                .flex()
+                                                .flex_col()
+                                                .gap(px(4.0))
+                                                .child(labeled_field(
+                                                    "he-vpn",
+                                                    "Alternate / VPN Address (optional)",
+                                                    self.vpn_hostname.render(
+                                                        "e.g. Tailscale or office VPN IP",
+                                                        self.active == Field::VpnHostname,
+                                                        theme,
+                                                    ),
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.active = Field::VpnHostname;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_muted)
+                                                        .child("Fallback address used by “Connect via VPN” when away from your local network."),
+                                                ),
+                                        )
+                                        .child(labeled_field(
+                                            "he-mac",
+                                            "MAC Address (Wake-on-LAN)",
+                                            self.mac_address.render(
+                                                "aa:bb:cc:dd:ee:ff",
+                                                self.active == Field::MacAddress,
+                                                theme,
+                                            ),
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.active = Field::MacAddress;
+                                                cx.notify();
+                                            }),
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .flex_wrap()
+                                                .gap(px(7.0))
+                                                .child(toggle_pill(
+                                                    "he-observe-pin",
+                                                    if self.pinned_observe {
+                                                        "Pin to Observe: On"
+                                                    } else {
+                                                        "Pin to Observe: Off"
+                                                    },
+                                                    self.pinned_observe,
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.pinned_observe = !this.pinned_observe;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(toggle_pill(
+                                                    "he-ask-perm",
+                                                    if self.ask_for_permission {
+                                                        "Ask for Permission: On"
+                                                    } else {
+                                                        "Ask for Permission: Off"
+                                                    },
+                                                    self.ask_for_permission,
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.ask_for_permission =
+                                                            !this.ask_for_permission;
+                                                        cx.notify();
+                                                    }),
+                                                ))
+                                                .child(toggle_pill(
+                                                    "he-ssh-toggle",
+                                                    if self.use_ssh_tunnel {
+                                                        "SSH Tunnel: On"
+                                                    } else {
+                                                        "SSH Tunnel: Off"
+                                                    },
+                                                    self.use_ssh_tunnel,
+                                                    theme,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.use_ssh_tunnel = !this.use_ssh_tunnel;
+                                                        cx.notify();
+                                                    }),
+                                                )),
+                                        )
+                                        .when(self.use_ssh_tunnel, |el| {
+                                            el.child(
+                                                div()
+                                                    .flex()
+                                                    .gap(px(10.0))
+                                                    .child(labeled_field(
+                                                        "he-ssh-host",
+                                                        "SSH Tunnel Host",
+                                                        self.ssh_host.render(
+                                                            "bastion.example.com",
+                                                            self.active == Field::SshHost,
+                                                            theme,
+                                                        ),
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.active = Field::SshHost;
+                                                            cx.notify();
+                                                        }),
+                                                    ))
+                                                    .child(labeled_field(
+                                                        "he-ssh-user",
+                                                        "SSH User",
+                                                        self.ssh_user.render(
+                                                            "alexander",
+                                                            self.active == Field::SshUser,
+                                                            theme,
+                                                        ),
+                                                        theme,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.active = Field::SshUser;
+                                                            cx.notify();
+                                                        }),
+                                                    )),
+                                            )
+                                        })
+                                        .when_some(self.rsa_host_fingerprint.clone(), |el, fp| {
+                                            let short_fp = blick_rfb::short_rsa_fingerprint(&fp);
+                                            el.child(
+                                                div()
+                                                    .px(px(10.0))
+                                                    .py(px(8.0))
+                                                    .rounded(px(9.0))
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border_subtle)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(8.0))
+                                                    .child(
+                                                        div()
+                                                            .flex()
+                                                            .flex_col()
+                                                            .gap(px(2.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(10.5))
+                                                                    .text_color(theme.text_muted)
+                                                                    .child("Pinned RSA Host Key"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(11.5))
+                                                                    .text_color(theme.text_primary)
+                                                                    .child(SharedString::from(
+                                                                        short_fp,
+                                                                    )),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id("he-reset-rsa-pin")
+                                                            .px(px(9.0))
+                                                            .py(px(4.0))
+                                                            .rounded(px(7.0))
+                                                            .bg(theme.card_bg)
+                                                            .border_1()
+                                                            .border_color(theme.border)
+                                                            .text_size(px(11.0))
+                                                            .text_color(theme.text_secondary)
+                                                            .cursor_pointer()
+                                                            .on_click(cx.listener(
+                                                                |this, _, _, cx| {
+                                                                    this.rsa_host_fingerprint =
+                                                                        None;
+                                                                    cx.notify();
+                                                                },
+                                                            ))
+                                                            .child("Reset Pin"),
+                                                    ),
+                                            )
+                                        })
+                                    }),
+                            ),
                     )
                     .when_some(self.error.clone(), |el, err| {
                         el.child(
@@ -758,13 +797,16 @@ impl Render for HostEditorModal {
                                 .child(SharedString::from(err)),
                         )
                     })
-                    // Footer
+                    // Fixed Footer
                     .child(
                         div()
+                            .flex_shrink_0()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(theme.border_subtle)
                             .flex()
                             .items_center()
                             .justify_between()
-                            .pt(px(4.0))
                             .child(div().when_some(self.existing_id, |el, id| {
                                 el.child(
                                     div()

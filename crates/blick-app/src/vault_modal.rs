@@ -9,6 +9,7 @@ use gpui::{
 };
 use zeroize::Zeroizing;
 
+use crate::icons::{ICON_CHECK, render_icon};
 use crate::text_input::TextField;
 use crate::theme::Theme;
 
@@ -397,36 +398,45 @@ impl Render for VaultModal {
                     .child(
                         div()
                             .id("vault-keychain-toggle")
-                            .px(px(10.0))
-                            .py(px(7.0))
-                            .rounded(px(7.0))
-                            .bg(if self.save_to_keychain {
-                                theme.accent_soft
-                            } else {
-                                theme.input_bg
-                            })
-                            .border_1()
-                            .border_color(if self.save_to_keychain {
-                                theme.accent
-                            } else {
-                                theme.border_subtle
-                            })
-                            .text_size(px(12.0))
-                            .text_color(if self.save_to_keychain {
-                                theme.accent
-                            } else {
-                                theme.text_secondary
-                            })
+                            .py(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
                             .cursor_pointer()
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.save_to_keychain = !this.save_to_keychain;
                                 cx.notify();
                             }))
-                            .child(SharedString::from(format!(
-                                "[{}] {}",
-                                if self.save_to_keychain { "x" } else { " " },
-                                keychain_label
-                            ))),
+                            .child(
+                                div()
+                                    .w(px(16.0))
+                                    .h(px(16.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(4.5))
+                                    .bg(if self.save_to_keychain {
+                                        theme.accent
+                                    } else {
+                                        theme.input_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if self.save_to_keychain {
+                                        theme.accent
+                                    } else {
+                                        theme.border
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .when(self.save_to_keychain, |el| {
+                                        el.child(render_icon(ICON_CHECK, 11.0, theme.accent_fg))
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child(SharedString::from(keychain_label)),
+                            ),
                     )
                     .when_some(self.error.clone(), |el, err| {
                         el.child(
