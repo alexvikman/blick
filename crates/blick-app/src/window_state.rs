@@ -76,10 +76,11 @@ fn state_file_path() -> Option<PathBuf> {
 
 pub fn load_saved_placement() -> Option<SavedWindowPlacement> {
     let path = state_file_path()?;
-    let text = fs::read_to_string(&path).ok()?;
-    if text.len() > 64 * 1024 {
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
         return None;
     }
+    let text = fs::read_to_string(&path).ok()?;
     let parsed: SavedWindowPlacement = serde_json::from_str(&text).ok()?;
     parsed.is_sane().then_some(parsed)
 }
@@ -91,6 +92,11 @@ pub fn save_window_placement(placement: &SavedWindowPlacement) {
     let Some(path) = state_file_path() else {
         return;
     };
+    if let Ok(meta) = fs::symlink_metadata(&path)
+        && meta.file_type().is_symlink()
+    {
+        return;
+    }
     let Some(parent) = path.parent() else {
         return;
     };
@@ -101,19 +107,24 @@ pub fn save_window_placement(placement: &SavedWindowPlacement) {
     let Ok(json) = serde_json::to_vec_pretty(placement) else {
         return;
     };
-    let tmp = parent.join(format!(".window_state.{}.tmp", std::process::id()));
+    let tmp = parent.join(format!(".window_state.{}.tmp", uuid::Uuid::new_v4()));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
     let write_res = (|| -> std::io::Result<()> {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .open(&tmp)?;
+        let mut f = opts.open(&tmp)?;
         f.write_all(&json)?;
         f.sync_all()?;
         Ok(())
     })();
     if write_res.is_ok() {
-        let _ = fs::rename(&tmp, &path);
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&tmp);
+        }
     } else {
         let _ = fs::remove_file(&tmp);
     }

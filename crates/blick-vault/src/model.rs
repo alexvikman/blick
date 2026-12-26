@@ -438,9 +438,9 @@ impl LocalAppConfig {
     }
 
     pub fn load() -> Self {
-        let mut cfg: Self = fs::read_to_string(Self::config_path())
+        let mut cfg: Self = read_bounded_regular_file(&Self::config_path(), 256 * 1024)
             .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
+            .and_then(|raw| serde_json::from_slice(&raw).ok())
             .unwrap_or_default();
 
         // Layer per-OS settings file from the sync vault directory if present.
@@ -448,8 +448,8 @@ impl LocalAppConfig {
             .vault_dir
             .join("os")
             .join(format!("{}.json", current_os_id()));
-        if let Ok(raw) = fs::read_to_string(&os_path)
-            && let Ok(os_cfg) = serde_json::from_str::<OsSettings>(&raw)
+        if let Ok(raw) = read_bounded_regular_file(&os_path, 64 * 1024)
+            && let Ok(os_cfg) = serde_json::from_slice::<OsSettings>(&raw)
         {
             if let Some(wm) = os_cfg.windows_modifier_map {
                 cfg.windows_modifier_map = wm;
@@ -466,7 +466,7 @@ impl LocalAppConfig {
 
     pub fn save(&self) -> Result<(), std::io::Error> {
         let dir = Self::config_dir();
-        fs::create_dir_all(&dir)?;
+        ensure_private_dir(&dir)?;
         let raw = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         write_atomic(&Self::config_path(), raw.as_bytes())?;
@@ -474,7 +474,7 @@ impl LocalAppConfig {
         // Also mirror per-OS settings cleanly inside `<vault_dir>/os/<os>.json` when vault dir exists.
         if self.vault_dir.exists() {
             let os_dir = self.vault_dir.join("os");
-            if fs::create_dir_all(&os_dir).is_ok() {
+            if ensure_private_dir(&os_dir).is_ok() {
                 let os_cfg = OsSettings {
                     windows_modifier_map: Some(self.windows_modifier_map),
                     default_scaling: Some(self.default_scaling),
@@ -517,12 +517,79 @@ impl LocalAppConfig {
     }
 }
 
+pub(crate) fn ensure_private_dir(dir: &Path) -> Result<(), std::io::Error> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("refusing to use symlinked or non-directory path: {}", dir.display()),
+            ));
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+pub(crate) fn read_bounded_regular_file(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<Vec<u8>, std::io::Error> {
+    let meta = fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to read symlink or non-regular file: {}", path.display()),
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("file exceeds maximum allowed size ({max_bytes} bytes)"),
+        ));
+    }
+    fs::read(path)
+}
+
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), std::io::Error> {
+    use std::io::Write;
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("refusing to overwrite symlink: {}", path.display()),
+        ));
+    }
     if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
+        ensure_private_dir(parent)?;
     }
     let tmp = path.with_extension(format!("tmp.{}", Uuid::new_v4()));
-    fs::write(&tmp, bytes)?;
-    fs::rename(&tmp, path)?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = opts.open(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp, path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
     Ok(())
 }

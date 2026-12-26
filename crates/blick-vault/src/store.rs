@@ -9,12 +9,18 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 use tracing::warn;
 use uuid::Uuid;
+use zeroize::Zeroize;
 
 use crate::VaultError;
 use crate::crypto::{VaultKey, VaultMetadata, decrypt_bytes, encrypt_bytes};
-use crate::model::{HostGroup, MacHost, VaultSnapshot, now_millis, write_atomic};
+use crate::model::{
+    HostGroup, MacHost, VaultSnapshot, ensure_private_dir, now_millis, read_bounded_regular_file,
+    write_atomic,
+};
 
 const META_FILE: &str = "vault.meta.json";
+const MAX_META_BYTES: u64 = 64 * 1024;
+const MAX_OBJECT_BYTES: u64 = 1024 * 1024;
 
 /// Encrypted, sync-safe file-per-object vault store.
 ///
@@ -61,9 +67,10 @@ impl VaultStore {
         if passphrase.len() < 4 {
             return Err(VaultError::InvalidPassphrase);
         }
-        fs::create_dir_all(self.root.join("hosts"))?;
-        fs::create_dir_all(self.root.join("groups"))?;
-        fs::create_dir_all(self.root.join("os"))?;
+        ensure_private_dir(&self.root)?;
+        ensure_private_dir(&self.root.join("hosts"))?;
+        ensure_private_dir(&self.root.join("groups"))?;
+        ensure_private_dir(&self.root.join("os"))?;
 
         let (meta, key) = VaultMetadata::initialize(passphrase)?;
         let raw_meta = serde_json::to_string_pretty(&meta)
@@ -181,8 +188,8 @@ impl VaultStore {
     }
 
     fn read_meta(&self) -> Result<VaultMetadata, VaultError> {
-        let raw = fs::read_to_string(self.meta_path())?;
-        serde_json::from_str(&raw).map_err(|e| VaultError::Corrupt(e.to_string()))
+        let bytes = read_bounded_regular_file(&self.meta_path(), MAX_META_BYTES)?;
+        serde_json::from_slice(&bytes).map_err(|e| VaultError::Corrupt(e.to_string()))
     }
 }
 
@@ -197,10 +204,12 @@ fn write_encrypted_object<T: Serialize>(
     obj: &T,
     key: &VaultKey,
 ) -> Result<(), VaultError> {
-    fs::create_dir_all(dir)?;
-    let plain = serde_json::to_vec(obj).map_err(|e| VaultError::Corrupt(e.to_string()))?;
+    ensure_private_dir(dir)?;
+    let mut plain = serde_json::to_vec(obj).map_err(|e| VaultError::Corrupt(e.to_string()))?;
     let aad = object_aad(kind, id);
-    let envelope = encrypt_bytes(key, &aad, &plain)?;
+    let envelope = encrypt_bytes(key, &aad, &plain);
+    plain.zeroize();
+    let envelope = envelope?;
     let path = dir.join(format!("{id}.blick"));
     write_atomic(&path, &envelope)?;
     Ok(())
@@ -211,8 +220,9 @@ fn read_encrypted_dir<T: DeserializeOwned>(
     kind: &str,
     key: &VaultKey,
 ) -> Result<Vec<(Uuid, T)>, VaultError> {
-    if !dir.is_dir() {
-        return Ok(Vec::new());
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        _ => return Ok(Vec::new()),
     }
     let mut out = Vec::new();
     for entry in fs::read_dir(dir)? {
@@ -227,18 +237,24 @@ fn read_encrypted_dir<T: DeserializeOwned>(
         let Ok(id) = Uuid::parse_str(stem) else {
             continue;
         };
-        let envelope = match fs::read(&path) {
+        let envelope = match read_bounded_regular_file(&path, MAX_OBJECT_BYTES) {
             Ok(b) => b,
             Err(err) => {
-                warn!(?path, %err, "Skipping unreadable vault file");
+                warn!(?path, %err, "Skipping unreadable or symlinked vault file");
                 continue;
             }
         };
         let aad = object_aad(kind, id);
-        match decrypt_bytes(key, &aad, &envelope)
-            .and_then(|plain| serde_json::from_slice::<T>(&plain).map_err(|e| VaultError::Corrupt(e.to_string())))
-        {
-            Ok(obj) => out.push((id, obj)),
+        match decrypt_bytes(key, &aad, &envelope) {
+            Ok(mut plain) => {
+                let parsed = serde_json::from_slice::<T>(&plain)
+                    .map_err(|e| VaultError::Corrupt(e.to_string()));
+                plain.zeroize();
+                match parsed {
+                    Ok(obj) => out.push((id, obj)),
+                    Err(err) => warn!(?path, %err, "Skipping corrupt vault object JSON"),
+                }
+            }
             Err(err) => {
                 warn!(?path, %err, "Skipping corrupt or tampered vault object");
             }
