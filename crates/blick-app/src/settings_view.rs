@@ -11,8 +11,8 @@ use gpui::{
 use crate::text_input::TextField;
 use crate::theme::Theme;
 use crate::updater::{
-    UpdateChannel, UpdateState, can_self_install, current_version_label, install_mode_label,
-    open_release_url,
+    UpdateChannel, UpdateState, can_self_install_release, current_version_label,
+    install_mode_label, open_release_url,
 };
 
 /// Events emitted from [`SettingsView`] to the owning [`Workspace`].
@@ -130,7 +130,6 @@ impl SettingsView {
         let theme = &self.theme;
         let selected_channel = UpdateChannel::from_name(&self.config.update_channel);
         let version_label = current_version_label();
-        let self_install = can_self_install();
 
         let status_row = match &self.update_state {
             UpdateState::Idle => div()
@@ -203,6 +202,7 @@ impl SettingsView {
                 let rel_ver = release.display_version();
                 let rel_tag = release.tag_name.clone();
                 let rel_url = release.html_url.clone();
+                let self_install = can_self_install_release(release);
                 div()
                     .flex()
                     .items_center()
@@ -226,7 +226,7 @@ impl SettingsView {
                                     .text_size(px(11.0))
                                     .text_color(theme.text_muted)
                                     .child(SharedString::from(format!(
-                                        "Tag {rel_tag} · SHA-256 verified"
+                                        "Tag {rel_tag} · Ed25519 + SHA-256 verified"
                                     ))),
                             ),
                     )
@@ -433,7 +433,7 @@ impl SettingsView {
                         div()
                             .text_size(px(11.0))
                             .text_color(theme.text_muted)
-                            .child(install_mode_label()),
+                            .child(install_mode_label(selected_channel)),
                     ),
             )
             .child(

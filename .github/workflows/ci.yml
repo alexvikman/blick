@@ -210,6 +210,32 @@ jobs:
               "Blick-nightly-${short}-windows-x86_64.zip"
           } > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt with Ed25519 nightly key
+        env:
+          SIGNING_KEY: ${{ secrets.BLICK_NIGHTLY_SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::BLICK_NIGHTLY_SIGNING_KEY secret is required to publish a signed nightly release"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/nightly-key"
+          trap 'rm -f "$key" "$RUNNER_TEMP/allowed_signers"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          rm -f artifacts/SHA256SUMS.sig
+          ssh-keygen -Y sign -f "$key" -n blick-nightly artifacts/SHA256SUMS.txt
+          mv artifacts/SHA256SUMS.txt.sig artifacts/SHA256SUMS.sig
+          awk '/^pub const NIGHTLY_KEYS/,/\];/' crates/blick-app/src/updater.rs \
+            | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
+            | awk '{ print "blick-nightly namespaces=\"blick-nightly\" " $1 " " $2 }' \
+            > "$RUNNER_TEMP/allowed_signers"
+          test -s "$RUNNER_TEMP/allowed_signers"
+          if [ "$(wc -l < "$RUNNER_TEMP/allowed_signers")" -ne 1 ]; then
+            echo "::error::Expected exactly 1 trusted NIGHTLY_KEYS entry in allowed_signers"
+            exit 1
+          fi
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I blick-nightly \
+            -n blick-nightly -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -244,13 +270,19 @@ jobs:
           gh attestation verify Blick-nightly-${short}-macos-arm64.dmg -R ${GITHUB_REPOSITORY}
           \`\`\`
           NOTES
+          assets=(
+            "artifacts/Blick-nightly-${short}-macos-arm64.dmg"
+            "artifacts/Blick-nightly-${short}-macos-arm64.app.zip"
+            "artifacts/Blick-nightly-${short}-windows-x86_64.msi"
+            "artifacts/Blick-nightly-${short}-windows-x86_64.zip"
+            "artifacts/SHA256SUMS.txt"
+          )
+          if [ -f artifacts/SHA256SUMS.sig ]; then
+            assets+=(artifacts/SHA256SUMS.sig)
+          fi
           gh release create "$tag" \
             --repo "$GH_REPO" \
-            "artifacts/Blick-nightly-${short}-macos-arm64.dmg" \
-            "artifacts/Blick-nightly-${short}-macos-arm64.app.zip" \
-            "artifacts/Blick-nightly-${short}-windows-x86_64.msi" \
-            "artifacts/Blick-nightly-${short}-windows-x86_64.zip" \
-            artifacts/SHA256SUMS.txt \
+            "${assets[@]}" \
             --target "$SHA" \
             --prerelease \
             --title "Nightly ${build_date} (${short})" \

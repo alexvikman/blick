@@ -585,6 +585,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "ssh-key",
  "tokio",
  "tracing",
  "tracing-subscriber",

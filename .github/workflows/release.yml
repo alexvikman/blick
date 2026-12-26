@@ -106,6 +106,43 @@ jobs:
         run: |
           sha256sum Blick-* > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Sign SHA256SUMS.txt with Ed25519 release key
+        env:
+          SIGNING_KEY: ${{ secrets.BLICK_RELEASE_SIGNING_KEY }}
+          SIGNING_PASSPHRASE: ${{ secrets.BLICK_RELEASE_SIGNING_PASSPHRASE }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "::error::BLICK_RELEASE_SIGNING_KEY secret is required to publish a signed release"
+            exit 1
+          fi
+          umask 077
+          key="$RUNNER_TEMP/release-key"
+          trap 'if [ -n "${SSH_AGENT_PID:-}" ]; then ssh-agent -k >/dev/null 2>&1 || true; fi; rm -f "$key" "$key.pub" "$RUNNER_TEMP/askpass" "$RUNNER_TEMP/allowed_signers"' EXIT
+          printf '%s\n' "$SIGNING_KEY" > "$key"
+          rm -f artifacts/SHA256SUMS.sig
+          if [ -n "$SIGNING_PASSPHRASE" ]; then
+            printf '#!/bin/sh\nprintf "%%s\\n" "$SIGNING_PASSPHRASE"\n' > "$RUNNER_TEMP/askpass"
+            chmod 700 "$RUNNER_TEMP/askpass"
+            eval "$(ssh-agent -s)" >/dev/null
+            SSH_ASKPASS="$RUNNER_TEMP/askpass" SSH_ASKPASS_REQUIRE=force ssh-add "$key" </dev/null
+            ssh-add -L > "$key.pub"
+            ssh-keygen -Y sign -f "$key.pub" -n blick-release artifacts/SHA256SUMS.txt
+            ssh-agent -k >/dev/null
+          else
+            ssh-keygen -Y sign -f "$key" -n blick-release artifacts/SHA256SUMS.txt
+          fi
+          mv artifacts/SHA256SUMS.txt.sig artifacts/SHA256SUMS.sig
+          awk '/^pub const RELEASE_KEYS/,/\];/' crates/blick-app/src/updater.rs \
+            | grep -o '"ssh-ed25519 [^"]*"' | tr -d '"' \
+            | awk '{ print "blick-release namespaces=\"blick-release\" " $1 " " $2 }' \
+            > "$RUNNER_TEMP/allowed_signers"
+          test -s "$RUNNER_TEMP/allowed_signers"
+          if [ "$(wc -l < "$RUNNER_TEMP/allowed_signers")" -ne 1 ]; then
+            echo "::error::Expected exactly 1 trusted RELEASE_KEYS entry in allowed_signers"
+            exit 1
+          fi
+          ssh-keygen -Y verify -f "$RUNNER_TEMP/allowed_signers" -I blick-release \
+            -n blick-release -s artifacts/SHA256SUMS.sig < artifacts/SHA256SUMS.txt
       - name: Attest build provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
@@ -124,6 +161,9 @@ jobs:
             "artifacts/Blick-${VERSION}-windows-x86_64.zip"
             "artifacts/SHA256SUMS.txt"
           )
+          if [ -f artifacts/SHA256SUMS.sig ]; then
+            assets+=("artifacts/SHA256SUMS.sig")
+          fi
           if [ -f "docs/releases/${GITHUB_REF_NAME}.md" ]; then
             gh release create "${GITHUB_REF_NAME}" \
               --repo "$GH_REPO" \

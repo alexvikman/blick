@@ -34,7 +34,7 @@ use crate::screen_view::{ConnectionState, ScreenView, ScreenViewEvent};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::theme::Theme;
 use crate::updater::{
-    self, InstallTarget, UpdateChannel, UpdateState, can_self_install, open_release_url,
+    self, InstallTarget, UpdateChannel, UpdateState, can_self_install_release, open_release_url,
     relaunch_installed_app,
 };
 use crate::url_handler::BlickUrlAction;
@@ -1184,7 +1184,7 @@ impl Workspace {
         let update_pill = match &self.update_state {
             UpdateState::Available { release, .. } => {
                 let label = format!("↑ Update {}", release.display_version());
-                let self_install = can_self_install();
+                let self_install = can_self_install_release(release);
                 Some(
                     div()
                         .id("titlebar-update-btn")
