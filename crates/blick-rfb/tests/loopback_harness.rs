@@ -54,6 +54,7 @@ fn build_extended_server_init(name: &str) -> Vec<u8> {
     set_cap_bit(&mut caps, cli_msg::INPUT_EVENT_2);
     set_cap_bit(&mut caps, cli_msg::SET_DISPLAY);
     set_cap_bit(&mut caps, cli_msg::SET_DISPLAY_CONFIGURATION);
+    set_cap_bit(&mut caps, cli_msg::FILE_COPY);
 
     let mut out = Vec::with_capacity(22 + name.len());
     out.extend_from_slice(&0u16.to_be_bytes());
@@ -280,6 +281,13 @@ async fn read_one_client_msg(
         cli_msg::SET_DISPLAY_CONFIGURATION | MSG_MEDIA_STREAM_CONFIG => {
             let _pad = reader.read_u8().await.unwrap();
             let len = reader.read_u16().await.unwrap() as usize;
+            let mut b = vec![0u8; len];
+            reader.read_exact(&mut b).await.unwrap();
+            (kind, b)
+        }
+        cli_msg::FILE_COPY => {
+            let _pad = reader.read_u8().await.unwrap();
+            let len = reader.read_u32().await.unwrap() as usize;
             let mut b = vec![0u8; len];
             reader.read_exact(&mut b).await.unwrap();
             (kind, b)
@@ -684,4 +692,186 @@ async fn loopback_889_two_way_png_clipboard_roundtrip() {
     assert!(got_remote_png, "client must emit RfbEvent::ClipboardImagePng");
     server.await.unwrap();
     session.disconnect();
+}
+
+#[tokio::test]
+async fn loopback_889_two_way_file_copy_upload_and_download() {
+    use blick_rfb::file_copy::{
+        self, FileTransferDirection, ServerFileCopyMsg, build_end_session, build_file_data,
+        build_item_info, build_new_item, item_type, parse_server_file_copy,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "blick-loopback-fc-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let src_file = tmp_dir.join("hello.txt");
+    let expected_bytes = b"Hello from Blick native RFB 003.889 File Copy over port 5900!\n";
+    std::fs::write(&src_file, expected_bytes).unwrap();
+    let dl_dir = tmp_dir.join("downloads");
+    std::fs::create_dir_all(&dl_dir).unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let (mut reader, mut writer) = perform_server_handshake(stream, "alex", "secret123").await;
+
+        // Drain initial setup (SetPixelFormat, SetEncodings, AutoFBUpdate, FBUReq).
+        for _ in 0..4 {
+            let _ = read_one_client_msg(&mut reader).await;
+        }
+
+        // 1. Expect upload sequence: StartFileReceive -> ItemInfo -> NewItem -> FileData -> EndSession.
+        let mut uploaded_bytes = Vec::new();
+        let mut upload_sid = 0u32;
+        let mut uploaded_name = String::new();
+        let mut saw_start_rx = false;
+        let mut saw_end_session = false;
+        for _ in 0..16 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind != cli_msg::FILE_COPY {
+                continue;
+            }
+            let sub_cmd = u16::from_be_bytes([body[2], body[3]]);
+            let sid = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+            if sub_cmd == file_copy::cmd::START_FILE_RECEIVE {
+                upload_sid = sid;
+                saw_start_rx = true;
+            } else {
+                match parse_server_file_copy(&body).unwrap() {
+                    ServerFileCopyMsg::NewItem { name, .. } => uploaded_name = name,
+                    ServerFileCopyMsg::FileData { data, .. } => uploaded_bytes.extend_from_slice(&data),
+                    ServerFileCopyMsg::EndSession { .. } => {
+                        saw_end_session = true;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_start_rx && saw_end_session);
+        assert_eq!(uploaded_name, "hello.txt");
+        assert_eq!(uploaded_bytes, expected_bytes);
+
+        // Reply with EndStatus (cmd = 200, error_code = 0, final_name = "hello.txt").
+        let name_b = b"hello.txt";
+        let mut status = Vec::new();
+        status.push(file_copy::MSG_FILE_COPY);
+        status.push(0);
+        status.extend_from_slice(&((13 + name_b.len()) as u32).to_be_bytes());
+        status.extend_from_slice(&1u16.to_be_bytes());
+        status.extend_from_slice(&file_copy::cmd::END_STATUS.to_be_bytes());
+        status.extend_from_slice(&upload_sid.to_be_bytes());
+        status.extend_from_slice(&0i16.to_be_bytes());
+        status.extend_from_slice(&(name_b.len() as u16).to_be_bytes());
+        status.extend_from_slice(name_b);
+        status.push(0);
+        writer.write_all(&status).await.unwrap();
+        writer.flush().await.unwrap();
+
+        // 2. Expect StartFileSend (download request) and stream file back to client!
+        let mut dl_sid = 0u32;
+        for _ in 0..8 {
+            let (kind, body) = read_one_client_msg(&mut reader).await;
+            if kind == cli_msg::FILE_COPY
+                && u16::from_be_bytes([body[2], body[3]]) == file_copy::cmd::START_FILE_SEND
+            {
+                dl_sid = u32::from_be_bytes([body[4], body[5], body[6], body[7]]);
+                break;
+            }
+        }
+        assert_ne!(dl_sid, 0, "server must receive StartFileSend");
+
+        writer
+            .write_all(&build_item_info(
+                dl_sid,
+                true,
+                expected_bytes.len() as u64,
+                1,
+                0,
+            ))
+            .await
+            .unwrap();
+        writer
+            .write_all(
+                &build_new_item(
+                    dl_sid,
+                    item_type::FILE,
+                    0,
+                    "downloaded.txt",
+                    expected_bytes.len() as u64,
+                    0o644,
+                )
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        writer
+            .write_all(&build_file_data(dl_sid, expected_bytes).unwrap())
+            .await
+            .unwrap();
+        writer
+            .write_all(&build_end_session(dl_sid, 0))
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+    });
+
+    let cfg = ConnectionConfig::new(
+        "127.0.0.1",
+        port,
+        Some("alex".to_string()),
+        Some("secret123".to_string()),
+    );
+    let (session, mut rx) = RfbSession::connect(cfg);
+
+    let mut upload_done = false;
+    let mut download_done = false;
+    let mut upload_id = 0u32;
+    let mut download_id = 0u32;
+
+    let deadline = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < deadline && !(upload_done && download_done) {
+        if let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
+            match ev {
+                RfbEvent::Connected {
+                    supports_file_copy, ..
+                } => {
+                    assert!(supports_file_copy);
+                    upload_id = session.upload_path(src_file.clone(), "~/Desktop");
+                }
+                RfbEvent::FileTransferCompleted {
+                    transfer_id,
+                    direction,
+                    final_name,
+                    local_path,
+                    error,
+                } => {
+                    assert_eq!(error, None, "unexpected transfer error");
+                    if direction == FileTransferDirection::Upload {
+                        assert_eq!(transfer_id, upload_id);
+                        assert_eq!(final_name, "hello.txt");
+                        upload_done = true;
+                        download_id = session.download_path("~/Desktop/hello.txt", dl_dir.clone());
+                    } else {
+                        assert_eq!(transfer_id, download_id);
+                        assert_eq!(final_name, "downloaded.txt");
+                        let saved = local_path.expect("download must return saved path");
+                        assert_eq!(std::fs::read(&saved).unwrap(), expected_bytes);
+                        download_done = true;
+                    }
+                }
+                RfbEvent::Error(e) => panic!("unexpected error: {e}"),
+                _ => {}
+            }
+        }
+    }
+    assert!(upload_done && download_done);
+    server.await.unwrap();
+    session.disconnect();
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

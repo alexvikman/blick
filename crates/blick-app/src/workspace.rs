@@ -291,12 +291,14 @@ impl Workspace {
     fn open_file_transfer(
         &mut self,
         host_label: String,
+        screen_view: Entity<ScreenView>,
         ssh: SshConnectConfig,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let modal =
-            cx.new(|cx| FileTransferModal::new(host_label, ssh, self.theme.clone(), window, cx));
+        let modal = cx.new(|cx| {
+            FileTransferModal::new(host_label, screen_view, ssh, self.theme.clone(), window, cx)
+        });
         let sub = cx.subscribe_in(
             &modal,
             window,
@@ -1070,7 +1072,7 @@ impl Workspace {
         let sub = cx.subscribe_in(
             &view,
             window,
-            move |this, _view, event: &ScreenViewEvent, window, cx| match event {
+            move |this, view, event: &ScreenViewEvent, window, cx| match event {
                 ScreenViewEvent::TitleChanged(new_title) => {
                     if let Some(tab) = this.tabs.iter_mut().find(|t| t.id == id) {
                         tab.title = new_title.clone();
@@ -1081,7 +1083,13 @@ impl Workspace {
                     cx.notify();
                 }
                 ScreenViewEvent::OpenFileTransfer { host_label, ssh } => {
-                    this.open_file_transfer(host_label.clone(), ssh.clone(), window, cx);
+                    this.open_file_transfer(
+                        host_label.clone(),
+                        view.clone(),
+                        ssh.clone(),
+                        window,
+                        cx,
+                    );
                 }
                 ScreenViewEvent::PopOutRequested => {
                     this.pop_out_tab(id, window, cx);

@@ -8,6 +8,8 @@
 //! - 16-bit RGB565 pixel format fallback on plain `RFB 003.008` links (`VpnBalanced` / `LowBandwidth`)
 //! - Split reader/writer Tokio tasks with pointer-move coalescing so input never stalls behind frames
 
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -30,6 +32,10 @@ use crate::apple_proto::{
 };
 use crate::auth::{compute_ard_auth, compute_vnc_des_response};
 use crate::decoder::{DecoderState, PixelFormatMode, RectHeader, RectOutcome, enc};
+use crate::file_copy::{
+    self, DownloadReceiver, FileTransferDirection, MAX_FILE_COPY_PAYLOAD, ServerFileCopyMsg,
+    UPLOAD_CHUNK_SIZE,
+};
 use crate::framebuffer::Framebuffer;
 use crate::profiler::SessionProfiler;
 use crate::record::{SessionReader, SessionWriter, unwrap_rekey};
@@ -65,6 +71,7 @@ enum WireOut {
     AppleAutoPasteboard(bool),
     ApplePasteboardFetch(u32),
     AppleMediaConfig(Vec<u8>),
+    AppleFileCopy(Vec<u8>),
     SendEncodings {
         quality: QualityProfile,
         high_performance: bool,
@@ -273,6 +280,7 @@ async fn run_session_inner(
     let mut apple_supports_scroll = false;
     let mut apple_supports_display = false;
     let mut supports_virtual_display = false;
+    let mut supports_file_copy = false;
     let mut encrypted = false;
 
     let desktop_name = if apple_889 {
@@ -280,6 +288,7 @@ async fn run_session_inner(
         apple_supports_scroll = ext.supports_client_msg(cli_msg::INPUT_EVENT_2);
         apple_supports_display = ext.supports_client_msg(cli_msg::SET_DISPLAY);
         supports_virtual_display = ext.supports_client_msg(cli_msg::SET_DISPLAY_CONFIGURATION);
+        supports_file_copy = ext.supports_client_msg(cli_msg::FILE_COPY);
         let supports_enc = ext.supports_client_msg(cli_msg::SET_ENCRYPTION);
         debug!(
             name = %ext.desktop_name,
@@ -288,6 +297,7 @@ async fn run_session_inner(
             apple_supports_scroll,
             apple_supports_display,
             supports_virtual_display,
+            supports_file_copy,
             "Parsed Apple RFB 003.889 extended ServerInit"
         );
 
@@ -425,6 +435,7 @@ async fn run_session_inner(
         apple_889,
         encrypted,
         supports_virtual_display,
+        supports_file_copy,
     });
 
     // 5. Split concurrent writer task + dedicated reader loop
@@ -525,6 +536,7 @@ async fn run_session_inner(
                             .await
                     }
                     WireOut::AppleMediaConfig(msg) => writer.write_all(&msg).await,
+                    WireOut::AppleFileCopy(msg) => writer.write_all(&msg).await,
                     WireOut::SendEncodings {
                         quality,
                         high_performance,
@@ -692,7 +704,10 @@ async fn run_session_inner(
                             }
                         }
                         RfbCommand::ResizeVirtualDisplay { .. }
-                        | RfbCommand::SetHighPerformance(_) => Ok(()),
+                        | RfbCommand::SetHighPerformance(_)
+                        | RfbCommand::UploadPath { .. }
+                        | RfbCommand::DownloadPath { .. }
+                        | RfbCommand::CancelFileTransfer(_) => Ok(()),
                         RfbCommand::Disconnect => {
                             disconnect = true;
                             Ok(())
@@ -728,6 +743,9 @@ async fn run_session_inner(
     let mut vd_queued_mode: Option<VirtualDisplayMode> = None;
     let mut pasteboard_req_seq = 0u32;
     let mut reader_quality = config.quality;
+    let mut upload_cancels: HashMap<u32, Arc<AtomicBool>> = HashMap::new();
+    let mut upload_meta: HashMap<u32, (String, u64)> = HashMap::new();
+    let mut active_downloads: HashMap<u32, (DownloadReceiver, Instant)> = HashMap::new();
 
     let mut frames_in_window = 0u32;
     let mut rects_in_window = 0u32;
@@ -853,6 +871,124 @@ async fn run_session_inner(
                         reader_quality = q;
                         if wire_tx_ui.send(WireOut::Command(RfbCommand::SetQuality(q))).is_err() {
                             break Ok(());
+                        }
+                    }
+                    Some(RfbCommand::UploadPath {
+                        transfer_id,
+                        local_path,
+                        remote_dest_dir,
+                    }) => {
+                        let display_name = local_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("file")
+                            .to_string();
+                        if !apple_889 || !supports_file_copy {
+                            let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                final_name: display_name,
+                                local_path: None,
+                                error: Some(
+                                    "Remote host does not advertise RFB 003.889 File Copy".to_string(),
+                                ),
+                            });
+                        } else if observe_flag.load(Ordering::Relaxed) {
+                            let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                transfer_id,
+                                direction: FileTransferDirection::Upload,
+                                final_name: display_name,
+                                local_path: None,
+                                error: Some(
+                                    "Cannot upload files while in Observe-only mode".to_string(),
+                                ),
+                            });
+                        } else {
+                            let cancel = Arc::new(AtomicBool::new(false));
+                            upload_cancels.insert(transfer_id, Arc::clone(&cancel));
+                            upload_meta.insert(transfer_id, (display_name.clone(), 0));
+                            let wtx = wire_tx_ui.clone();
+                            let etx = event_tx.clone();
+                            tokio::spawn(async move {
+                                run_rfb_upload_task(
+                                    transfer_id,
+                                    local_path,
+                                    remote_dest_dir,
+                                    display_name,
+                                    cancel,
+                                    wtx,
+                                    etx,
+                                )
+                                .await;
+                            });
+                        }
+                    }
+                    Some(RfbCommand::DownloadPath {
+                        transfer_id,
+                        remote_path,
+                        local_dest_dir,
+                    }) => {
+                        let fallback_name = remote_path
+                            .trim_end_matches('/')
+                            .rsplit('/')
+                            .next()
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("download")
+                            .to_string();
+                        if !apple_889 || !supports_file_copy {
+                            let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                transfer_id,
+                                direction: FileTransferDirection::Download,
+                                final_name: fallback_name,
+                                local_path: None,
+                                error: Some(
+                                    "Remote host does not advertise RFB 003.889 File Copy".to_string(),
+                                ),
+                            });
+                        } else {
+                            match file_copy::build_start_send(transfer_id, &remote_path) {
+                                Ok(msg) => {
+                                    active_downloads.insert(
+                                        transfer_id,
+                                        (
+                                            DownloadReceiver::new(
+                                                transfer_id,
+                                                local_dest_dir,
+                                                fallback_name,
+                                            ),
+                                            Instant::now(),
+                                        ),
+                                    );
+                                    let _ = wire_tx_ui.send(WireOut::AppleFileCopy(msg));
+                                }
+                                Err(err) => {
+                                    let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                        transfer_id,
+                                        direction: FileTransferDirection::Download,
+                                        final_name: fallback_name,
+                                        local_path: None,
+                                        error: Some(err.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Some(RfbCommand::CancelFileTransfer(transfer_id)) => {
+                        if let Some(cancel) = upload_cancels.remove(&transfer_id) {
+                            cancel.store(true, Ordering::Relaxed);
+                            upload_meta.remove(&transfer_id);
+                        }
+                        if let Some((rx, _)) = active_downloads.remove(&transfer_id) {
+                            let _ = wire_tx_ui.send(WireOut::AppleFileCopy(
+                                file_copy::build_control(transfer_id, file_copy::cmd::STOP),
+                            ));
+                            let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                transfer_id,
+                                direction: FileTransferDirection::Download,
+                                final_name: rx.root_name,
+                                local_path: None,
+                                error: Some("Transfer cancelled".to_string()),
+                            });
                         }
                     }
                     Some(cmd) => {
@@ -1301,6 +1437,272 @@ async fn run_session_inner(
                             break Err(RfbError::Protocol("Apple drag payload too large".to_string()));
                         }
                         skip_exact(&mut reader, rest).await?;
+                    }
+                    // Apple FileCopy (0x22): 5-byte [pad, messageSize: u32 BE] + payload
+                    srv_msg::FILE_COPY => {
+                        let _pad = reader.read_u8().await?;
+                        let msg_size = reader.read_u32().await? as usize;
+                        if msg_size > 4 * 1024 * 1024 {
+                            break Err(RfbError::Protocol(format!(
+                                "Apple FileCopy message too large ({msg_size} bytes)"
+                            )));
+                        }
+                        let mut payload = vec![0u8; msg_size];
+                        reader.read_exact(&mut payload).await?;
+                        if msg_size <= MAX_FILE_COPY_PAYLOAD + 4096
+                            && let Ok(fc_msg) = file_copy::parse_server_file_copy(&payload)
+                        {
+                            match fc_msg {
+                                ServerFileCopyMsg::Progress {
+                                    session_id,
+                                    percent,
+                                } => {
+                                    let (name, total) = upload_meta
+                                        .get(&session_id)
+                                        .cloned()
+                                        .unwrap_or_else(|| ("file".to_string(), 0));
+                                    let pct = if percent <= 1.0 && percent > 0.0 {
+                                        percent * 100.0
+                                    } else {
+                                        percent.clamp(0.0, 100.0)
+                                    };
+                                    let _ = event_tx.send(RfbEvent::FileTransferProgress {
+                                        transfer_id: session_id,
+                                        direction: FileTransferDirection::Upload,
+                                        name,
+                                        bytes_done: ((pct / 100.0) * total as f64) as u64,
+                                        total_bytes: total,
+                                        percent: pct,
+                                    });
+                                }
+                                ServerFileCopyMsg::EndStatus {
+                                    session_id,
+                                    error_code,
+                                    final_name,
+                                } => {
+                                    upload_cancels.remove(&session_id);
+                                    let fallback = upload_meta
+                                        .remove(&session_id)
+                                        .map(|(n, _)| n)
+                                        .unwrap_or_default();
+                                    let name = if final_name.is_empty() {
+                                        fallback
+                                    } else {
+                                        final_name
+                                    };
+                                    let error = if error_code == 0 {
+                                        None
+                                    } else {
+                                        Some(format!("Remote Mac file copy error {error_code}"))
+                                    };
+                                    let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                        transfer_id: session_id,
+                                        direction: FileTransferDirection::Upload,
+                                        final_name: name,
+                                        local_path: None,
+                                        error,
+                                    });
+                                }
+                                ServerFileCopyMsg::ItemInfo {
+                                    session_id,
+                                    total_bytes,
+                                    ..
+                                } => {
+                                    if let Some((rx, last_emit)) =
+                                        active_downloads.get_mut(&session_id)
+                                    {
+                                        rx.on_item_info(total_bytes);
+                                        *last_emit = Instant::now();
+                                        let _ = event_tx.send(RfbEvent::FileTransferProgress {
+                                            transfer_id: session_id,
+                                            direction: FileTransferDirection::Download,
+                                            name: rx.root_name.clone(),
+                                            bytes_done: 0,
+                                            total_bytes,
+                                            percent: 0.0,
+                                        });
+                                    }
+                                }
+                                ServerFileCopyMsg::NewItem {
+                                    session_id,
+                                    item_type,
+                                    level,
+                                    name,
+                                    data_size,
+                                    rsrc_size,
+                                    posix_mode,
+                                } => {
+                                    let mut failed: Option<String> = None;
+                                    if let Some((rx, _)) = active_downloads.get_mut(&session_id)
+                                        && let Err(err) = rx.on_new_item(
+                                            item_type, level, &name, data_size, rsrc_size,
+                                            posix_mode,
+                                        )
+                                    {
+                                        failed = Some(err.to_string());
+                                    }
+                                    if let Some(err) = failed
+                                        && let Some((rx, _)) = active_downloads.remove(&session_id)
+                                    {
+                                        let _ = wire_tx.send(WireOut::AppleFileCopy(
+                                            file_copy::build_control(
+                                                session_id,
+                                                file_copy::cmd::STOP,
+                                            ),
+                                        ));
+                                        let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                            transfer_id: session_id,
+                                            direction: FileTransferDirection::Download,
+                                            final_name: rx.root_name,
+                                            local_path: None,
+                                            error: Some(err),
+                                        });
+                                    }
+                                }
+                                ServerFileCopyMsg::FileData { session_id, data } => {
+                                    let mut failed: Option<String> = None;
+                                    if let Some((rx, last_emit)) =
+                                        active_downloads.get_mut(&session_id)
+                                    {
+                                        if let Err(err) = rx.on_raw_data(&data) {
+                                            failed = Some(err.to_string());
+                                        } else if last_emit.elapsed() >= Duration::from_millis(80)
+                                            || rx.bytes_received >= rx.total_bytes
+                                        {
+                                            *last_emit = Instant::now();
+                                            let _ =
+                                                event_tx.send(RfbEvent::FileTransferProgress {
+                                                    transfer_id: session_id,
+                                                    direction: FileTransferDirection::Download,
+                                                    name: rx.root_name.clone(),
+                                                    bytes_done: rx.bytes_received,
+                                                    total_bytes: rx.total_bytes,
+                                                    percent: rx.percent(),
+                                                });
+                                        }
+                                    }
+                                    if let Some(err) = failed
+                                        && let Some((rx, _)) = active_downloads.remove(&session_id)
+                                    {
+                                        let _ = wire_tx.send(WireOut::AppleFileCopy(
+                                            file_copy::build_control(
+                                                session_id,
+                                                file_copy::cmd::STOP,
+                                            ),
+                                        ));
+                                        let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                            transfer_id: session_id,
+                                            direction: FileTransferDirection::Download,
+                                            final_name: rx.root_name,
+                                            local_path: None,
+                                            error: Some(err),
+                                        });
+                                    }
+                                }
+                                ServerFileCopyMsg::CompressedFileData {
+                                    session_id,
+                                    compression_type,
+                                    uncompressed_len,
+                                    compressed,
+                                } => {
+                                    let mut failed: Option<String> = None;
+                                    if let Some((rx, last_emit)) =
+                                        active_downloads.get_mut(&session_id)
+                                    {
+                                        if let Err(err) = rx.on_compressed_data(
+                                            compression_type,
+                                            uncompressed_len,
+                                            &compressed,
+                                        ) {
+                                            failed = Some(err.to_string());
+                                        } else if last_emit.elapsed() >= Duration::from_millis(80)
+                                            || rx.bytes_received >= rx.total_bytes
+                                        {
+                                            *last_emit = Instant::now();
+                                            let _ =
+                                                event_tx.send(RfbEvent::FileTransferProgress {
+                                                    transfer_id: session_id,
+                                                    direction: FileTransferDirection::Download,
+                                                    name: rx.root_name.clone(),
+                                                    bytes_done: rx.bytes_received,
+                                                    total_bytes: rx.total_bytes,
+                                                    percent: rx.percent(),
+                                                });
+                                        }
+                                    }
+                                    if let Some(err) = failed
+                                        && let Some((rx, _)) = active_downloads.remove(&session_id)
+                                    {
+                                        let _ = wire_tx.send(WireOut::AppleFileCopy(
+                                            file_copy::build_control(
+                                                session_id,
+                                                file_copy::cmd::STOP,
+                                            ),
+                                        ));
+                                        let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                            transfer_id: session_id,
+                                            direction: FileTransferDirection::Download,
+                                            final_name: rx.root_name,
+                                            local_path: None,
+                                            error: Some(err),
+                                        });
+                                    }
+                                }
+                                ServerFileCopyMsg::EndSession {
+                                    session_id,
+                                    error_code,
+                                } => {
+                                    if let Some((rx, _)) = active_downloads.remove(&session_id) {
+                                        let error = if error_code == 0 {
+                                            None
+                                        } else {
+                                            Some(format!(
+                                                "Remote Mac download error {error_code}"
+                                            ))
+                                        };
+                                        let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                            transfer_id: session_id,
+                                            direction: FileTransferDirection::Download,
+                                            final_name: rx.root_name,
+                                            local_path: if error.is_none() {
+                                                rx.root_path
+                                            } else {
+                                                None
+                                            },
+                                            error,
+                                        });
+                                    }
+                                }
+                                ServerFileCopyMsg::Stop { session_id } => {
+                                    if let Some(cancel) = upload_cancels.remove(&session_id) {
+                                        cancel.store(true, Ordering::Relaxed);
+                                        let name = upload_meta
+                                            .remove(&session_id)
+                                            .map(|(n, _)| n)
+                                            .unwrap_or_default();
+                                        let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                            transfer_id: session_id,
+                                            direction: FileTransferDirection::Upload,
+                                            final_name: name,
+                                            local_path: None,
+                                            error: Some("Remote Mac aborted upload".to_string()),
+                                        });
+                                    }
+                                    if let Some((rx, _)) = active_downloads.remove(&session_id) {
+                                        let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+                                            transfer_id: session_id,
+                                            direction: FileTransferDirection::Download,
+                                            final_name: rx.root_name,
+                                            local_path: None,
+                                            error: Some("Remote Mac aborted download".to_string()),
+                                        });
+                                    }
+                                }
+                                ServerFileCopyMsg::Unknown { session_id, cmd } => {
+                                    debug!(session_id, cmd, "Unhandled Apple FileCopy subcommand");
+                                }
+                            }
+                        }
                     }
                     // Apple UserRequest (0x23): 17-byte header + trailing length
                     srv_msg::USER_REQUEST => {
@@ -1840,4 +2242,170 @@ fn parse_extended_clipboard(payload: &[u8]) -> Option<String> {
     let body = out.get(4..4 + text_len)?;
     let trimmed = body.strip_suffix(&[0]).unwrap_or(body);
     Some(String::from_utf8_lossy(trimmed).into_owned())
+}
+
+async fn run_rfb_upload_task(
+    transfer_id: u32,
+    local_path: PathBuf,
+    remote_dest_dir: String,
+    display_name: String,
+    cancel: Arc<AtomicBool>,
+    wire_tx: mpsc::UnboundedSender<WireOut>,
+    event_tx: mpsc::UnboundedSender<RfbEvent>,
+) {
+    let fail = |msg: String, send_stop: bool| {
+        if send_stop {
+            let _ = wire_tx.send(WireOut::AppleFileCopy(file_copy::build_control(
+                transfer_id,
+                file_copy::cmd::STOP,
+            )));
+        }
+        let _ = event_tx.send(RfbEvent::FileTransferCompleted {
+            transfer_id,
+            direction: FileTransferDirection::Upload,
+            final_name: display_name.clone(),
+            local_path: None,
+            error: Some(msg),
+        });
+    };
+
+    let scan_path = local_path.clone();
+    let scan = match tokio::task::spawn_blocking(move || file_copy::scan_local_upload(&scan_path))
+        .await
+    {
+        Ok(Ok(res)) => res,
+        Ok(Err(err)) => {
+            fail(err.to_string(), false);
+            return;
+        }
+        Err(err) => {
+            fail(format!("upload scan failed: {err}"), false);
+            return;
+        }
+    };
+    let (entries, total_bytes, file_count, folder_count) = scan;
+    let is_single_file = folder_count == 0 && file_count == 1;
+
+    let start_msg = match file_copy::build_start_receive(transfer_id, &remote_dest_dir) {
+        Ok(m) => m,
+        Err(err) => {
+            fail(err.to_string(), false);
+            return;
+        }
+    };
+    if wire_tx.send(WireOut::AppleFileCopy(start_msg)).is_err() {
+        return;
+    }
+
+    let info_msg =
+        file_copy::build_item_info(transfer_id, is_single_file, total_bytes, file_count, folder_count);
+    if wire_tx.send(WireOut::AppleFileCopy(info_msg)).is_err() {
+        return;
+    }
+    let _ = event_tx.send(RfbEvent::FileTransferProgress {
+        transfer_id,
+        direction: FileTransferDirection::Upload,
+        name: display_name.clone(),
+        bytes_done: 0,
+        total_bytes,
+        percent: 0.0,
+    });
+
+    let mut bytes_done = 0u64;
+    let mut last_emit = Instant::now();
+    let mut chunk_buf = vec![0u8; UPLOAD_CHUNK_SIZE];
+
+    for entry in entries {
+        if cancel.load(Ordering::Relaxed) {
+            fail("Transfer cancelled".to_string(), true);
+            return;
+        }
+        let kind = if entry.is_dir {
+            file_copy::item_type::FOLDER
+        } else {
+            file_copy::item_type::FILE
+        };
+        let item_msg = match file_copy::build_new_item(
+            transfer_id,
+            kind,
+            entry.level,
+            &entry.name,
+            entry.size,
+            entry.posix_mode,
+        ) {
+            Ok(m) => m,
+            Err(err) => {
+                fail(err.to_string(), true);
+                return;
+            }
+        };
+        if wire_tx.send(WireOut::AppleFileCopy(item_msg)).is_err() {
+            return;
+        }
+        if entry.is_dir || entry.size == 0 {
+            continue;
+        }
+
+        let mut file = match tokio::fs::File::open(&entry.local_path).await {
+            Ok(f) => f,
+            Err(err) => {
+                fail(format!("Failed to read {}: {err}", entry.name), true);
+                return;
+            }
+        };
+        let mut remaining = entry.size;
+        while remaining > 0 {
+            if cancel.load(Ordering::Relaxed) {
+                fail("Transfer cancelled".to_string(), true);
+                return;
+            }
+            let want = (remaining as usize).min(chunk_buf.len());
+            let n = match file.read(&mut chunk_buf[..want]).await {
+                Ok(0) => {
+                    fail(format!("Unexpected EOF reading {}", entry.name), true);
+                    return;
+                }
+                Ok(n) => n,
+                Err(err) => {
+                    fail(format!("Read error on {}: {err}", entry.name), true);
+                    return;
+                }
+            };
+            let data_msg = match file_copy::build_file_data(transfer_id, &chunk_buf[..n]) {
+                Ok(m) => m,
+                Err(err) => {
+                    fail(err.to_string(), true);
+                    return;
+                }
+            };
+            if wire_tx.send(WireOut::AppleFileCopy(data_msg)).is_err() {
+                return;
+            }
+            remaining -= n as u64;
+            bytes_done += n as u64;
+            if last_emit.elapsed() >= Duration::from_millis(80) || bytes_done >= total_bytes {
+                last_emit = Instant::now();
+                let percent = if total_bytes == 0 {
+                    100.0
+                } else {
+                    ((bytes_done as f64 / total_bytes as f64) * 100.0).clamp(0.0, 99.5)
+                };
+                let _ = event_tx.send(RfbEvent::FileTransferProgress {
+                    transfer_id,
+                    direction: FileTransferDirection::Upload,
+                    name: display_name.clone(),
+                    bytes_done,
+                    total_bytes,
+                    percent,
+                });
+            }
+            // Yield so interactive pointer/keyboard packets can interleave cleanly.
+            tokio::task::yield_now().await;
+        }
+    }
+
+    let _ = wire_tx.send(WireOut::AppleFileCopy(file_copy::build_end_session(
+        transfer_id,
+        0,
+    )));
 }

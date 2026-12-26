@@ -1,18 +1,30 @@
-//! Interactive SFTP File Transfer modal for uploading and downloading files to a remote Mac.
+//! Interactive File Transfer modal supporting:
+//! 1. Native Apple `RFB 003.889` (`0x22`) File Copy over port 5900 (works without SSH,
+//!    supports multi-file/folder upload, drag-and-drop, and direct path download)
+//! 2. Optional SFTP directory browser over SSH (port 22) when Remote Login is enabled.
 
 use std::path::PathBuf;
 
 use blick_net::{SftpClient, SftpEntry, SshConnectConfig, net_runtime};
+use blick_rfb::FileTransferDirection;
 use gpui::{
-    App, Context, EventEmitter, FocusHandle, Focusable, KeyDownEvent, PathPromptOptions,
-    SharedString, Task, Window, div, prelude::*, px,
+    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
+    PathPromptOptions, SharedString, Subscription, Task, Window, div, prelude::*, px, relative,
 };
 
+use crate::screen_view::{FileTransferRecord, ScreenView};
+use crate::text_input::TextField;
 use crate::theme::Theme;
 
 #[derive(Debug, Clone)]
 pub enum FileTransferEvent {
     Close,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TransferTab {
+    NativeRfb,
+    SftpBrowse,
 }
 
 enum SftpOpResult {
@@ -32,10 +44,19 @@ enum SftpOpResult {
 }
 
 pub struct FileTransferModal {
+    screen_view: Entity<ScreenView>,
+    _screen_obs: Subscription,
     ssh_cfg: SshConnectConfig,
     host_label: String,
     theme: Theme,
     focus_handle: FocusHandle,
+    active_tab: TransferTab,
+    // Native RFB 003.889 (port 5900) transfer state
+    rfb_dest_dir: String,
+    download_path_input: TextField,
+    download_input_focused: bool,
+    // Optional SFTP browser state (lazily connected)
+    sftp_started: bool,
     current_path: String,
     entries: Vec<SftpEntry>,
     busy: bool,
@@ -55,6 +76,7 @@ impl Focusable for FileTransferModal {
 impl FileTransferModal {
     pub fn new(
         host_label: String,
+        screen_view: Entity<ScreenView>,
         ssh_cfg: SshConnectConfig,
         theme: Theme,
         window: &mut Window,
@@ -63,20 +85,113 @@ impl FileTransferModal {
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
+        let supports_rfb = screen_view.read(cx).supports_file_copy();
+        let active_tab = if supports_rfb {
+            TransferTab::NativeRfb
+        } else {
+            TransferTab::SftpBrowse
+        };
+        let screen_obs = cx.observe(&screen_view, |_, _, cx| cx.notify());
+
         let mut modal = Self {
+            screen_view,
+            _screen_obs: screen_obs,
             ssh_cfg,
             host_label,
             theme,
             focus_handle,
+            active_tab,
+            rfb_dest_dir: "~/Desktop".to_string(),
+            download_path_input: TextField::new(false),
+            download_input_focused: false,
+            sftp_started: false,
             current_path: ".".to_string(),
             entries: Vec::new(),
-            busy: true,
-            status: "Connecting over SFTP…".to_string(),
+            busy: false,
+            status: "Idle".to_string(),
             error: None,
             _op_task: None,
         };
-        modal.load_dir(".", cx);
+        if active_tab == TransferTab::SftpBrowse {
+            modal.ensure_sftp_loaded(cx);
+        }
         modal
+    }
+
+    fn switch_tab(&mut self, tab: TransferTab, cx: &mut Context<Self>) {
+        self.active_tab = tab;
+        if tab == TransferTab::SftpBrowse {
+            self.download_input_focused = false;
+            self.ensure_sftp_loaded(cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_sftp_loaded(&mut self, cx: &mut Context<Self>) {
+        if !self.sftp_started {
+            self.sftp_started = true;
+            self.load_dir(".", cx);
+        }
+    }
+
+    fn prompt_rfb_upload(&mut self, folders: bool, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: !folders,
+            directories: folders,
+            multiple: true,
+            prompt: Some(
+                if folders {
+                    "Select folder(s) to send to the remote Mac"
+                } else {
+                    "Select file(s) to send to the remote Mac"
+                }
+                .into(),
+            ),
+        });
+        let dest = self.rfb_dest_dir.clone();
+        let screen = self.screen_view.clone();
+        let task = cx.spawn(async move |_weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                cx.update(|cx| {
+                    screen.update(cx, |sv, cx| {
+                        for p in paths {
+                            sv.upload_local_path(p, dest.clone(), cx);
+                        }
+                    });
+                });
+            }
+        });
+        self._op_task = Some(task);
+    }
+
+    fn start_rfb_download(&mut self, cx: &mut Context<Self>) {
+        let remote = self.download_path_input.text().trim().to_string();
+        if remote.is_empty() {
+            return;
+        }
+        let local_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
+        self.screen_view.update(cx, |sv, cx| {
+            sv.download_remote_path(remote, local_dir, cx);
+        });
+        self.download_path_input = TextField::new(false);
+        cx.notify();
+    }
+
+    fn on_external_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let dest = self.rfb_dest_dir.clone();
+        self.screen_view.update(cx, |sv, cx| {
+            if sv.supports_file_copy() {
+                for p in paths.paths() {
+                    sv.upload_local_path(p.clone(), dest.clone(), cx);
+                }
+            }
+        });
+        cx.notify();
     }
 
     fn load_dir(&mut self, target: &str, cx: &mut Context<Self>) {
@@ -104,7 +219,7 @@ impl FileTransferModal {
         cx.notify();
     }
 
-    fn upload_local_file(&mut self, local_path: PathBuf, cx: &mut Context<Self>) {
+    fn upload_local_file_sftp(&mut self, local_path: PathBuf, cx: &mut Context<Self>) {
         let filename = local_path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -136,7 +251,7 @@ impl FileTransferModal {
         cx.notify();
     }
 
-    fn download_entry(&mut self, entry: &SftpEntry, cx: &mut Context<Self>) {
+    fn download_entry_sftp(&mut self, entry: &SftpEntry, cx: &mut Context<Self>) {
         let local_dir = dirs::download_dir().unwrap_or_else(|| PathBuf::from("."));
         let local_path = local_dir.join(&entry.name);
         let remote_path = entry.full_path.clone();
@@ -208,12 +323,12 @@ impl FileTransferModal {
         self._op_task = Some(task);
     }
 
-    fn prompt_upload(&mut self, cx: &mut Context<Self>) {
+    fn prompt_sftp_upload(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select a file to upload to the remote Mac".into()),
+            prompt: Some("Select a file to upload over SFTP".into()),
         });
         let task = cx.spawn(async move |weak, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
@@ -222,7 +337,7 @@ impl FileTransferModal {
                 cx.update(|cx| {
                     if let Some(entity) = weak.upgrade() {
                         entity.update(cx, |this, cx| {
-                            this.upload_local_file(first, cx);
+                            this.upload_local_file_sftp(first, cx);
                         });
                     }
                 });
@@ -232,22 +347,631 @@ impl FileTransferModal {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _window: &mut Window, cx: &mut Context<Self>) {
-        if event.keystroke.key.as_str() == "escape" {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
             cx.emit(FileTransferEvent::Close);
             cx.stop_propagation();
+            return;
         }
+        if self.active_tab == TransferTab::NativeRfb && self.download_input_focused {
+            if key == "enter" {
+                self.start_rfb_download(cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.download_path_input.handle_key_down(event, cx) {
+                cx.notify();
+                cx.stop_propagation();
+            }
+        }
+    }
+
+    fn render_native_rfb_tab(
+        &self,
+        transfers: Vec<FileTransferRecord>,
+        supports_rfb: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let theme = &self.theme;
+        let has_finished = transfers.iter().any(|r| r.finished);
+        let dest_options = [
+            ("Desktop", "~/Desktop"),
+            ("Downloads", "~/Downloads"),
+            ("Documents", "~/Documents"),
+            ("Home", "~"),
+        ];
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .overflow_hidden()
+            // Send section
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Send to Mac"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Or drop files anywhere on the Mac screen"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Destination:"),
+                            )
+                            .children(dest_options.into_iter().enumerate().map(|(idx, (label, path))| {
+                                let selected = self.rfb_dest_dir == path;
+                                let p_owned = path.to_string();
+                                div()
+                                    .id(("rfb-dest", idx))
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .rounded(px(5.0))
+                                    .bg(if selected {
+                                        theme.accent_soft
+                                    } else {
+                                        theme.card_bg
+                                    })
+                                    .border_1()
+                                    .border_color(if selected {
+                                        theme.accent
+                                    } else {
+                                        theme.border_subtle
+                                    })
+                                    .text_size(px(11.0))
+                                    .text_color(if selected {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_secondary
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.rfb_dest_dir = p_owned.clone();
+                                        cx.notify();
+                                    }))
+                                    .child(label)
+                            })),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("rfb-send-files")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(if supports_rfb {
+                                        theme.accent
+                                    } else {
+                                        theme.tab_hover_bg
+                                    })
+                                    .text_size(px(12.0))
+                                    .text_color(if supports_rfb {
+                                        theme.accent_fg
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .when(supports_rfb, |el| {
+                                        el.on_click(cx.listener(|this, _, _, cx| {
+                                            this.prompt_rfb_upload(false, cx);
+                                        }))
+                                    })
+                                    .child("Send Files…"),
+                            )
+                            .child(
+                                div()
+                                    .id("rfb-send-folder")
+                                    .px(px(12.0))
+                                    .py(px(6.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .text_size(px(12.0))
+                                    .text_color(if supports_rfb {
+                                        theme.text_primary
+                                    } else {
+                                        theme.text_muted
+                                    })
+                                    .cursor_pointer()
+                                    .when(supports_rfb, |el| {
+                                        el.on_click(cx.listener(|this, _, _, cx| {
+                                            this.prompt_rfb_upload(true, cx);
+                                        }))
+                                    })
+                                    .child("Send Folder…"),
+                            ),
+                    ),
+            )
+            // Download section
+            .child(
+                div()
+                    .p(px(12.0))
+                    .rounded(px(10.0))
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(theme.text_primary)
+                                    .child("Download from Mac"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(theme.text_muted)
+                                    .child("Saves to your local Downloads folder"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("rfb-dl-input-wrap")
+                                    .flex_1()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.download_input_focused = true;
+                                        cx.stop_propagation();
+                                        cx.notify();
+                                    }))
+                                    .child(self.download_path_input.render(
+                                        "/Users/name/Desktop/file.pdf",
+                                        self.download_input_focused,
+                                        theme,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .id("rfb-dl-go")
+                                    .px(px(12.0))
+                                    .py(px(7.0))
+                                    .rounded(px(6.0))
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .text_size(px(12.0))
+                                    .text_color(theme.text_primary)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.start_rfb_download(cx);
+                                    }))
+                                    .child("Download"),
+                            ),
+                    ),
+            )
+            // Transfer queue
+            .child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(theme.text_muted)
+                                    .child("Recent Transfers"),
+                            )
+                            .when(has_finished, |el| {
+                                el.child(nav_chip(
+                                    "rfb-clear-done",
+                                    "Clear Finished",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.screen_view.update(cx, |sv, cx| {
+                                            sv.clear_finished_transfers(cx);
+                                        });
+                                        cx.notify();
+                                    }),
+                                ))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("rfb-transfer-list")
+                            .flex_1()
+                            .w_full()
+                            .rounded(px(8.0))
+                            .bg(theme.input_bg)
+                            .border_1()
+                            .border_color(theme.border_subtle)
+                            .p(px(8.0))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .when(transfers.is_empty(), |el| {
+                                el.items_center().justify_center().child(
+                                    div()
+                                        .text_size(px(12.0))
+                                        .text_color(theme.text_muted)
+                                        .child("No transfers yet — drop files here or click Send Files"),
+                                )
+                            })
+                            .children(transfers.into_iter().map(|rec| {
+                                let tid = rec.id;
+                                let dir_badge = match rec.direction {
+                                    FileTransferDirection::Upload => "↑",
+                                    FileTransferDirection::Download => "↓",
+                                };
+                                let detail = if let Some(ref err) = rec.error {
+                                    err.clone()
+                                } else if rec.finished {
+                                    match rec.direction {
+                                        FileTransferDirection::Upload => format!(
+                                            "Saved to {}",
+                                            rec.remote_dest.as_deref().unwrap_or("Mac")
+                                        ),
+                                        FileTransferDirection::Download => rec
+                                            .local_path
+                                            .as_ref()
+                                            .map(|p| format!("Saved to {}", p.display()))
+                                            .unwrap_or_else(|| "Downloaded".to_string()),
+                                    }
+                                } else if rec.total_bytes > 0 {
+                                    format!(
+                                        "{} / {} ({:.0}%)",
+                                        format_size(rec.bytes_done),
+                                        format_size(rec.total_bytes),
+                                        rec.percent
+                                    )
+                                } else {
+                                    format!("{:.0}%", rec.percent)
+                                };
+                                let pct_frac = (rec.percent / 100.0).clamp(0.0, 1.0) as f32;
+                                div()
+                                    .id(("rfb-tx-row", tid))
+                                    .p(px(8.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.card_bg)
+                                    .border_1()
+                                    .border_color(theme.border_subtle)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .truncate()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .child(SharedString::from(format!(
+                                                        "{dir_badge} {}",
+                                                        rec.name
+                                                    ))),
+                                            )
+                                            .when(!rec.finished, |el| {
+                                                el.child(
+                                                    div()
+                                                        .id(("rfb-cancel-one", tid))
+                                                        .px(px(8.0))
+                                                        .py(px(3.0))
+                                                        .rounded(px(5.0))
+                                                        .bg(theme.input_bg)
+                                                        .border_1()
+                                                        .border_color(theme.border_subtle)
+                                                        .text_size(px(11.0))
+                                                        .text_color(theme.text_secondary)
+                                                        .cursor_pointer()
+                                                        .hover(|s| s.text_color(theme.text_primary))
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.screen_view.update(
+                                                                    cx,
+                                                                    |sv, cx| {
+                                                                        sv.cancel_file_transfer(
+                                                                            tid, cx,
+                                                                        );
+                                                                    },
+                                                                );
+                                                            },
+                                                        ))
+                                                        .child("Cancel"),
+                                                )
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(if rec.error.is_some() {
+                                                theme.status_error
+                                            } else if rec.finished {
+                                                theme.status_connected
+                                            } else {
+                                                theme.text_muted
+                                            })
+                                            .child(SharedString::from(detail)),
+                                    )
+                                    .when(!rec.finished, |el| {
+                                        el.child(
+                                            div()
+                                                .w_full()
+                                                .h(px(4.0))
+                                                .rounded_full()
+                                                .bg(theme.input_bg)
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .h_full()
+                                                        .w(relative(pct_frac))
+                                                        .bg(theme.accent),
+                                                ),
+                                        )
+                                    })
+                            })),
+                    ),
+            )
+    }
+
+    fn render_sftp_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = &self.theme;
+        let parent_dir = parent_remote_path(&self.current_path);
+        let entries = self.entries.clone();
+
+        div()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.0))
+                    .child(nav_chip(
+                        "sftp-up",
+                        ".. Up",
+                        theme,
+                        cx.listener(move |this, _, _, cx| this.load_dir(&parent_dir, cx)),
+                    ))
+                    .child(nav_chip(
+                        "sftp-home",
+                        "Home",
+                        theme,
+                        cx.listener(|this, _, _, cx| this.load_dir(".", cx)),
+                    ))
+                    .child(nav_chip(
+                        "sftp-desktop",
+                        "Desktop",
+                        theme,
+                        cx.listener(|this, _, _, cx| this.load_dir("./Desktop", cx)),
+                    ))
+                    .child(nav_chip(
+                        "sftp-downloads",
+                        "Downloads",
+                        theme,
+                        cx.listener(|this, _, _, cx| this.load_dir("./Downloads", cx)),
+                    ))
+                    .child(div().flex_1())
+                    .child(
+                        div()
+                            .id("sftp-upload")
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(theme.accent)
+                            .text_size(px(11.5))
+                            .text_color(theme.accent_fg)
+                            .cursor_pointer()
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.prompt_sftp_upload(cx);
+                            }))
+                            .child("Upload…"),
+                    ),
+            )
+            .when_some(self.error.clone(), |el, err| {
+                let retry_path = self.current_path.clone();
+                el.child(
+                    div()
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .bg(theme.input_bg)
+                        .border_1()
+                        .border_color(theme.status_error)
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(theme.status_error)
+                                .child(SharedString::from(err)),
+                        )
+                        .child(nav_chip(
+                            "sftp-retry",
+                            "Retry",
+                            theme,
+                            cx.listener(move |this, _, _, cx| {
+                                this.load_dir(&retry_path, cx);
+                            }),
+                        )),
+                )
+            })
+            .child(
+                div()
+                    .id("sftp-file-list")
+                    .flex_1()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(theme.input_bg)
+                    .border_1()
+                    .border_color(theme.border_subtle)
+                    .p(px(6.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .when(entries.is_empty() && self.busy, |el| {
+                        el.items_center().justify_center().child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child(SharedString::from(format!(
+                                    "Connecting via SFTP to {}:{}…",
+                                    self.ssh_cfg.host, self.ssh_cfg.port
+                                ))),
+                        )
+                    })
+                    .when(entries.is_empty() && !self.busy && self.error.is_none(), |el| {
+                        el.items_center().justify_center().child(
+                            div()
+                                .text_size(px(12.0))
+                                .text_color(theme.text_muted)
+                                .child("Empty folder"),
+                        )
+                    })
+                    .children(entries.into_iter().enumerate().map(|(idx, entry)| {
+                        let is_dir = entry.is_dir;
+                        let path_c = entry.full_path.clone();
+                        let entry_dl = entry.clone();
+                        let size_str = if is_dir {
+                            "Folder".to_string()
+                        } else {
+                            format_size(entry.size)
+                        };
+                        div()
+                            .id(("sftp-row", idx))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .hover(|s| s.bg(theme.card_hover_bg))
+                            .child(
+                                div()
+                                    .id(("sftp-open", idx))
+                                    .flex_1()
+                                    .text_size(px(12.0))
+                                    .text_color(if is_dir {
+                                        theme.accent
+                                    } else {
+                                        theme.text_primary
+                                    })
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if is_dir {
+                                            this.load_dir(&path_c, cx);
+                                        }
+                                    }))
+                                    .child(SharedString::from(if is_dir {
+                                        format!("{}/", entry.name)
+                                    } else {
+                                        entry.name
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(11.0))
+                                            .text_color(theme.text_muted)
+                                            .child(SharedString::from(size_str)),
+                                    )
+                                    .when(!is_dir, |el| {
+                                        el.child(
+                                            div()
+                                                .id(("sftp-dl", idx))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(5.0))
+                                                .bg(theme.tab_hover_bg)
+                                                .text_size(px(10.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(theme.text_primary))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.download_entry_sftp(&entry_dl, cx);
+                                                }))
+                                                .child("Download"),
+                                        )
+                                    }),
+                            )
+                    })),
+            )
     }
 }
 
 impl Render for FileTransferModal {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (supports_rfb, transfers) = {
+            let sv = self.screen_view.read(cx);
+            (sv.supports_file_copy(), sv.file_transfers().to_vec())
+        };
         let theme = &self.theme;
-        let parent_dir = parent_remote_path(&self.current_path);
-        let cur_path = self.current_path.clone();
-        let entries = self.entries.clone();
+        let drop_accent = theme.accent;
+        let subtitle = match self.active_tab {
+            TransferTab::NativeRfb => "Direct over Screen Sharing (no SSH needed)".to_string(),
+            TransferTab::SftpBrowse => format!("{} · {}", self.current_path, self.status),
+        };
 
         div()
             .id("sftp-backdrop")
+            .occlude()
             .absolute()
             .inset_0()
             .bg(theme.overlay_backdrop)
@@ -261,7 +985,7 @@ impl Render for FileTransferModal {
                 div()
                     .id("sftp-card")
                     .w(px(640.0))
-                    .h(px(520.0))
+                    .h(px(540.0))
                     .p(px(20.0))
                     .rounded(px(14.0))
                     .bg(theme.card_bg)
@@ -270,7 +994,15 @@ impl Render for FileTransferModal {
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
-                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.download_input_focused = false;
+                        cx.stop_propagation();
+                        cx.notify();
+                    }))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_2().border_color(drop_accent)
+                    })
+                    .on_drop::<ExternalPaths>(cx.listener(Self::on_external_drop))
                     // Header
                     .child(
                         div()
@@ -287,7 +1019,7 @@ impl Render for FileTransferModal {
                                             .text_size(px(15.0))
                                             .text_color(theme.text_primary)
                                             .child(SharedString::from(format!(
-                                                "File Transfer (SFTP) — {}",
+                                                "File Transfer — {}",
                                                 self.host_label
                                             ))),
                                     )
@@ -295,28 +1027,34 @@ impl Render for FileTransferModal {
                                         div()
                                             .text_size(px(11.0))
                                             .text_color(theme.text_muted)
-                                            .child(SharedString::from(cur_path)),
+                                            .child(SharedString::from(subtitle)),
                                     ),
                             )
                             .child(
                                 div()
                                     .flex()
+                                    .items_center()
                                     .gap(px(6.0))
-                                    .child(
-                                        div()
-                                            .id("sftp-upload")
-                                            .px(px(12.0))
-                                            .py(px(5.0))
-                                            .rounded(px(6.0))
-                                            .bg(theme.accent)
-                                            .text_size(px(12.0))
-                                            .text_color(theme.accent_fg)
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                this.prompt_upload(cx);
-                                            }))
-                                            .child("Upload File…"),
-                                    )
+                                    .when(supports_rfb, |el| {
+                                        el.child(tab_pill(
+                                            "ft-tab-rfb",
+                                            "Quick Transfer",
+                                            self.active_tab == TransferTab::NativeRfb,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.switch_tab(TransferTab::NativeRfb, cx);
+                                            }),
+                                        ))
+                                    })
+                                    .child(tab_pill(
+                                        "ft-tab-sftp",
+                                        "Browse (SFTP)",
+                                        self.active_tab == TransferTab::SftpBrowse,
+                                        theme,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.switch_tab(TransferTab::SftpBrowse, cx);
+                                        }),
+                                    ))
                                     .child(
                                         div()
                                             .id("sftp-close")
@@ -334,193 +1072,52 @@ impl Render for FileTransferModal {
                                     ),
                             ),
                     )
-                    // Navigation bar
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(nav_chip(
-                                "sftp-up",
-                                ".. Up",
-                                theme,
-                                cx.listener(move |this, _, _, cx| this.load_dir(&parent_dir, cx)),
-                            ))
-                            .child(nav_chip(
-                                "sftp-home",
-                                "Home",
-                                theme,
-                                cx.listener(|this, _, _, cx| this.load_dir(".", cx)),
-                            ))
-                            .child(nav_chip(
-                                "sftp-desktop",
-                                "Desktop",
-                                theme,
-                                cx.listener(|this, _, _, cx| this.load_dir("./Desktop", cx)),
-                            ))
-                            .child(nav_chip(
-                                "sftp-downloads",
-                                "Downloads",
-                                theme,
-                                cx.listener(|this, _, _, cx| this.load_dir("./Downloads", cx)),
-                            ))
-                            .child(div().flex_1())
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .text_color(if self.busy {
-                                        theme.status_connecting
-                                    } else {
-                                        theme.text_muted
-                                    })
-                                    .child(SharedString::from(self.status.clone())),
-                            ),
-                    )
-                    .when_some(self.error.clone(), |el, err| {
-                        let retry_path = self.current_path.clone();
-                        el.child(
-                            div()
-                                .p(px(10.0))
-                                .rounded(px(8.0))
-                                .bg(theme.input_bg)
-                                .border_1()
-                                .border_color(theme.status_error)
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(10.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .text_size(px(11.5))
-                                        .text_color(theme.status_error)
-                                        .child(SharedString::from(err)),
-                                )
-                                .child(nav_chip(
-                                    "sftp-retry",
-                                    "Retry",
-                                    theme,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.load_dir(&retry_path, cx);
-                                    }),
-                                )),
-                        )
-                    })
-                    // File list
-                    .child(
-                        div()
-                            .id("sftp-file-list")
-                            .flex_1()
-                            .w_full()
-                            .rounded(px(8.0))
-                            .bg(theme.input_bg)
-                            .border_1()
-                            .border_color(theme.border_subtle)
-                            .p(px(6.0))
-                            .overflow_y_scroll()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .when(entries.is_empty() && self.busy, |el| {
-                                el.items_center().justify_center().child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .text_color(theme.text_muted)
-                                        .child(SharedString::from(format!(
-                                            "Connecting via SFTP to {}:{}…",
-                                            self.ssh_cfg.host, self.ssh_cfg.port
-                                        ))),
-                                )
-                            })
-                            .when(
-                                entries.is_empty() && !self.busy && self.error.is_none(),
-                                |el| {
-                                    el.items_center().justify_center().child(
-                                        div()
-                                            .text_size(px(12.0))
-                                            .text_color(theme.text_muted)
-                                            .child("Empty folder"),
-                                    )
-                                },
-                            )
-                            .children(entries.into_iter().enumerate().map(|(idx, entry)| {
-                                let is_dir = entry.is_dir;
-                                let path_c = entry.full_path.clone();
-                                let entry_dl = entry.clone();
-                                let size_str = if is_dir {
-                                    "Folder".to_string()
-                                } else {
-                                    format_size(entry.size)
-                                };
-                                div()
-                                    .id(("sftp-row", idx))
-                                    .px(px(8.0))
-                                    .py(px(5.0))
-                                    .rounded(px(6.0))
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .hover(|s| s.bg(theme.card_hover_bg))
-                                    .child(
-                                        div()
-                                            .id(("sftp-open", idx))
-                                            .flex_1()
-                                            .text_size(px(12.0))
-                                            .text_color(if is_dir {
-                                                theme.accent
-                                            } else {
-                                                theme.text_primary
-                                            })
-                                            .cursor_pointer()
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if is_dir {
-                                                    this.load_dir(&path_c, cx);
-                                                }
-                                            }))
-                                            .child(SharedString::from(if is_dir {
-                                                format!("{}/", entry.name)
-                                            } else {
-                                                entry.name
-                                            })),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(8.0))
-                                            .child(
-                                                div()
-                                                    .text_size(px(11.0))
-                                                    .text_color(theme.text_muted)
-                                                    .child(SharedString::from(size_str)),
-                                            )
-                                            .when(!is_dir, |el| {
-                                                el.child(
-                                                    div()
-                                                        .id(("sftp-dl", idx))
-                                                        .px(px(7.0))
-                                                        .py(px(2.0))
-                                                        .rounded(px(5.0))
-                                                        .bg(theme.tab_hover_bg)
-                                                        .text_size(px(10.0))
-                                                        .text_color(theme.text_secondary)
-                                                        .cursor_pointer()
-                                                        .hover(|s| {
-                                                            s.text_color(theme.text_primary)
-                                                        })
-                                                        .on_click(cx.listener(
-                                                            move |this, _, _, cx| {
-                                                                this.download_entry(&entry_dl, cx);
-                                                            },
-                                                        ))
-                                                        .child("Download"),
-                                                )
-                                            }),
-                                    )
-                            })),
-                    ),
+                    // Body
+                    .child(match self.active_tab {
+                        TransferTab::NativeRfb => self
+                            .render_native_rfb_tab(transfers, supports_rfb, cx)
+                            .into_any_element(),
+                        TransferTab::SftpBrowse => self.render_sftp_tab(cx).into_any_element(),
+                    }),
             )
     }
+}
+
+fn tab_pill<F>(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    theme: &Theme,
+    on_click: F,
+) -> impl IntoElement
+where
+    F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+{
+    div()
+        .id(id)
+        .px(px(10.0))
+        .py(px(5.0))
+        .rounded(px(6.0))
+        .bg(if active {
+            theme.accent_soft
+        } else {
+            theme.input_bg
+        })
+        .border_1()
+        .border_color(if active {
+            theme.accent
+        } else {
+            theme.border_subtle
+        })
+        .text_size(px(11.5))
+        .text_color(if active {
+            theme.text_primary
+        } else {
+            theme.text_secondary
+        })
+        .cursor_pointer()
+        .on_click(on_click)
+        .child(label)
 }
 
 fn nav_chip<F>(id: &'static str, label: &'static str, theme: &Theme, on_click: F) -> impl IntoElement

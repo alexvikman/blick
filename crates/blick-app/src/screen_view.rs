@@ -2,22 +2,24 @@
 //! on macOS, dirty-tile GPU rendering on Windows, and full Apple `RFB 003.889` input forwarding.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 #[cfg(not(target_os = "macos"))]
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
-    ClipboardImageFormat, ConnectionConfig, MediaCodec, ModifierState, QualityProfile,
-    RemoteScreen, RfbEvent, RfbSession, SessionStats, gpui_key_to_keysym_for_mode, x11,
+    ClipboardImageFormat, ConnectionConfig, FileTransferDirection, MediaCodec, ModifierState,
+    QualityProfile, RemoteScreen, RfbEvent, RfbSession, SessionStats, gpui_key_to_keysym_for_mode,
+    x11,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
 #[cfg(not(target_os = "macos"))]
 use gpui::{Corners, RenderImage};
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, CursorStyle, Element, ElementId, Entity,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior, Image,
-    ImageFormat, KeyDownEvent, KeyUpEvent, LayoutId, ModifiersChangedEvent, MouseButton,
+    EventEmitter, ExternalPaths, FocusHandle, Focusable, GlobalElementId, Hitbox, HitboxBehavior,
+    Image, ImageFormat, KeyDownEvent, KeyUpEvent, LayoutId, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScrollDelta, ScrollEvent,
     SharedString, Style, Task, Window, div, fill, point, prelude::*, px, relative, size,
 };
@@ -61,6 +63,22 @@ struct TileTexture {
     height: u32,
     border: u32,
     image: Arc<RenderImage>,
+}
+
+/// Active or recently completed native RFB (`0x22`) file transfer tracked by [`ScreenView`].
+#[derive(Debug, Clone)]
+pub struct FileTransferRecord {
+    pub id: u32,
+    pub direction: FileTransferDirection,
+    pub name: String,
+    pub remote_dest: Option<String>,
+    pub local_path: Option<PathBuf>,
+    pub bytes_done: u64,
+    pub total_bytes: u64,
+    pub percent: f64,
+    pub finished: bool,
+    pub error: Option<String>,
+    pub dismissed_toast: bool,
 }
 
 /// Snapshot of active session metadata rendered in the workspace's single top titlebar.
@@ -119,6 +137,7 @@ pub struct ScreenView {
     apple_889: bool,
     encrypted: bool,
     supports_virtual_display: bool,
+    supports_file_copy: bool,
     on_virtual_display: bool,
     hp_active: bool,
     hp_codec: Option<MediaCodec>,
@@ -166,6 +185,7 @@ pub struct ScreenView {
     pressed_keys: HashMap<String, u32>,
     last_synced_clipboard: Option<ClipboardFingerprint>,
     last_sent_png_fp: Option<u64>,
+    file_transfers: Vec<FileTransferRecord>,
     macos_hotkey_owner_id: u64,
     win_hook_owner_id: u64,
     win_hook_tx: tokio::sync::mpsc::UnboundedSender<bool>,
@@ -301,6 +321,7 @@ impl ScreenView {
             apple_889: false,
             encrypted: false,
             supports_virtual_display: false,
+            supports_file_copy: false,
             on_virtual_display: false,
             hp_active: false,
             hp_codec: None,
@@ -340,6 +361,7 @@ impl ScreenView {
             pressed_keys: HashMap::new(),
             last_synced_clipboard: None,
             last_sent_png_fp: None,
+            file_transfers: Vec::new(),
             macos_hotkey_owner_id,
             win_hook_owner_id,
             win_hook_tx,
@@ -535,6 +557,119 @@ impl ScreenView {
 
     pub fn emit_pop_out(&mut self, cx: &mut Context<Self>) {
         cx.emit(ScreenViewEvent::PopOutRequested);
+    }
+
+    pub fn supports_file_copy(&self) -> bool {
+        self.apple_889 && self.supports_file_copy && !self.observe_only
+    }
+
+    pub fn file_transfers(&self) -> &[FileTransferRecord] {
+        &self.file_transfers
+    }
+
+    pub fn upload_local_path(
+        &mut self,
+        local_path: PathBuf,
+        remote_dest_dir: String,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref session) = self.session else {
+            return;
+        };
+        let name = local_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "file".to_string());
+        let id = session.upload_path(local_path, remote_dest_dir.clone());
+        self.file_transfers.insert(
+            0,
+            FileTransferRecord {
+                id,
+                direction: FileTransferDirection::Upload,
+                name,
+                remote_dest: Some(remote_dest_dir),
+                local_path: None,
+                bytes_done: 0,
+                total_bytes: 0,
+                percent: 0.0,
+                finished: false,
+                error: None,
+                dismissed_toast: false,
+            },
+        );
+        self.file_transfers.truncate(30);
+        cx.notify();
+    }
+
+    pub fn download_remote_path(
+        &mut self,
+        remote_path: String,
+        local_dest_dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ref session) = self.session else {
+            return;
+        };
+        let trimmed = remote_path.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let name = trimmed
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("download")
+            .to_string();
+        let id = session.download_path(trimmed, local_dest_dir);
+        self.file_transfers.insert(
+            0,
+            FileTransferRecord {
+                id,
+                direction: FileTransferDirection::Download,
+                name,
+                remote_dest: None,
+                local_path: None,
+                bytes_done: 0,
+                total_bytes: 0,
+                percent: 0.0,
+                finished: false,
+                error: None,
+                dismissed_toast: false,
+            },
+        );
+        self.file_transfers.truncate(30);
+        cx.notify();
+    }
+
+    pub fn cancel_file_transfer(&mut self, transfer_id: u32, cx: &mut Context<Self>) {
+        if let Some(ref session) = self.session {
+            session.cancel_file_transfer(transfer_id);
+        }
+        if let Some(rec) = self.file_transfers.iter_mut().find(|r| r.id == transfer_id) {
+            rec.finished = true;
+            rec.error = Some("Cancelled".to_string());
+        }
+        cx.notify();
+    }
+
+    pub fn clear_finished_transfers(&mut self, cx: &mut Context<Self>) {
+        self.file_transfers.retain(|r| !r.finished);
+        cx.notify();
+    }
+
+    fn on_external_file_drop(
+        &mut self,
+        paths: &ExternalPaths,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.supports_file_copy() {
+            return;
+        }
+        for path in paths.paths() {
+            self.upload_local_path(path.clone(), "~/Desktop".to_string(), cx);
+        }
     }
 
     fn schedule_virtual_display_resize(
@@ -831,6 +966,7 @@ impl ScreenView {
                 apple_889,
                 encrypted,
                 supports_virtual_display,
+                supports_file_copy,
             } => {
                 if !desktop_name.trim().is_empty() {
                     self.desktop_name = desktop_name.clone();
@@ -842,6 +978,7 @@ impl ScreenView {
                 self.apple_889 = apple_889;
                 self.encrypted = encrypted;
                 self.supports_virtual_display = supports_virtual_display;
+                self.supports_file_copy = supports_file_copy;
                 self.on_virtual_display =
                     apple_889 && self.config.virtual_display && supports_virtual_display;
                 // Keep a clean status overlay while macOS creates the Retina virtual display
@@ -951,6 +1088,98 @@ impl ScreenView {
                 self.config.high_performance = false;
                 self.clear_hp_media_state();
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                cx.notify();
+            }
+            RfbEvent::FileTransferProgress {
+                transfer_id,
+                direction,
+                name,
+                bytes_done,
+                total_bytes,
+                percent,
+            } => {
+                if let Some(rec) = self.file_transfers.iter_mut().find(|r| r.id == transfer_id) {
+                    if !name.is_empty() {
+                        rec.name = name;
+                    }
+                    rec.bytes_done = bytes_done;
+                    rec.total_bytes = total_bytes;
+                    rec.percent = percent;
+                } else {
+                    self.file_transfers.insert(
+                        0,
+                        FileTransferRecord {
+                            id: transfer_id,
+                            direction,
+                            name,
+                            remote_dest: None,
+                            local_path: None,
+                            bytes_done,
+                            total_bytes,
+                            percent,
+                            finished: false,
+                            error: None,
+                            dismissed_toast: false,
+                        },
+                    );
+                }
+                cx.notify();
+            }
+            RfbEvent::FileTransferCompleted {
+                transfer_id,
+                direction,
+                final_name,
+                local_path,
+                error,
+            } => {
+                let is_ok = error.is_none();
+                if let Some(rec) = self.file_transfers.iter_mut().find(|r| r.id == transfer_id) {
+                    if !final_name.is_empty() {
+                        rec.name = final_name;
+                    }
+                    rec.local_path = local_path;
+                    rec.finished = true;
+                    if is_ok {
+                        rec.percent = 100.0;
+                        rec.bytes_done = rec.total_bytes;
+                    }
+                    rec.error = error;
+                } else {
+                    self.file_transfers.insert(
+                        0,
+                        FileTransferRecord {
+                            id: transfer_id,
+                            direction,
+                            name: final_name,
+                            remote_dest: None,
+                            local_path,
+                            bytes_done: 0,
+                            total_bytes: 0,
+                            percent: if is_ok { 100.0 } else { 0.0 },
+                            finished: true,
+                            error,
+                            dismissed_toast: false,
+                        },
+                    );
+                }
+                if is_ok {
+                    cx.spawn(async move |weak, cx| {
+                        cx.background_executor().timer(Duration::from_secs(5)).await;
+                        cx.update(|cx| {
+                            if let Some(entity) = weak.upgrade() {
+                                entity.update(cx, |this, cx| {
+                                    if let Some(rec) =
+                                        this.file_transfers.iter_mut().find(|r| r.id == transfer_id)
+                                    {
+                                        rec.dismissed_toast = true;
+                                        cx.notify();
+                                    }
+                                });
+                            }
+                        });
+                    })
+                    .detach();
+                }
                 cx.notify();
             }
             RfbEvent::Error(err) => {
@@ -2068,6 +2297,15 @@ impl Render for ScreenView {
             && !self.special_keys_open
             && (self.keyboard_capture || is_fullscreen);
 
+        let drop_accent = self.theme.accent;
+        let visible_toasts: Vec<FileTransferRecord> = self
+            .file_transfers
+            .iter()
+            .filter(|r| !r.dismissed_toast)
+            .take(3)
+            .cloned()
+            .collect();
+
         div()
             .id("screen-view-root")
             .size_full()
@@ -2094,7 +2332,151 @@ impl Render for ScreenView {
                     .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
                     .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
                     .on_scroll(cx.listener(Self::on_scroll))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.border_2().border_color(drop_accent)
+                    })
+                    .on_drop::<ExternalPaths>(cx.listener(Self::on_external_file_drop))
                     .child(ScreenCanvasElement { view: entity })
+                    .when(!visible_toasts.is_empty(), |el| {
+                        let theme = &self.theme;
+                        el.child(
+                            div()
+                                .id("file-transfer-toasts")
+                                .occlude()
+                                .absolute()
+                                .bottom(px(14.0))
+                                .right(px(14.0))
+                                .w(px(300.0))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .children(visible_toasts.into_iter().map(|rec| {
+                                    let tid = rec.id;
+                                    let status_line = if let Some(ref err) = rec.error {
+                                        err.clone()
+                                    } else if rec.finished {
+                                        match rec.direction {
+                                            FileTransferDirection::Upload => format!(
+                                                "Sent to {}",
+                                                rec.remote_dest.as_deref().unwrap_or("Mac")
+                                            ),
+                                            FileTransferDirection::Download => rec
+                                                .local_path
+                                                .as_ref()
+                                                .map(|p| format!("Saved: {}", p.display()))
+                                                .unwrap_or_else(|| "Downloaded".to_string()),
+                                        }
+                                    } else {
+                                        let verb = match rec.direction {
+                                            FileTransferDirection::Upload => "Sending",
+                                            FileTransferDirection::Download => "Downloading",
+                                        };
+                                        format!("{verb} · {:.0}%", rec.percent)
+                                    };
+                                    let pct_frac = (rec.percent / 100.0).clamp(0.0, 1.0) as f32;
+                                    div()
+                                        .id(("ft-toast", tid))
+                                        .p(px(10.0))
+                                        .rounded(px(10.0))
+                                        .bg(theme.card_bg)
+                                        .border_1()
+                                        .border_color(if rec.error.is_some() {
+                                            theme.status_error
+                                        } else {
+                                            theme.border
+                                        })
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(5.0))
+                                        .child(
+                                            div()
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(8.0))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .overflow_hidden()
+                                                        .whitespace_nowrap()
+                                                        .truncate()
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_primary)
+                                                        .child(SharedString::from(rec.name)),
+                                                )
+                                                .child(if !rec.finished {
+                                                    div()
+                                                        .id(("ft-toast-cancel", tid))
+                                                        .px(px(6.0))
+                                                        .py(px(1.0))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.tab_hover_bg)
+                                                        .text_size(px(10.5))
+                                                        .text_color(theme.text_secondary)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                this.cancel_file_transfer(tid, cx);
+                                                            },
+                                                        ))
+                                                        .child("Cancel")
+                                                } else {
+                                                    div()
+                                                        .id(("ft-toast-dismiss", tid))
+                                                        .px(px(5.0))
+                                                        .text_size(px(12.0))
+                                                        .text_color(theme.text_muted)
+                                                        .cursor_pointer()
+                                                        .on_click(cx.listener(
+                                                            move |this, _, _, cx| {
+                                                                if let Some(r) = this
+                                                                    .file_transfers
+                                                                    .iter_mut()
+                                                                    .find(|r| r.id == tid)
+                                                                {
+                                                                    r.dismissed_toast = true;
+                                                                    cx.notify();
+                                                                }
+                                                            },
+                                                        ))
+                                                        .child("×")
+                                                }),
+                                        )
+                                        .child(
+                                            div()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .truncate()
+                                                .text_size(px(11.0))
+                                                .text_color(if rec.error.is_some() {
+                                                    theme.status_error
+                                                } else if rec.finished {
+                                                    theme.status_connected
+                                                } else {
+                                                    theme.text_muted
+                                                })
+                                                .child(SharedString::from(status_line)),
+                                        )
+                                        .when(!rec.finished, |bar| {
+                                            bar.child(
+                                                div()
+                                                    .w_full()
+                                                    .h(px(4.0))
+                                                    .rounded_full()
+                                                    .bg(theme.input_bg)
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(relative(pct_frac))
+                                                            .bg(theme.accent),
+                                                    ),
+                                            )
+                                        })
+                                })),
+                        )
+                    })
                     .when(is_fullscreen && self.fullscreen_hud_visible, |el| {
                         el.child(
                             div()

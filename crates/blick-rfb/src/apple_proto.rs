@@ -17,6 +17,7 @@ pub mod srv_msg {
     pub const MISC_STATUS: u8 = 0x14;
     pub const PASTEBOARD_DATA: u8 = 0x1f;
     pub const SERVER_SENT_DRAG: u8 = 0x20;
+    pub const FILE_COPY: u8 = 0x22;
     pub const USER_REQUEST: u8 = 0x23;
 }
 
@@ -33,6 +34,7 @@ pub mod cli_msg {
     pub const SET_DISPLAY_CONFIGURATION: u8 = 0x1d;
     pub const PASTEBOARD_DATA: u8 = 0x1f;
     pub const VIEWER_INFO: u8 = 0x21;
+    pub const FILE_COPY: u8 = 0x22;
 }
 
 /// Virtual display mode requested via `SetDisplayConfiguration` (`0x1d`).
@@ -541,11 +543,11 @@ pub fn viewer_info() -> [u8; 66] {
     msg[22..26].copy_from_slice(&26u32.to_be_bytes());
     msg[26..30].copy_from_slice(&6u32.to_be_bytes());
     msg[30..34].copy_from_slice(&2u32.to_be_bytes());
-    // 32-byte server-message capability bitmap (enables MiscStatus & standard notifications)
+    // 32-byte server-message capability bitmap (enables MiscStatus, Pasteboard, FileCopy 0x22)
     msg[34] = 0xb0;
     msg[36] = 0x0c;
     msg[37] = 0x03;
-    msg[38] = 0x90;
+    msg[38] = 0xb0;
     msg[44] = 0x40;
     msg
 }

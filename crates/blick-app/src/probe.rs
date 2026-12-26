@@ -10,7 +10,9 @@ use std::fs;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use blick_rfb::{ConnectionConfig, MediaCodec, QualityProfile, RfbEvent, RfbSession};
+use blick_rfb::{
+    ConnectionConfig, FileTransferDirection, MediaCodec, QualityProfile, RfbEvent, RfbSession,
+};
 use serde::Serialize;
 
 #[cfg(target_os = "macos")]
@@ -39,6 +41,7 @@ struct ProbeOptions {
     virtual_display: bool,
     resize_test: bool,
     clipboard_test: bool,
+    file_transfer_test: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -75,6 +78,9 @@ struct PhaseReport {
     hp_fallback: Option<String>,
     clipboard_png_sent: bool,
     clipboard_events_rx: u64,
+    supports_file_copy: bool,
+    file_upload_result: Option<String>,
+    file_download_result: Option<String>,
     last_encoding: String,
     peak_fps: u32,
     error: Option<String>,
@@ -205,6 +211,7 @@ async fn run_phase(
     let mut apple_889 = false;
     let mut encrypted = false;
     let mut supports_vd = false;
+    let mut supports_fc = false;
     let mut on_vd = false;
     let mut density = 1.0f32;
     let mut final_w = 0u32;
@@ -235,6 +242,11 @@ async fn run_phase(
     let mut resize_turnaround_ms: Option<u64> = None;
     let mut clipboard_png_sent = false;
     let mut clipboard_events_rx = 0u64;
+    let mut fc_upload_started = false;
+    let mut fc_upload_result: Option<String> = None;
+    let mut fc_download_result: Option<String> = None;
+    let mut fc_tmp_dir: Option<PathBuf> = None;
+    let fc_payload = b"Blick live RFB 003.889 port-5900 file transfer probe payload!\n";
 
     let deadline = Instant::now() + Duration::from_secs(opts.duration_secs.max(3));
     let resize_at = Instant::now() + Duration::from_secs((opts.duration_secs / 2).max(2));
@@ -269,6 +281,19 @@ async fn run_phase(
             clipboard_png_sent = true;
         }
 
+        if opts.file_transfer_test && !fc_upload_started && supports_fc && first_frame_ms.is_some() {
+            let tmp = std::env::temp_dir().join(format!("blick-probe-fc-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&tmp);
+            if fs::create_dir_all(&tmp).is_ok() {
+                let src = tmp.join("blick-probe-test.txt");
+                if fs::write(&src, fc_payload).is_ok() {
+                    let _ = session.upload_path(src, "/tmp");
+                    fc_tmp_dir = Some(tmp);
+                    fc_upload_started = true;
+                }
+            }
+        }
+
         let remaining = deadline.saturating_duration_since(now).min(Duration::from_millis(250));
         match tokio::time::timeout(remaining, event_rx.recv()).await {
             Ok(Some(ev)) => match ev {
@@ -276,12 +301,51 @@ async fn run_phase(
                 RfbEvent::ClipboardText(_) | RfbEvent::ClipboardImagePng(_) => {
                     clipboard_events_rx += 1;
                 }
+                RfbEvent::FileTransferProgress { .. } => {}
+                RfbEvent::FileTransferCompleted {
+                    direction,
+                    final_name,
+                    local_path,
+                    error,
+                    ..
+                } => match direction {
+                    FileTransferDirection::Upload => {
+                        fc_upload_result = Some(match error {
+                            Some(e) => format!("ERR: {e}"),
+                            None => {
+                                // Immediately download the exact file back from /tmp to verify bidirectional!
+                                if let Some(ref tmp) = fc_tmp_dir {
+                                    let dl_dir = tmp.join("dl");
+                                    let _ = fs::create_dir_all(&dl_dir);
+                                    let _ = session.download_path(
+                                        format!("/tmp/{final_name}"),
+                                        dl_dir,
+                                    );
+                                }
+                                format!("OK: saved as /tmp/{final_name}")
+                            }
+                        });
+                    }
+                    FileTransferDirection::Download => {
+                        fc_download_result = Some(match error {
+                            Some(e) => format!("ERR: {e}"),
+                            None => {
+                                let verified = local_path
+                                    .as_ref()
+                                    .and_then(|p| fs::read(p).ok())
+                                    .is_some_and(|b| b == fc_payload);
+                                format!("OK: {final_name} (byte_match={verified})")
+                            }
+                        });
+                    }
+                },
                 RfbEvent::Connected {
                     width,
                     height,
                     apple_889: is_889,
                     encrypted: enc,
                     supports_virtual_display,
+                    supports_file_copy,
                     ..
                 } => {
                     connected_ms = Some(t0.elapsed().as_millis() as u64);
@@ -290,6 +354,7 @@ async fn run_phase(
                     apple_889 = is_889;
                     encrypted = enc;
                     supports_vd = supports_virtual_display;
+                    supports_fc = supports_file_copy;
                 }
                 RfbEvent::DisplayModeChanged {
                     on_virtual_display,
@@ -455,6 +520,10 @@ async fn run_phase(
         ));
     }
 
+    if let Some(ref tmp) = fc_tmp_dir {
+        let _ = fs::remove_dir_all(tmp);
+    }
+
     PhaseReport {
         phase: phase_name.to_string(),
         high_performance,
@@ -488,6 +557,9 @@ async fn run_phase(
         hp_fallback,
         clipboard_png_sent,
         clipboard_events_rx,
+        supports_file_copy: supports_fc,
+        file_upload_result: fc_upload_result,
+        file_download_result: fc_download_result,
         last_encoding,
         peak_fps,
         error,
@@ -543,6 +615,12 @@ fn print_phase_report(rep: &PhaseReport) {
         println!(
             "  Clipboard:  png_sent={} events_rx={}",
             rep.clipboard_png_sent, rep.clipboard_events_rx
+        );
+    }
+    if rep.file_upload_result.is_some() || rep.file_download_result.is_some() || rep.supports_file_copy {
+        println!(
+            "  FileCopy:   supported={} upload={:?} download={:?}",
+            rep.supports_file_copy, rep.file_upload_result, rep.file_download_result
         );
     }
     println!("  Profiler:   {}", rep.profiler_summary_path);
@@ -602,6 +680,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
     let mut virtual_display = true;
     let mut resize_test = false;
     let mut clipboard_test = false;
+    let mut file_transfer_test = false;
 
     for arg in args {
         if let Some(v) = arg.strip_prefix("--host=") {
@@ -636,6 +715,8 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
             resize_test = true;
         } else if arg == "--clipboard-test" {
             clipboard_test = true;
+        } else if arg == "--file-transfer-test" {
+            file_transfer_test = true;
         }
     }
 
@@ -663,6 +744,7 @@ fn parse_options(args: &[String]) -> Result<ProbeOptions, String> {
         virtual_display,
         resize_test,
         clipboard_test,
+        file_transfer_test,
     })
 }
 

@@ -9,13 +9,15 @@ pub mod apple_proto;
 pub mod auth;
 pub mod client;
 pub mod decoder;
+pub mod file_copy;
 pub mod framebuffer;
 pub mod keysym;
 pub mod profiler;
 pub mod record;
 
 use std::fmt;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use parking_lot::Mutex;
@@ -26,6 +28,7 @@ use zeroize::Zeroize;
 
 pub use apple_media::{EncodedAudioFrame, EncodedVideoFrame, MediaCodec};
 pub use apple_proto::{ClipboardContent, ClipboardImageFormat};
+pub use file_copy::FileTransferDirection;
 pub use framebuffer::{
     DirtyRect, DirtyTile, FrameDelta, Framebuffer, RemoteCursor, RemoteScreen, TILE_SIZE,
 };
@@ -186,6 +189,20 @@ pub enum RfbCommand {
     },
     /// Enable or disable High Performance 60 fps SRTP video + audio streaming (`1010`).
     SetHighPerformance(bool),
+    /// Upload a local file or directory over native Apple `0x22` File Copy into `remote_dest_dir`.
+    UploadPath {
+        transfer_id: u32,
+        local_path: PathBuf,
+        remote_dest_dir: String,
+    },
+    /// Download a remote file or directory over native Apple `0x22` File Copy into `local_dest_dir`.
+    DownloadPath {
+        transfer_id: u32,
+        remote_path: String,
+        local_dest_dir: PathBuf,
+    },
+    /// Cancel an active native Apple `0x22` file transfer.
+    CancelFileTransfer(u32),
     Disconnect,
 }
 
@@ -221,6 +238,7 @@ pub enum RfbEvent {
         apple_889: bool,
         encrypted: bool,
         supports_virtual_display: bool,
+        supports_file_copy: bool,
     },
     DisplayModeChanged {
         on_virtual_display: bool,
@@ -242,6 +260,21 @@ pub enum RfbEvent {
     MediaVideoFrame(EncodedVideoFrame),
     MediaAudioFrame(EncodedAudioFrame),
     MediaStreamFallback(String),
+    FileTransferProgress {
+        transfer_id: u32,
+        direction: FileTransferDirection,
+        name: String,
+        bytes_done: u64,
+        total_bytes: u64,
+        percent: f64,
+    },
+    FileTransferCompleted {
+        transfer_id: u32,
+        direction: FileTransferDirection,
+        final_name: String,
+        local_path: Option<PathBuf>,
+        error: Option<String>,
+    },
     Error(String),
     Disconnected,
 }
@@ -252,6 +285,7 @@ pub struct RfbSession {
     fb_gen: Arc<AtomicU64>,
     cmd_tx: mpsc::UnboundedSender<RfbCommand>,
     profiler: Arc<SessionProfiler>,
+    next_transfer_id: AtomicU32,
 }
 
 impl RfbSession {
@@ -282,6 +316,7 @@ impl RfbSession {
                 fb_gen,
                 cmd_tx,
                 profiler,
+                next_transfer_id: AtomicU32::new(1),
             },
             event_rx,
         )
@@ -487,6 +522,35 @@ impl RfbSession {
     /// Enable or disable High Performance 60 fps hardware video + audio streaming (`1010`).
     pub fn set_high_performance(&self, enabled: bool) {
         let _ = self.cmd_tx.send(RfbCommand::SetHighPerformance(enabled));
+    }
+
+    /// Start uploading a local file or directory over native Apple `0x22` File Copy into
+    /// `remote_dest_dir` (e.g. `"~/Desktop"` or `"~/Downloads"`). Returns the `transfer_id`.
+    pub fn upload_path(&self, local_path: PathBuf, remote_dest_dir: impl Into<String>) -> u32 {
+        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let _ = self.cmd_tx.send(RfbCommand::UploadPath {
+            transfer_id,
+            local_path,
+            remote_dest_dir: remote_dest_dir.into(),
+        });
+        transfer_id
+    }
+
+    /// Start downloading a remote file or directory over native Apple `0x22` File Copy into
+    /// `local_dest_dir`. Returns the `transfer_id`.
+    pub fn download_path(&self, remote_path: impl Into<String>, local_dest_dir: PathBuf) -> u32 {
+        let transfer_id = self.next_transfer_id.fetch_add(1, Ordering::Relaxed).max(1);
+        let _ = self.cmd_tx.send(RfbCommand::DownloadPath {
+            transfer_id,
+            remote_path: remote_path.into(),
+            local_dest_dir,
+        });
+        transfer_id
+    }
+
+    /// Cancel an active native Apple `0x22` file transfer.
+    pub fn cancel_file_transfer(&self, transfer_id: u32) {
+        let _ = self.cmd_tx.send(RfbCommand::CancelFileTransfer(transfer_id));
     }
 
     /// Gracefully close the RFB connection.

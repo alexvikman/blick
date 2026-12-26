@@ -260,6 +260,8 @@ impl ObserveGridView {
             | RfbEvent::DisplayModeChanged { .. }
             | RfbEvent::ClipboardText(_)
             | RfbEvent::ClipboardImagePng(_)
+            | RfbEvent::FileTransferProgress { .. }
+            | RfbEvent::FileTransferCompleted { .. }
             | RfbEvent::Bell
             | RfbEvent::MediaStreamActive { .. }
             | RfbEvent::MediaVideoFrame(_)
