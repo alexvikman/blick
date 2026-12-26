@@ -1018,6 +1018,42 @@ fn percentiles_str(samples: &[u64]) -> String {
     )
 }
 
+fn open_private_log_file(path: &std::path::Path) -> Option<File> {
+    if let Some(parent) = path.parent() {
+        match fs::symlink_metadata(parent) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => return None,
+            Ok(_) => {}
+            Err(_) => {
+                fs::create_dir_all(parent).ok()?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+    }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && (meta.file_type().is_symlink() || !meta.is_file())
+    {
+        return None;
+    }
+    let mut opts = fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path).ok()
+}
+
+fn write_private_summary(path: &std::path::Path, content: &str) {
+    if let Some(mut f) = open_private_log_file(path) {
+        let _ = f.write_all(content.as_bytes());
+    }
+}
+
 fn run_writer_thread(
     host: String,
     jsonl_path: PathBuf,
@@ -1025,10 +1061,7 @@ fn run_writer_thread(
     record_start_ms: u64,
     rx: mpsc::Receiver<ProfilerMsg>,
 ) {
-    if let Some(parent) = jsonl_path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
-    let mut writer = File::create(&jsonl_path).ok().map(BufWriter::new);
+    let mut writer = open_private_log_file(&jsonl_path).map(BufWriter::new);
     let mut agg = Aggregator::new(record_start_ms);
     let mut written = 0usize;
     let mut last_flush = Instant::now();
@@ -1068,7 +1101,7 @@ fn run_writer_thread(
                     if let Some(ref mut w) = writer {
                         let _ = w.flush();
                     }
-                    let _ = fs::write(&summary_path, agg.render_summary(&host));
+                    write_private_summary(&summary_path, &agg.render_summary(&host));
                     last_flush = Instant::now();
                 }
             }
@@ -1076,7 +1109,7 @@ fn run_writer_thread(
                 if let Some(ref mut w) = writer {
                     let _ = w.flush();
                 }
-                let _ = fs::write(&summary_path, agg.render_summary(&host));
+                write_private_summary(&summary_path, &agg.render_summary(&host));
                 last_flush = Instant::now();
             }
         }
@@ -1085,7 +1118,7 @@ fn run_writer_thread(
     if let Some(ref mut w) = writer {
         let _ = w.flush();
     }
-    let _ = fs::write(&summary_path, agg.render_summary(&host));
+    write_private_summary(&summary_path, &agg.render_summary(&host));
 }
 
 #[cfg(test)]

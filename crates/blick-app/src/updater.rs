@@ -1362,9 +1362,13 @@ fn install_mac_app(app: &Path, release: &ReleaseInfo, zip_bytes: &[u8]) -> Resul
 #[cfg(target_os = "windows")]
 fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<(), String> {
     const ALLOWLIST: &[&str] = &["blick.exe", "README.md", "LICENSE"];
+    const MAX_ENTRIES: usize = 512;
     let dir = exe.parent().ok_or("executable has no parent directory")?;
     let mut archive = zip::ZipArchive::new(Cursor::new(zip_bytes))
         .map_err(|e| format!("invalid Windows update zip: {e}"))?;
+    if archive.is_empty() || archive.len() > MAX_ENTRIES {
+        return Err(format!("unexpected Windows update zip entry count: {}", archive.len()));
+    }
 
     let mut extracted: Vec<(&'static str, Vec<u8>)> = Vec::new();
     let mut total_bytes: usize = 0;
@@ -1378,13 +1382,19 @@ fn install_windows_portable_zip(exe: &Path, zip_bytes: &[u8]) -> Result<(), Stri
         if entry.is_symlink() {
             return Err("refusing symlink in Windows update archive".to_string());
         }
-        let raw_name = entry.name().to_string();
+        let Some(enclosed) = entry.enclosed_name() else {
+            return Err("refusing unsafe path inside Windows update archive".to_string());
+        };
+        let raw_name = enclosed.to_string_lossy().into_owned();
         let Some(&allowed) = ALLOWLIST
             .iter()
             .find(|&&ok| ok.eq_ignore_ascii_case(&raw_name))
         else {
             continue;
         };
+        if extracted.iter().any(|(seen, _)| *seen == allowed) {
+            return Err(format!("refusing duplicate {allowed} entry in Windows update archive"));
+        }
         let remaining = MAX_PACKAGE_BYTES.saturating_sub(total_bytes);
         let mut buf = Vec::new();
         entry

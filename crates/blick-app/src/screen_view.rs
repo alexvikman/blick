@@ -1819,6 +1819,9 @@ impl ScreenView {
                 cx.notify();
             }
             RfbEvent::ClipboardText(text) => {
+                if text.len() > 4 * 1024 * 1024 {
+                    return;
+                }
                 let fp = ClipboardFingerprint::Text(fnv1a_64(text.as_bytes()));
                 if self.sync_clipboard && self.last_synced_clipboard != Some(fp) {
                     self.last_synced_clipboard = Some(fp);
@@ -1827,6 +1830,13 @@ impl ScreenView {
                 }
             }
             RfbEvent::ClipboardImagePng(png) => {
+                const PNG_MAGIC: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
+                if png.len() < PNG_MAGIC.len()
+                    || png.len() > 20 * 1024 * 1024
+                    || &png[..8] != PNG_MAGIC
+                {
+                    return;
+                }
                 let png_hash = fnv1a_64(&png);
                 let fp = ClipboardFingerprint::Image(png_hash);
                 if self.sync_clipboard

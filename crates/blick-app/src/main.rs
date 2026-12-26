@@ -78,13 +78,38 @@ fn init_logging(cli_args: &[String]) {
         let log_dir = dirs::config_dir()
             .unwrap_or_else(|| std::path::PathBuf::from("."))
             .join("Blick");
-        let _ = std::fs::create_dir_all(&log_dir);
+        let dir_ok = match std::fs::symlink_metadata(&log_dir) {
+            Ok(meta) => !meta.file_type().is_symlink() && meta.is_dir(),
+            Err(_) => {
+                if std::fs::create_dir_all(&log_dir).is_ok() {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(
+                            &log_dir,
+                            std::fs::Permissions::from_mode(0o700),
+                        );
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        };
         let log_path = log_dir.join("debug.log");
-        if let Ok(file) = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
-            .open(&log_path)
+        let log_not_symlink = std::fs::symlink_metadata(&log_path)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(true);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if dir_ok
+            && log_not_symlink
+            && let Ok(file) = opts.open(&log_path)
         {
             let shared = std::sync::Arc::new(std::sync::Mutex::new(file));
             tracing_subscriber::fmt()

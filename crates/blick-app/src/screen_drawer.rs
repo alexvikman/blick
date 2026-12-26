@@ -13,14 +13,27 @@ use crate::theme::Theme;
 /// Open Blick's local config/logs folder in Finder (macOS) or Explorer (Windows).
 pub fn open_logs_folder() {
     let dir = LocalAppConfig::config_dir();
-    let _ = std::fs::create_dir_all(&dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return;
+        }
+    } else if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
     #[cfg(target_os = "macos")]
     {
-        let _ = std::process::Command::new("open").arg(&dir).spawn();
+        let _ = std::process::Command::new("/usr/bin/open")
+            .arg(&dir)
+            .spawn();
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+        let explorer = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"))
+            .join("explorer.exe");
+        let _ = std::process::Command::new(explorer).arg(&dir).spawn();
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
