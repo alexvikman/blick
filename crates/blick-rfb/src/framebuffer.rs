@@ -977,23 +977,41 @@ impl Framebuffer {
                 let padded_w = (tw + BORDER * 2) as usize;
                 let padded_h = (th + BORDER * 2) as usize;
                 let padded_row_bytes = padded_w * 4;
-                let max_x = (self.width - 1) as isize;
                 let max_y = (self.height - 1) as isize;
 
                 let mut buf = Vec::with_capacity(padded_row_bytes * padded_h);
                 let inner_bytes = (tw as usize) * 4;
-                let left_off = (((px as isize) - 1).clamp(0, max_x) as usize) * 4;
                 let inner_off = (px as usize) * 4;
-                let right_off = (((px + tw) as isize).clamp(0, max_x) as usize) * 4;
+                let has_left = px > 0;
+                let has_right = px + tw < self.width;
+                let left_off = if has_left { inner_off - 4 } else { 0 };
+                let right_off = if has_right {
+                    inner_off + inner_bytes
+                } else {
+                    (self.width as usize - 1) * 4
+                };
 
-                for dst_row in 0..padded_h {
-                    let sy = ((py as isize) + (dst_row as isize) - (BORDER as isize)).clamp(0, max_y) as usize;
-                    let src_row = &self.pixels[sy * stride..(sy + 1) * stride];
+                if has_left && has_right {
+                    // Fast path for interior tiles: copy left gutter + interior + right gutter
+                    // in one contiguous slice per row instead of 3 separate `extend_from_slice` calls.
+                    let span_start = inner_off - 4;
+                    let span_end = span_start + padded_row_bytes;
+                    for dst_row in 0..padded_h {
+                        let sy = ((py as isize) + (dst_row as isize) - (BORDER as isize))
+                            .clamp(0, max_y) as usize;
+                        let row_base = sy * stride;
+                        buf.extend_from_slice(&self.pixels[row_base + span_start..row_base + span_end]);
+                    }
+                } else {
+                    for dst_row in 0..padded_h {
+                        let sy = ((py as isize) + (dst_row as isize) - (BORDER as isize))
+                            .clamp(0, max_y) as usize;
+                        let src_row = &self.pixels[sy * stride..(sy + 1) * stride];
 
-                    // Left 1-px neighbor, interior `tw` pixels, and right 1-px neighbor without prior zero-fill.
-                    buf.extend_from_slice(&src_row[left_off..left_off + 4]);
-                    buf.extend_from_slice(&src_row[inner_off..inner_off + inner_bytes]);
-                    buf.extend_from_slice(&src_row[right_off..right_off + 4]);
+                        buf.extend_from_slice(&src_row[left_off..left_off + 4]);
+                        buf.extend_from_slice(&src_row[inner_off..inner_off + inner_bytes]);
+                        buf.extend_from_slice(&src_row[right_off..right_off + 4]);
+                    }
                 }
 
                 out.push(DirtyTile {

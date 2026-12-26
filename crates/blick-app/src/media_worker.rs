@@ -752,21 +752,26 @@ impl Nv12TileDiffCache {
             self.row_changed[..tiles_x].fill(false);
             self.row_edges[..tiles_x].fill(0);
 
-            // Single-pass sequential row-major Y scan: skips unchanged rows across the entire
-            // width (e.g. 3840 px ultrawide) in one SIMD memcmp without striding across tiles.
+            // Single-pass sequential row-major Y scan: skip unchanged rows in one SIMD memcmp
+            // during sparse updates, and bypass the full-row pre-check when the previous row was
+            // heavily modified (avoiding double-reading full-motion frames).
+            let mut prev_row_heavy = false;
+            let heavy_threshold = (tiles_x / 2).max(1);
             for r in 0..th {
                 let sy = py0 + r;
                 let src_full = &y_plane[sy * y_stride..sy * y_stride + even_w];
                 let dst_full = &mut self.y[sy * even_w..(sy + 1) * even_w];
-                if dst_full == src_full {
+                if !prev_row_heavy && dst_full == src_full {
                     continue;
                 }
+                let mut row_hits = 0usize;
                 for tx in 0..tiles_x {
                     let px0 = tx * tile_sz;
                     let tw = (even_w - px0).min(tile_sz);
                     let src_seg = &src_full[px0..px0 + tw];
                     let dst_seg = &mut dst_full[px0..px0 + tw];
                     if dst_seg != src_seg {
+                        row_hits += 1;
                         self.row_changed[tx] = true;
                         let mut e = self.row_edges[tx];
                         if r == 0 {
@@ -785,22 +790,26 @@ impl Nv12TileDiffCache {
                         dst_seg.copy_from_slice(src_seg);
                     }
                 }
+                prev_row_heavy = row_hits >= heavy_threshold;
             }
 
             // Single-pass sequential row-major UV scan.
+            let mut prev_uv_heavy = false;
             for ur in 0..uv_th {
                 let suy = uv_py0 + ur;
                 let src_full = &uv_plane[suy * uv_stride..suy * uv_stride + even_w];
                 let dst_full = &mut self.uv[suy * even_w..(suy + 1) * even_w];
-                if dst_full == src_full {
+                if !prev_uv_heavy && dst_full == src_full {
                     continue;
                 }
+                let mut row_hits = 0usize;
                 for tx in 0..tiles_x {
                     let px0 = tx * tile_sz;
                     let tw = (even_w - px0).min(tile_sz);
                     let src_seg = &src_full[px0..px0 + tw];
                     let dst_seg = &mut dst_full[px0..px0 + tw];
                     if dst_seg != src_seg {
+                        row_hits += 1;
                         self.row_changed[tx] = true;
                         let mut e = self.row_edges[tx];
                         if ur == 0 {
@@ -819,6 +828,7 @@ impl Nv12TileDiffCache {
                         dst_seg.copy_from_slice(src_seg);
                     }
                 }
+                prev_uv_heavy = row_hits >= heavy_threshold;
             }
 
             for tx in 0..tiles_x {
@@ -1044,10 +1054,17 @@ pub fn nv12_to_bgra_subrect(
     #[cfg(target_arch = "x86_64")]
     if is_x86_feature_detected!("avx2") {
         unsafe {
-            nv12_to_bgra_subrect_avx2(
-                y_plane, y_stride, uv_plane, uv_stride, x0, y0, rect_w, rect_h, color, dst,
-                dst_stride,
-            );
+            if color.full_range {
+                nv12_to_bgra_subrect_avx2_full_range(
+                    y_plane, y_stride, uv_plane, uv_stride, x0, y0, rect_w, rect_h, color, dst,
+                    dst_stride,
+                );
+            } else {
+                nv12_to_bgra_subrect_avx2(
+                    y_plane, y_stride, uv_plane, uv_stride, x0, y0, rect_w, rect_h, color, dst,
+                    dst_stride,
+                );
+            }
         }
         return;
     }
@@ -1120,6 +1137,180 @@ fn nv12_to_bgra_subrect_scalar(
             dst1[o1] = ((c11 + b_c) >> 8).clamp(0, 255) as u8;
             dst1[o1 + 1] = ((c11 + g_c) >> 8).clamp(0, 255) as u8;
             dst1[o1 + 2] = ((c11 + r_c) >> 8).clamp(0, 255) as u8;
+            dst1[o1 + 3] = 255;
+
+            col += 2;
+        }
+        r += 2;
+    }
+}
+
+/// 16-pixels-per-row (32 pixels per 2-row loop) AVX2 fast path for full-range NV12
+/// (both BT.709 and BT.601 — used by all Apple macOS Screen Sharing streams).
+///
+/// Exploits the exact integer identity `((Y * 256 + delta) >> 8) == Y + (delta >> 8)` to
+/// compute 8 chroma offsets once per 16×2 block, add in 16-wide `i16`, and saturate to `u8`
+/// via `vpackuswb` (bit-for-bit identical to the scalar reference).
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+#[allow(clippy::too_many_arguments)]
+unsafe fn nv12_to_bgra_subrect_avx2_full_range(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    x0: usize,
+    y0: usize,
+    rect_w: usize,
+    rect_h: usize,
+    color: Nv12ColorSpace,
+    dst: &mut [u8],
+    dst_stride: usize,
+) {
+    use std::arch::x86_64::*;
+
+    let even_w = rect_w & !1;
+    let even_h = rect_h & !1;
+    let simd_w = even_w & !15;
+    let (_, _, r_cr, g_cb, g_cr, b_cb) = nv12_color_coeffs(color);
+
+    let v_128 = _mm256_set1_epi32(128);
+    let v_ff = _mm256_set1_epi8(-1);
+    let v_r_cr = _mm256_set1_epi32(r_cr);
+    let v_g_cb = _mm256_set1_epi32(g_cb);
+    let v_g_cr = _mm256_set1_epi32(g_cr);
+    let v_b_cb = _mm256_set1_epi32(b_cb);
+    let cb_deint = _mm_setr_epi8(0, 2, 4, 6, 8, 10, 12, 14, -1, -1, -1, -1, -1, -1, -1, -1);
+    let cr_deint = _mm_setr_epi8(1, 3, 5, 7, 9, 11, 13, 15, -1, -1, -1, -1, -1, -1, -1, -1);
+
+    let mut r = 0usize;
+    while r < even_h {
+        let sy = y0 + r;
+        let y_row0 = &y_plane[sy * y_stride + x0..sy * y_stride + x0 + even_w];
+        let y_row1 = &y_plane[(sy + 1) * y_stride + x0..(sy + 1) * y_stride + x0 + even_w];
+        let uv_row = &uv_plane[(sy >> 1) * uv_stride + x0..(sy >> 1) * uv_stride + x0 + even_w];
+        let (row0_full, row1_full) =
+            dst[sy * dst_stride..(sy + 2) * dst_stride].split_at_mut(dst_stride);
+        let dst0 = &mut row0_full[x0 * 4..(x0 + even_w) * 4];
+        let dst1 = &mut row1_full[x0 * 4..(x0 + even_w) * 4];
+
+        let y0_ptr = y_row0.as_ptr();
+        let y1_ptr = y_row1.as_ptr();
+        let uv_ptr = uv_row.as_ptr();
+        let dst0_ptr = dst0.as_mut_ptr();
+        let dst1_ptr = dst1.as_mut_ptr();
+
+        let mut col = 0usize;
+        while col < simd_w {
+            unsafe {
+                // Load 8 Cb/Cr pairs (16 bytes) and compute 8 exact chroma deltas in i32.
+                let uv16 = _mm_loadu_si128(uv_ptr.add(col).cast());
+                let cb = _mm256_sub_epi32(
+                    _mm256_cvtepu8_epi32(_mm_shuffle_epi8(uv16, cb_deint)),
+                    v_128,
+                );
+                let cr = _mm256_sub_epi32(
+                    _mm256_cvtepu8_epi32(_mm_shuffle_epi8(uv16, cr_deint)),
+                    v_128,
+                );
+
+                let dr32 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(cr, v_r_cr), v_128), 8);
+                let dg32 = _mm256_srai_epi32(
+                    _mm256_add_epi32(
+                        _mm256_add_epi32(_mm256_mullo_epi32(cb, v_g_cb), _mm256_mullo_epi32(cr, v_g_cr)),
+                        v_128,
+                    ),
+                    8,
+                );
+                let db32 = _mm256_srai_epi32(_mm256_add_epi32(_mm256_mullo_epi32(cb, v_b_cb), v_128), 8);
+
+                // Duplicate each of the 8 chroma deltas into 2 adjacent i16 lanes -> 16 pixels.
+                let dr_p = _mm256_packs_epi32(dr32, dr32);
+                let dr16 = _mm256_unpacklo_epi16(dr_p, dr_p);
+                let dg_p = _mm256_packs_epi32(dg32, dg32);
+                let dg16 = _mm256_unpacklo_epi16(dg_p, dg_p);
+                let db_p = _mm256_packs_epi32(db32, db32);
+                let db16 = _mm256_unpacklo_epi16(db_p, db_p);
+
+                // Row 0: 16 pixels (64 BGRA bytes)
+                let y0_16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(y0_ptr.add(col).cast()));
+                let b0 = _mm256_add_epi16(y0_16, db16);
+                let g0 = _mm256_add_epi16(y0_16, dg16);
+                let r0 = _mm256_add_epi16(y0_16, dr16);
+                let b0_8 = _mm256_packus_epi16(b0, b0);
+                let g0_8 = _mm256_packus_epi16(g0, g0);
+                let r0_8 = _mm256_packus_epi16(r0, r0);
+                let bg0 = _mm256_unpacklo_epi8(b0_8, g0_8);
+                let ra0 = _mm256_unpacklo_epi8(r0_8, v_ff);
+                let lo0 = _mm256_unpacklo_epi16(bg0, ra0);
+                let hi0 = _mm256_unpackhi_epi16(bg0, ra0);
+                _mm256_storeu_si256(
+                    dst0_ptr.add(col * 4).cast(),
+                    _mm256_permute2x128_si256::<0x20>(lo0, hi0),
+                );
+                _mm256_storeu_si256(
+                    dst0_ptr.add(col * 4 + 32).cast(),
+                    _mm256_permute2x128_si256::<0x31>(lo0, hi0),
+                );
+
+                // Row 1: 16 pixels (64 BGRA bytes) reusing the exact same chroma deltas
+                let y1_16 = _mm256_cvtepu8_epi16(_mm_loadu_si128(y1_ptr.add(col).cast()));
+                let b1 = _mm256_add_epi16(y1_16, db16);
+                let g1 = _mm256_add_epi16(y1_16, dg16);
+                let r1 = _mm256_add_epi16(y1_16, dr16);
+                let b1_8 = _mm256_packus_epi16(b1, b1);
+                let g1_8 = _mm256_packus_epi16(g1, g1);
+                let r1_8 = _mm256_packus_epi16(r1, r1);
+                let bg1 = _mm256_unpacklo_epi8(b1_8, g1_8);
+                let ra1 = _mm256_unpacklo_epi8(r1_8, v_ff);
+                let lo1 = _mm256_unpacklo_epi16(bg1, ra1);
+                let hi1 = _mm256_unpackhi_epi16(bg1, ra1);
+                _mm256_storeu_si256(
+                    dst1_ptr.add(col * 4).cast(),
+                    _mm256_permute2x128_si256::<0x20>(lo1, hi1),
+                );
+                _mm256_storeu_si256(
+                    dst1_ptr.add(col * 4 + 32).cast(),
+                    _mm256_permute2x128_si256::<0x31>(lo1, hi1),
+                );
+            }
+            col += 16;
+        }
+
+        // Scalar tail for remaining <16 columns
+        while col < even_w {
+            let cb = i32::from(uv_row[col]) - 128;
+            let cr = i32::from(uv_row[col + 1]) - 128;
+
+            let r_c = (r_cr * cr + 128) >> 8;
+            let g_c = (g_cb * cb + g_cr * cr + 128) >> 8;
+            let b_c = (b_cb * cb + 128) >> 8;
+
+            let o0 = col * 4;
+            let o1 = o0 + 4;
+
+            let y00 = i32::from(y_row0[col]);
+            dst0[o0] = (y00 + b_c).clamp(0, 255) as u8;
+            dst0[o0 + 1] = (y00 + g_c).clamp(0, 255) as u8;
+            dst0[o0 + 2] = (y00 + r_c).clamp(0, 255) as u8;
+            dst0[o0 + 3] = 255;
+
+            let y01 = i32::from(y_row0[col + 1]);
+            dst0[o1] = (y01 + b_c).clamp(0, 255) as u8;
+            dst0[o1 + 1] = (y01 + g_c).clamp(0, 255) as u8;
+            dst0[o1 + 2] = (y01 + r_c).clamp(0, 255) as u8;
+            dst0[o1 + 3] = 255;
+
+            let y10 = i32::from(y_row1[col]);
+            dst1[o0] = (y10 + b_c).clamp(0, 255) as u8;
+            dst1[o0 + 1] = (y10 + g_c).clamp(0, 255) as u8;
+            dst1[o0 + 2] = (y10 + r_c).clamp(0, 255) as u8;
+            dst1[o0 + 3] = 255;
+
+            let y11 = i32::from(y_row1[col + 1]);
+            dst1[o1] = (y11 + b_c).clamp(0, 255) as u8;
+            dst1[o1 + 1] = (y11 + g_c).clamp(0, 255) as u8;
+            dst1[o1 + 2] = (y11 + r_c).clamp(0, 255) as u8;
             dst1[o1 + 3] = 255;
 
             col += 2;
@@ -1372,10 +1563,10 @@ mod tests {
 
     #[test]
     fn nv12_simd_matches_scalar_bit_for_bit_across_all_color_spaces_and_tail_widths() {
-        // 30x6 exercises multiple 8-px AVX2 chunks plus a 6-px scalar tail and stride > width.
-        let width = 30usize;
+        // 74x6 exercises multiple 16-px & 8-px AVX2 chunks plus a 10-px scalar tail and stride > width.
+        let width = 74usize;
         let height = 6usize;
-        let stride = 32usize;
+        let stride = 80usize;
         let mut y_plane = vec![0u8; stride * height];
         let mut uv_plane = vec![0u8; stride * (height / 2)];
         for (i, b) in y_plane.iter_mut().enumerate() {
@@ -1384,6 +1575,15 @@ mod tests {
         for (i, b) in uv_plane.iter_mut().enumerate() {
             *b = ((i * 53 + 71) & 0xff) as u8;
         }
+        // Inject extreme 0/255 saturation corners to test underflow/overflow clamping.
+        y_plane[0] = 0;
+        y_plane[1] = 255;
+        uv_plane[0] = 0;
+        uv_plane[1] = 255;
+        y_plane[16] = 255;
+        y_plane[17] = 0;
+        uv_plane[16] = 255;
+        uv_plane[17] = 0;
 
         for full_range in [false, true] {
             for bt601 in [false, true] {
