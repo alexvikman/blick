@@ -2779,8 +2779,16 @@ impl ScreenView {
                             )
                             .child(
                                 div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .p(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(theme.danger_soft)
+                                    .border_1()
+                                    .border_color(theme.status_error)
                                     .text_size(px(12.0))
-                                    .text_color(theme.text_secondary)
+                                    .line_height(px(18.0))
+                                    .text_color(theme.status_error)
                                     .child(SharedString::from(err.clone())),
                             )
                             .child(

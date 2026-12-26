@@ -745,12 +745,15 @@ impl Render for HostEditorModal {
                     .when_some(self.error.clone(), |el, err| {
                         el.child(
                             div()
-                                .p(px(8.0))
+                                .w_full()
+                                .min_w_0()
+                                .p(px(10.0))
                                 .rounded(px(8.0))
                                 .bg(theme.danger_soft)
                                 .border_1()
                                 .border_color(theme.status_error)
                                 .text_size(px(12.0))
+                                .line_height(px(17.0))
                                 .text_color(theme.status_error)
                                 .child(SharedString::from(err)),
                         )

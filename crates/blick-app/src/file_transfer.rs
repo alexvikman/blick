@@ -8,8 +8,9 @@ use std::path::PathBuf;
 use blick_net::{SftpClient, SftpEntry, SshConnectConfig, net_runtime};
 use blick_rfb::FileTransferDirection;
 use gpui::{
-    App, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable, KeyDownEvent,
-    PathPromptOptions, SharedString, Subscription, Task, Window, div, prelude::*, px, relative,
+    App, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle, Focusable,
+    FontWeight, KeyDownEvent, PathPromptOptions, SharedString, Subscription, Task, Window, div,
+    prelude::*, px, relative,
 };
 
 use crate::screen_view::{FileTransferRecord, ScreenView};
@@ -63,6 +64,7 @@ pub struct FileTransferModal {
     busy: bool,
     status: String,
     error: Option<String>,
+    error_copied: bool,
     _op_task: Option<Task<()>>,
 }
 
@@ -112,6 +114,7 @@ impl FileTransferModal {
             busy: false,
             status: "Idle".to_string(),
             error: None,
+            error_copied: false,
             _op_task: None,
         };
         if active_tab == TransferTab::SftpBrowse {
@@ -223,6 +226,7 @@ impl FileTransferModal {
     fn load_dir(&mut self, target: &str, cx: &mut Context<Self>) {
         self.busy = true;
         self.error = None;
+        self.error_copied = false;
         self.status = format!("Listing {target}…");
         let cfg = self.ssh_cfg.clone();
         let path_owned = target.to_string();
@@ -257,6 +261,7 @@ impl FileTransferModal {
         };
         self.busy = true;
         self.error = None;
+        self.error_copied = false;
         self.status = format!("Uploading {filename}…");
 
         let cfg = self.ssh_cfg.clone();
@@ -284,6 +289,7 @@ impl FileTransferModal {
 
         self.busy = true;
         self.error = None;
+        self.error_copied = false;
         self.status = format!("Downloading {}…", entry.name);
 
         let cfg = self.ssh_cfg.clone();
@@ -766,6 +772,7 @@ impl FileTransferModal {
                                             .child(
                                                 div()
                                                     .flex_1()
+                                                    .min_w_0()
                                                     .overflow_hidden()
                                                     .whitespace_nowrap()
                                                     .truncate()
@@ -808,7 +815,10 @@ impl FileTransferModal {
                                     )
                                     .child(
                                         div()
+                                            .w_full()
+                                            .min_w_0()
                                             .text_size(px(11.0))
+                                            .line_height(px(16.0))
                                             .text_color(if rec.error.is_some() {
                                                 theme.status_error
                                             } else if rec.finished {
@@ -839,13 +849,34 @@ impl FileTransferModal {
             )
     }
 
-    fn render_sftp_tab(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render_sftp_tab(
+        &self,
+        supports_rfb: bool,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let theme = &self.theme;
         let parent_dir = parent_remote_path(&self.current_path);
         let entries = self.entries.clone();
+        let has_entries = !entries.is_empty();
+        let full_panel_error = if !has_entries && !self.busy {
+            self.error.clone()
+        } else {
+            None
+        };
+        let inline_banner_error = if has_entries {
+            self.error.clone()
+        } else {
+            None
+        };
+        let copy_label = if self.error_copied {
+            "Copied"
+        } else {
+            "Copy Error"
+        };
 
         div()
             .flex_1()
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(10.0))
@@ -896,34 +927,66 @@ impl FileTransferModal {
                             .child("Upload…"),
                     ),
             )
-            .when_some(self.error.clone(), |el, err| {
+            .when_some(inline_banner_error, |el, err| {
                 let retry_path = self.current_path.clone();
+                let err_for_copy = err.clone();
                 el.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .p(px(10.0))
                         .rounded(px(8.0))
-                        .bg(theme.input_bg)
+                        .bg(theme.danger_soft)
                         .border_1()
                         .border_color(theme.status_error)
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.0))
+                        .flex_col()
+                        .gap(px(8.0))
                         .child(
                             div()
-                                .flex_1()
+                                .w_full()
+                                .min_w_0()
                                 .text_size(px(11.5))
+                                .line_height(px(17.0))
                                 .text_color(theme.status_error)
                                 .child(SharedString::from(err)),
                         )
-                        .child(nav_chip(
-                            "sftp-retry",
-                            "Retry",
-                            theme,
-                            cx.listener(move |this, _, _, cx| {
-                                this.load_dir(&retry_path, cx);
-                            }),
-                        )),
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(nav_chip(
+                                    "sftp-banner-retry",
+                                    "Try Again",
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.load_dir(&retry_path, cx);
+                                    }),
+                                ))
+                                .child(nav_chip(
+                                    "sftp-banner-copy",
+                                    copy_label,
+                                    theme,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            err_for_copy.clone(),
+                                        ));
+                                        this.error_copied = true;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(nav_chip(
+                                    "sftp-banner-dismiss",
+                                    "Dismiss",
+                                    theme,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.error = None;
+                                        this.error_copied = false;
+                                        cx.notify();
+                                    }),
+                                )),
+                        ),
                 )
             })
             .child(
@@ -931,11 +994,16 @@ impl FileTransferModal {
                     .id("sftp-file-list")
                     .flex_1()
                     .w_full()
+                    .min_w_0()
                     .rounded(px(8.0))
                     .bg(theme.input_bg)
                     .border_1()
                     .border_color(theme.border_subtle)
-                    .p(px(6.0))
+                    .p(if full_panel_error.is_some() {
+                        px(20.0)
+                    } else {
+                        px(6.0)
+                    })
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
@@ -949,6 +1017,126 @@ impl FileTransferModal {
                                     "Connecting via SFTP to {}:{}…",
                                     self.ssh_cfg.host, self.ssh_cfg.port
                                 ))),
+                        )
+                    })
+                    .when_some(full_panel_error, |el, err| {
+                        let retry_path = self.current_path.clone();
+                        let err_for_copy = err.clone();
+                        let (title, hint) = classify_sftp_error(&err, supports_rfb);
+                        el.items_center().justify_center().child(
+                            div()
+                                .w_full()
+                                .max_w(px(480.0))
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(12.0))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .text_size(px(14.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(theme.text_primary)
+                                        .child(SharedString::from(title)),
+                                )
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .p(px(12.0))
+                                        .rounded(px(8.0))
+                                        .bg(theme.danger_soft)
+                                        .border_1()
+                                        .border_color(theme.status_error)
+                                        .text_size(px(12.0))
+                                        .line_height(px(18.0))
+                                        .text_color(theme.status_error)
+                                        .child(SharedString::from(err)),
+                                )
+                                .when_some(hint, |el, tip| {
+                                    el.child(
+                                        div()
+                                            .w_full()
+                                            .min_w_0()
+                                            .text_size(px(12.0))
+                                            .line_height(px(18.0))
+                                            .text_color(theme.text_secondary)
+                                            .child(SharedString::from(tip)),
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .flex_wrap()
+                                        .gap(px(8.0))
+                                        .pt(px(2.0))
+                                        .child(
+                                            div()
+                                                .id("sftp-retry")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.accent)
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(theme.accent_fg)
+                                                .cursor_pointer()
+                                                .hover(|s| s.opacity(0.92))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    this.load_dir(&retry_path, cx);
+                                                }))
+                                                .child("Try Again"),
+                                        )
+                                        .when(supports_rfb, |el| {
+                                            el.child(
+                                                div()
+                                                    .id("sftp-switch-quick")
+                                                    .px(px(12.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(theme.card_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_primary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(theme.card_hover_bg))
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.switch_tab(
+                                                            TransferTab::NativeRfb,
+                                                            cx,
+                                                        );
+                                                    }))
+                                                    .child("Use Quick Transfer"),
+                                            )
+                                        })
+                                        .child(
+                                            div()
+                                                .id("sftp-copy-err")
+                                                .px(px(12.0))
+                                                .py(px(6.0))
+                                                .rounded(px(6.0))
+                                                .bg(theme.card_bg)
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .text_size(px(12.0))
+                                                .text_color(theme.text_secondary)
+                                                .cursor_pointer()
+                                                .hover(|s| s.text_color(theme.text_primary))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        ClipboardItem::new_string(
+                                                            err_for_copy.clone(),
+                                                        ),
+                                                    );
+                                                    this.error_copied = true;
+                                                    cx.notify();
+                                                }))
+                                                .child(copy_label),
+                                        ),
+                                ),
                         )
                     })
                     .when(entries.is_empty() && !self.busy && self.error.is_none(), |el| {
@@ -1044,7 +1232,18 @@ impl Render for FileTransferModal {
         let drop_accent = theme.accent;
         let subtitle = match self.active_tab {
             TransferTab::NativeRfb => "Direct over Screen Sharing (no SSH needed)".to_string(),
-            TransferTab::SftpBrowse => format!("{} · {}", self.current_path, self.status),
+            TransferTab::SftpBrowse => {
+                let display_path = if self.current_path == "." {
+                    "Home"
+                } else {
+                    self.current_path.as_str()
+                };
+                if self.error.is_some() {
+                    format!("SFTP ({}:{})", self.ssh_cfg.host, self.ssh_cfg.port)
+                } else {
+                    format!("{display_path} — {}", self.status)
+                }
+            }
         };
 
         div()
@@ -1155,7 +1354,9 @@ impl Render for FileTransferModal {
                         TransferTab::NativeRfb => self
                             .render_native_rfb_tab(transfers, supports_rfb, cx)
                             .into_any_element(),
-                        TransferTab::SftpBrowse => self.render_sftp_tab(cx).into_any_element(),
+                        TransferTab::SftpBrowse => {
+                            self.render_sftp_tab(supports_rfb, cx).into_any_element()
+                        }
                     }),
             )
     }
@@ -1216,6 +1417,29 @@ where
         .hover(|s| s.text_color(theme.text_primary))
         .on_click(on_click)
         .child(label)
+}
+
+fn classify_sftp_error(err: &str, supports_rfb: bool) -> (&'static str, Option<&'static str>) {
+    let lower = err.to_ascii_lowercase();
+    if lower.contains("timed out")
+        || lower.contains("connection refused")
+        || lower.contains("remote login")
+        || lower.contains("unreachable")
+    {
+        let tip = if supports_rfb {
+            "Enable Remote Login in macOS System Settings → General → Sharing to browse folders over SFTP. You can also use Quick Transfer without SSH."
+        } else {
+            "Enable Remote Login in macOS System Settings → General → Sharing to allow SFTP connections on port 22."
+        };
+        ("Remote Login (SSH) isn't reachable", Some(tip))
+    } else if lower.contains("auth") || lower.contains("password") || lower.contains("permission") {
+        (
+            "SSH authentication failed",
+            Some("Check the macOS username and password saved for this Mac in Edit Host."),
+        )
+    } else {
+        ("Could not browse remote files", None)
+    }
 }
 
 fn parent_remote_path(path: &str) -> String {
