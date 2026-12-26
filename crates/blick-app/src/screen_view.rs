@@ -27,14 +27,9 @@ use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
 
 #[cfg(target_os = "macos")]
-use crate::macos_audio::MacAudioPlayer;
-#[cfg(target_os = "macos")]
 use crate::macos_surface::MetalSurface;
-#[cfg(target_os = "macos")]
-use crate::macos_video_decoder::MacVideoDecoder;
+use crate::media_worker::{MediaDecodeWorker, MediaWorkerEvent};
 use crate::theme::Theme;
-#[cfg(target_os = "windows")]
-use crate::windows_video_decoder::WindowsVideoDecoder;
 
 /// Events emitted by [`ScreenView`] up to its owning [`Workspace`].
 #[derive(Debug, Clone)]
@@ -116,22 +111,14 @@ pub struct ScreenView {
     _is_standalone_window: bool,
 
     // GPU presentation state:
-    // - macOS: zero-copy double-buffered CVPixelBuffer (`window.paint_surface`) + VideoToolbox HP surface
+    // - macOS: zero-copy double-buffered CVPixelBuffer (`window.paint_surface`) + off-thread VideoToolbox HP surface
     // - Windows/other: dirty-tile `RenderImage` cache explicitly released via `window.drop_image`
     #[cfg(target_os = "macos")]
     metal_surface: MetalSurface,
     #[cfg(target_os = "macos")]
     surface_dirty: bool,
-    #[cfg(target_os = "macos")]
-    hp_decoder: MacVideoDecoder,
-    #[cfg(target_os = "macos")]
-    hp_surface: Option<CFRetained<CVPixelBuffer>>,
-    #[cfg(target_os = "macos")]
-    audio_player: Option<MacAudioPlayer>,
-    #[cfg(target_os = "windows")]
-    hp_decoder: Option<WindowsVideoDecoder>,
-    #[cfg(target_os = "windows")]
-    hp_bgra_scratch: Vec<u8>,
+    media_worker: Option<MediaDecodeWorker>,
+    _media_worker_task: Option<Task<()>>,
     #[cfg(not(target_os = "macos"))]
     gpu_tiles: HashMap<(u32, u32), TileTexture>,
     remote_cursor_gen: u64,
@@ -302,16 +289,8 @@ impl ScreenView {
             metal_surface: MetalSurface::new(),
             #[cfg(target_os = "macos")]
             surface_dirty: true,
-            #[cfg(target_os = "macos")]
-            hp_decoder: MacVideoDecoder::new(),
-            #[cfg(target_os = "macos")]
-            hp_surface: None,
-            #[cfg(target_os = "macos")]
-            audio_player: None,
-            #[cfg(target_os = "windows")]
-            hp_decoder: None,
-            #[cfg(target_os = "windows")]
-            hp_bgra_scratch: Vec::new(),
+            media_worker: None,
+            _media_worker_task: None,
             #[cfg(not(target_os = "macos"))]
             gpu_tiles: HashMap::new(),
             remote_cursor_gen: 0,
@@ -400,27 +379,104 @@ impl ScreenView {
     /// Mute or unmute remote AAC-ELD audio during High Performance streaming.
     pub fn toggle_audio_mute(&mut self, cx: &mut Context<Self>) {
         self.audio_muted = !self.audio_muted;
-        #[cfg(target_os = "macos")]
-        if let Some(ref mut player) = self.audio_player {
-            player.set_muted(self.audio_muted);
+        if let Some(ref worker) = self.media_worker {
+            worker.set_muted(self.audio_muted);
         }
         cx.emit(ScreenViewEvent::ToolbarStateChanged);
         cx.notify();
     }
 
+    fn ensure_media_worker(&mut self, cx: &mut Context<Self>) {
+        if self.media_worker.is_some() {
+            return;
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<MediaWorkerEvent>();
+        #[cfg(target_os = "macos")]
+        let worker = MediaDecodeWorker::spawn(self.audio_muted, tx);
+        #[cfg(target_os = "windows")]
+        let worker = {
+            let Some(ref session) = self.session else {
+                return;
+            };
+            MediaDecodeWorker::spawn(
+                self.audio_muted,
+                tx,
+                crate::media_worker::windows_fb_sink(session),
+            )
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let worker = MediaDecodeWorker::spawn(self.audio_muted, tx);
+
+        self.media_worker = Some(worker);
+        self._media_worker_task = Some(cx.spawn(async move |weak, cx| {
+            while let Some(first) = rx.recv().await {
+                let mut latest_ready: Option<(u32, u32)> = None;
+                let mut unavail: Option<String> = None;
+                match first {
+                    MediaWorkerEvent::FrameReady { width, height } => {
+                        latest_ready = Some((width, height));
+                    }
+                    MediaWorkerEvent::DecoderUnavailable(e) => unavail = Some(e),
+                }
+                while let Ok(next) = rx.try_recv() {
+                    match next {
+                        MediaWorkerEvent::FrameReady { width, height } => {
+                            latest_ready = Some((width, height));
+                        }
+                        MediaWorkerEvent::DecoderUnavailable(e) => unavail = Some(e),
+                    }
+                }
+                let keep = cx.update(|cx| {
+                    let Some(entity) = weak.upgrade() else {
+                        return false;
+                    };
+                    entity.update(cx, |this, cx| {
+                        if let Some(err) = unavail {
+                            tracing::warn!(error = %err, "Hardware H.264 decoder unavailable; falling back to Adaptive DCT");
+                            this.config.high_performance = false;
+                            this.clear_hp_media_state();
+                            if let Some(ref session) = this.session {
+                                session.set_high_performance(false);
+                            }
+                            cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                            cx.notify();
+                            return;
+                        }
+                        if let Some((w, h)) = latest_ready {
+                            if w > 0 && h > 0 {
+                                this.fb_width = w;
+                                this.fb_height = h;
+                            }
+                            if !this.received_first_frame {
+                                this.received_first_frame = true;
+                                if matches!(this.state, ConnectionState::Connecting(_)) {
+                                    this.state = ConnectionState::Connected;
+                                    cx.emit(ScreenViewEvent::ToolbarStateChanged);
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
+                    true
+                });
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
     fn clear_hp_media_state(&mut self) {
         self.hp_active = false;
         self.hp_codec = None;
+        if let Some(ref worker) = self.media_worker {
+            worker.reset();
+        }
+        self.media_worker = None;
+        self._media_worker_task = None;
         #[cfg(target_os = "macos")]
         {
-            self.hp_surface = None;
-            self.hp_decoder.reset();
-            self.audio_player = None;
             self.surface_dirty = true;
-        }
-        #[cfg(target_os = "windows")]
-        {
-            self.hp_decoder = None;
         }
     }
 
@@ -820,80 +876,25 @@ impl ScreenView {
             RfbEvent::MediaStreamActive { codec } => {
                 self.hp_active = true;
                 self.hp_codec = Some(codec);
-                #[cfg(target_os = "macos")]
-                if self.audio_player.is_none() {
-                    self.audio_player = MacAudioPlayer::new(self.audio_muted);
-                }
+                self.ensure_media_worker(cx);
                 cx.emit(ScreenViewEvent::ToolbarStateChanged);
                 cx.notify();
             }
             RfbEvent::MediaVideoFrame(frame) => {
                 self.hp_active = true;
                 self.hp_codec = Some(frame.codec);
-                if frame.width > 0 && frame.height > 0 {
-                    self.fb_width = frame.width;
-                    self.fb_height = frame.height;
-                }
-                #[cfg(target_os = "macos")]
-                {
-                    if let Some(pixel_buf) = self.hp_decoder.decode(&frame) {
-                        self.hp_surface = Some(pixel_buf);
-                        if !self.received_first_frame {
-                            self.received_first_frame = true;
-                            if matches!(self.state, ConnectionState::Connecting(_)) {
-                                self.state = ConnectionState::Connected;
-                                cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                            }
-                        }
-                        cx.notify();
-                    }
-                }
-                #[cfg(target_os = "windows")]
-                {
-                    if self.hp_decoder.is_none() {
-                        match WindowsVideoDecoder::new(frame.width, frame.height) {
-                            Ok(dec) => self.hp_decoder = Some(dec),
-                            Err(err) => {
-                                tracing::warn!(error = %err, "Windows H.264 MFT unavailable; falling back to Adaptive DCT");
-                                self.config.high_performance = false;
-                                self.clear_hp_media_state();
-                                if let Some(ref session) = self.session {
-                                    session.set_high_performance(false);
-                                }
-                                cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                                cx.notify();
-                                return;
-                            }
-                        }
-                    }
-                    if let Some(ref mut dec) = self.hp_decoder
-                        && let Some((w, h)) = dec.decode(&frame, &mut self.hp_bgra_scratch)
-                        && let Some(ref session) = self.session
-                    {
-                        session.replace_bgra_diff(w, h, &self.hp_bgra_scratch);
-                        if !self.received_first_frame {
-                            self.received_first_frame = true;
-                            if matches!(self.state, ConnectionState::Connecting(_)) {
-                                self.state = ConnectionState::Connected;
-                                cx.emit(ScreenViewEvent::ToolbarStateChanged);
-                            }
-                        }
-                        cx.notify();
-                    }
+                self.ensure_media_worker(cx);
+                if let Some(ref worker) = self.media_worker {
+                    worker.push_video(frame);
                 }
             }
             RfbEvent::MediaAudioFrame(audio) => {
-                #[cfg(target_os = "macos")]
                 if !self.audio_muted {
-                    if self.audio_player.is_none() {
-                        self.audio_player = MacAudioPlayer::new(false);
-                    }
-                    if let Some(ref mut player) = self.audio_player {
-                        player.push_packet(&audio.payload);
+                    self.ensure_media_worker(cx);
+                    if let Some(ref worker) = self.media_worker {
+                        worker.push_audio(audio);
                     }
                 }
-                #[cfg(not(target_os = "macos"))]
-                let _ = audio;
             }
             RfbEvent::MediaStreamFallback(reason) => {
                 tracing::warn!(%reason, "High Performance media stream fell back to RFB");
@@ -2242,8 +2243,17 @@ impl Element for ScreenCanvasElement {
             // Pull updated framebuffer data ONLY after the first decoded frame arrives and
             // ONLY when the RFB generation counter actually advanced.
             #[cfg(target_os = "macos")]
+            let hp_surface_opt = if view.hp_active {
+                view.media_worker
+                    .as_ref()
+                    .and_then(|w| w.latest_surface())
+            } else {
+                None
+            };
+
+            #[cfg(target_os = "macos")]
             {
-                if view.hp_active && view.hp_surface.is_some() {
+                if hp_surface_opt.is_some() {
                     if let Some(ref session) = view.session
                         && let Some(cur) = session.cursor()
                     {
@@ -2393,11 +2403,7 @@ impl Element for ScreenCanvasElement {
                 hitbox,
                 cursor_style: view.remote_cursor_style,
                 #[cfg(target_os = "macos")]
-                surface: if view.hp_active && view.hp_surface.is_some() {
-                    view.hp_surface.clone()
-                } else {
-                    view.metal_surface.current()
-                },
+                surface: hp_surface_opt.or_else(|| view.metal_surface.current()),
                 #[cfg(not(target_os = "macos"))]
                 tiles,
                 bg_color: view.theme.canvas_bg,

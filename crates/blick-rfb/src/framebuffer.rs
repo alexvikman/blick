@@ -339,9 +339,13 @@ impl Framebuffer {
                 let src_seg = &src_row[bx0..bx1];
                 let dst_seg = &mut dst_row[bx0..bx1];
                 if resized || dst_seg != src_seg {
+                    let seg_len = src_seg.len();
+                    let left_edge_changed = resized || (seg_len >= 4 && dst_seg[..4] != src_seg[..4]);
+                    let right_edge_changed =
+                        resized || (seg_len >= 4 && dst_seg[seg_len - 4..] != src_seg[seg_len - 4..]);
                     dst_seg.copy_from_slice(src_seg);
                     self.dirty_tiles[ty * tiles_x + tx] = true;
-                    // Also refresh neighboring tile 1-px gutters when edge rows/columns change.
+                    // Only refresh neighboring tile 1-px gutters when the shared edge pixel actually changed.
                     let in_tile_y = row % (TILE_SIZE as usize);
                     if in_tile_y == 0 && ty > 0 {
                         self.dirty_tiles[(ty - 1) * tiles_x + tx] = true;
@@ -349,10 +353,10 @@ impl Framebuffer {
                     {
                         self.dirty_tiles[(ty + 1) * tiles_x + tx] = true;
                     }
-                    if tx > 0 {
+                    if left_edge_changed && tx > 0 {
                         self.dirty_tiles[ty * tiles_x + (tx - 1)] = true;
                     }
-                    if tx + 1 < tiles_x {
+                    if right_edge_changed && tx + 1 < tiles_x {
                         self.dirty_tiles[ty * tiles_x + (tx + 1)] = true;
                     }
                     any_changed = true;

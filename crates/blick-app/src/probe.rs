@@ -135,7 +135,7 @@ pub fn run_cli(args: &[String]) -> i32 {
         }
     }
     if run_hp {
-        let rep = rt.block_on(run_phase(&opts, "high_performance_srtp", true, false));
+        let rep = rt.block_on(run_phase(&opts, "high_performance_srtp", true, opts.resize_test));
         print_phase_report(&rep);
         phases.push(rep);
     }

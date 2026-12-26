@@ -386,6 +386,15 @@ impl RfbSession {
         self.fb.lock().replace_bgra_diff(width, height, bgra);
     }
 
+    /// Return a `Send + 'static` closure that writes full-frame BGRA images directly into this
+    /// session's framebuffer from a background hardware video decoder thread.
+    pub fn bgra_diff_writer(&self) -> impl Fn(u32, u32, &[u8]) + Send + 'static {
+        let fb = Arc::clone(&self.fb);
+        move |w, h, bgra| {
+            fb.lock().replace_bgra_diff(w, h, bgra);
+        }
+    }
+
     /// Force all tiles to be re-uploaded on the next pull (e.g. after re-mounting a view).
     pub fn mark_all_dirty(&self) {
         self.fb.lock().mark_all_dirty();

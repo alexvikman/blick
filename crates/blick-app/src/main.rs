@@ -14,6 +14,7 @@ mod macos_hotkeys;
 mod macos_surface;
 #[cfg(target_os = "macos")]
 mod macos_video_decoder;
+mod media_worker;
 mod observe_grid;
 mod probe;
 mod quick_connect;
