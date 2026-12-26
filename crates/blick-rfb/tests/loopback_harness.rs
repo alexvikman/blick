@@ -385,6 +385,10 @@ async fn loopback_889_encrypted_session_virtual_display_and_keystroke_roundtrip(
     cfg.initial_viewport = Some((1280, 800, 2.0));
 
     let (session, mut rx) = RfbSession::connect(cfg);
+    // Early UI commands (mouse moves / clipboard sync) arriving before authentication finishes
+    // must be drained safely and never abort the handshake.
+    session.send_pointer(10, 20, 0);
+    session.send_clipboard("early-sync".to_string());
     let mut got_connected = false;
     let mut got_vd_2x = false;
     let mut got_frame = false;
@@ -1699,6 +1703,10 @@ async fn loopback_889_rsa_srp_type33_auth_and_encrypted_session() {
         Some("rsa-srp-pass".to_string()),
     );
     let (session, mut rx) = RfbSession::connect(cfg);
+    // Early UI commands (mouse moves / clipboard sync) arriving before authentication finishes
+    // must be drained safely and never abort the handshake.
+    session.send_pointer(10, 20, 0);
+    session.send_clipboard("early-sync".to_string());
     let mut got_connected = false;
     let mut got_frame = false;
     let deadline = Instant::now() + Duration::from_secs(5);
@@ -2216,6 +2224,10 @@ async fn loopback_889_hid_report_and_media_keys_roundtrip() {
         Some("secret123".to_string()),
     );
     let (session, mut rx) = RfbSession::connect(cfg);
+    // Early UI commands (mouse moves / clipboard sync) arriving before authentication finishes
+    // must be drained safely and never abort the handshake.
+    session.send_pointer(10, 20, 0);
+    session.send_clipboard("early-sync".to_string());
     let mut got_connected = false;
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline && !got_connected {

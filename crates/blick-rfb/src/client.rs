@@ -141,6 +141,18 @@ pub async fn run_session(
     }
 }
 
+/// Resolves only when the UI explicitly requests `Disconnect` or drops the command channel,
+/// draining harmless early commands (pointer moves, clipboard sync, resizes) sent while the
+/// TCP connect or authentication handshake is still in flight.
+async fn wait_for_disconnect(cmd_rx: &mut mpsc::UnboundedReceiver<RfbCommand>) {
+    loop {
+        match cmd_rx.recv().await {
+            None | Some(RfbCommand::Disconnect) => return,
+            Some(_) => {}
+        }
+    }
+}
+
 async fn run_session_inner(
     config: &ConnectionConfig,
     fb: &Arc<Mutex<Framebuffer>>,
@@ -160,14 +172,8 @@ async fn run_session_inner(
             res.map_err(|_| RfbError::Timeout(addr.clone()))?
                 .map_err(RfbError::Io)?
         }
-        cmd = cmd_rx.recv() => {
-            if matches!(cmd, None | Some(RfbCommand::Disconnect)) {
-                return Ok(());
-            }
-            tokio::time::timeout(CONNECT_TIMEOUT, connect_happy_eyeballs(&addr))
-                .await
-                .map_err(|_| RfbError::Timeout(addr.clone()))?
-                .map_err(RfbError::Io)?
+        _ = wait_for_disconnect(cmd_rx) => {
+            return Ok(());
         }
     };
     let _ = stream.set_nodelay(true);
@@ -672,11 +678,8 @@ async fn run_session_inner(
         res = tokio::time::timeout(hs_timeout, hs_fut) => {
             res.map_err(|_| RfbError::Timeout(format!("{addr} during authentication handshake")))??
         }
-        cmd = cmd_rx.recv() => {
-            if matches!(cmd, None | Some(RfbCommand::Disconnect)) {
-                return Ok(());
-            }
-            return Err(RfbError::Protocol("Session closed during authentication handshake".to_string()));
+        _ = wait_for_disconnect(cmd_rx) => {
+            return Ok(());
         }
     };
 

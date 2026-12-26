@@ -446,6 +446,114 @@ pub fn build_annex_b_access_unit(codec: MediaCodec, nalus: &[Vec<u8>], out: &mut
     }
 }
 
+/// Color matrix & nominal range parameters for NV12 -> BGRA8888 conversion.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Nv12ColorSpace {
+    /// `true` for full-range (`0..255`, Apple VideoToolbox `420f` / VUI `video_full_range_flag=1`),
+    /// `false` for studio/limited range (`Y: 16..235`, `Cb/Cr: 16..240`).
+    pub full_range: bool,
+    /// `true` for BT.601 matrix, `false` for BT.709 matrix.
+    pub bt601: bool,
+}
+
+impl Default for Nv12ColorSpace {
+    fn default() -> Self {
+        Self {
+            full_range: true,
+            bt601: false,
+        }
+    }
+}
+
+/// Convert NV12 (`Y` + interleaved `CbCr`) planes to tightly packed BGRA8888 pixels.
+///
+/// Supports both full-range (`0..255`) and limited-range (`16..235`) in BT.709 and BT.601,
+/// and converts only `width × height` visible pixels (cropping any macroblock-padded rows below
+/// `height` while the caller indexes `uv_plane` starting at `y_stride * coded_height`).
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+#[allow(clippy::too_many_arguments)]
+pub fn nv12_to_bgra(
+    y_plane: &[u8],
+    y_stride: usize,
+    uv_plane: &[u8],
+    uv_stride: usize,
+    width: usize,
+    height: usize,
+    color: Nv12ColorSpace,
+    out: &mut Vec<u8>,
+) {
+    out.resize(width * height * 4, 255);
+    let even_w = width & !1;
+    let even_h = height & !1;
+    let dst_row_bytes = width * 4;
+
+    // Fixed-point 8-bit fractional coefficients:
+    //   R = (y_term + r_cr * cr + 128) >> 8
+    //   G = (y_term + g_cb * cb + g_cr * cr + 128) >> 8
+    //   B = (y_term + b_cb * cb + 128) >> 8
+    let (y_off, y_mul, r_cr, g_cb, g_cr, b_cb): (i32, i32, i32, i32, i32, i32) =
+        match (color.full_range, color.bt601) {
+            // Full-range BT.709: R=Y+1.5748*Cr, G=Y-0.1873*Cb-0.4681*Cr, B=Y+1.8556*Cb
+            (true, false) => (0, 256, 403, -48, -120, 475),
+            // Full-range BT.601: R=Y+1.4020*Cr, G=Y-0.3441*Cb-0.7141*Cr, B=Y+1.7720*Cb
+            (true, true) => (0, 256, 359, -88, -183, 454),
+            // Limited-range BT.709: C=(Y-16)*1.1644
+            (false, false) => (16, 298, 459, -55, -136, 541),
+            // Limited-range BT.601: C=(Y-16)*1.1644
+            (false, true) => (16, 298, 409, -100, -208, 516),
+        };
+
+    let mut row = 0usize;
+    while row < even_h {
+        let y_row0 = &y_plane[row * y_stride..row * y_stride + width];
+        let y_row1 = &y_plane[(row + 1) * y_stride..(row + 1) * y_stride + width];
+        let uv_row = &uv_plane[(row >> 1) * uv_stride..(row >> 1) * uv_stride + even_w];
+        let (dst0, dst1) =
+            out[row * dst_row_bytes..(row + 2) * dst_row_bytes].split_at_mut(dst_row_bytes);
+
+        let mut col = 0usize;
+        while col < even_w {
+            let cb = i32::from(uv_row[col]) - 128;
+            let cr = i32::from(uv_row[col + 1]) - 128;
+
+            let r_c = r_cr * cr + 128;
+            let g_c = g_cb * cb + g_cr * cr + 128;
+            let b_c = b_cb * cb + 128;
+
+            let o0 = col * 4;
+            let o1 = o0 + 4;
+
+            let c00 = (i32::from(y_row0[col]) - y_off).max(0) * y_mul;
+            dst0[o0] = ((c00 + b_c) >> 8).clamp(0, 255) as u8;
+            dst0[o0 + 1] = ((c00 + g_c) >> 8).clamp(0, 255) as u8;
+            dst0[o0 + 2] = ((c00 + r_c) >> 8).clamp(0, 255) as u8;
+            dst0[o0 + 3] = 255;
+
+            let c01 = (i32::from(y_row0[col + 1]) - y_off).max(0) * y_mul;
+            dst0[o1] = ((c01 + b_c) >> 8).clamp(0, 255) as u8;
+            dst0[o1 + 1] = ((c01 + g_c) >> 8).clamp(0, 255) as u8;
+            dst0[o1 + 2] = ((c01 + r_c) >> 8).clamp(0, 255) as u8;
+            dst0[o1 + 3] = 255;
+
+            let c10 = (i32::from(y_row1[col]) - y_off).max(0) * y_mul;
+            dst1[o0] = ((c10 + b_c) >> 8).clamp(0, 255) as u8;
+            dst1[o0 + 1] = ((c10 + g_c) >> 8).clamp(0, 255) as u8;
+            dst1[o0 + 2] = ((c10 + r_c) >> 8).clamp(0, 255) as u8;
+            dst1[o0 + 3] = 255;
+
+            let c11 = (i32::from(y_row1[col + 1]) - y_off).max(0) * y_mul;
+            dst1[o1] = ((c11 + b_c) >> 8).clamp(0, 255) as u8;
+            dst1[o1 + 1] = ((c11 + g_c) >> 8).clamp(0, 255) as u8;
+            dst1[o1 + 2] = ((c11 + r_c) >> 8).clamp(0, 255) as u8;
+            dst1[o1 + 3] = 255;
+
+            col += 2;
+        }
+        row += 2;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -502,5 +610,52 @@ mod tests {
                 0, 0, 0, 1, 0x65, 0xbb, // IDR
             ]
         );
+    }
+
+    #[test]
+    fn full_range_nv12_preserves_light_grays_and_dark_shadows_without_clipping() {
+        // 4x2 frame: neutral chroma (Cb=128, Cr=128), luma values [0, 16, 244, 255].
+        // Finder's alternating row stripe is ~#F4F4F4 (Y=244); limited-range clipped it to 255!
+        let y_plane = [0u8, 16, 244, 255, 0, 16, 244, 255];
+        let uv_plane = [128u8, 128, 128, 128];
+        let mut out = Vec::new();
+
+        nv12_to_bgra(
+            &y_plane,
+            4,
+            &uv_plane,
+            4,
+            4,
+            2,
+            Nv12ColorSpace {
+                full_range: true,
+                bt601: false,
+            },
+            &mut out,
+        );
+        // Pixel 0 (Y=0): pure black; Pixel 1 (Y=16): dark gray 16 (not crushed to 0!)
+        // Pixel 2 (Y=244): light gray 244 (not clipped to 255!); Pixel 3 (Y=255): pure white
+        assert_eq!(&out[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&out[4..8], &[16, 16, 16, 255]);
+        assert_eq!(&out[8..12], &[244, 244, 244, 255]);
+        assert_eq!(&out[12..16], &[255, 255, 255, 255]);
+
+        // Verify limited-range still maps Y=16 -> 0 and Y=235 -> 255.
+        let y_lim = [16u8, 235, 16, 235, 16, 235, 16, 235];
+        nv12_to_bgra(
+            &y_lim,
+            4,
+            &uv_plane,
+            4,
+            4,
+            2,
+            Nv12ColorSpace {
+                full_range: false,
+                bt601: false,
+            },
+            &mut out,
+        );
+        assert_eq!(&out[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&out[4..8], &[255, 255, 255, 255]);
     }
 }

@@ -11,21 +11,23 @@ use tracing::{debug, info, warn};
 use windows::Win32::Media::MediaFoundation::{
     CODECAPI_AVLowLatencyMode, IMFActivate, IMFMediaType, IMFSample, IMFTransform,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_VERSION,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFSTARTUP_NOSOCKET,
-    MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG, MFT_ENUM_FLAG_LOCALMFT,
-    MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_OUTPUT_DATA_BUFFER,
-    MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
-    MFVideoInterlace_Progressive,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_VERSION, MFCreateMediaType,
+    MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFNominalRange_16_235,
+    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFT_CATEGORY_VIDEO_DECODER,
+    MFT_ENUM_FLAG, MFT_ENUM_FLAG_LOCALMFT, MFT_ENUM_FLAG_SORTANDFILTER, MFT_ENUM_FLAG_SYNCMFT,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
+    MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_H264,
+    MFVideoFormat_HEVC, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
+    MFVideoTransferMatrix_BT601,
 };
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
 };
 use windows::core::GUID;
 
-use crate::media_worker::build_annex_b_access_unit;
+use crate::media_worker::{Nv12ColorSpace, build_annex_b_access_unit, nv12_to_bgra};
 
 /// Built-in Windows Microsoft H.264 Video Decoder MFT (`{62CE7E72-4C71-4D20-B15D-452831A87D9D}`).
 const CLSID_CMS_H264_DECODER_MFT: GUID =
@@ -101,8 +103,12 @@ pub struct WindowsVideoDecoder {
     codec: MediaCodec,
     transform: IMFTransform,
     mf_started: bool,
-    width: u32,
-    height: u32,
+    /// Coded (macroblock-padded) NV12 buffer width & height from `MF_MT_FRAME_SIZE` (determines UV plane offset).
+    coded_width: u32,
+    coded_height: u32,
+    /// Visible cropped display aperture from `MF_MT_MINIMUM_DISPLAY_APERTURE` (if advertised by MFT).
+    display_aperture: Option<(u32, u32)>,
+    color_space: Nv12ColorSpace,
     stride: usize,
     mft_provides_samples: bool,
     output_sample_size: u32,
@@ -165,8 +171,10 @@ impl WindowsVideoDecoder {
                 codec,
                 transform,
                 mf_started: true,
-                width: w,
-                height: h,
+                coded_width: w,
+                coded_height: h,
+                display_aperture: None,
+                color_space: Nv12ColorSpace::default(),
                 stride: w as usize,
                 mft_provides_samples: false,
                 output_sample_size: w * h * 3 / 2,
@@ -220,16 +228,56 @@ impl WindowsVideoDecoder {
                 let w = (packed >> 32) as u32;
                 let h = (packed & 0xffff_ffff) as u32;
                 if w > 0 && h > 0 {
-                    self.width = w;
-                    self.height = h;
+                    self.coded_width = w;
+                    self.coded_height = h;
                 }
             }
+
+            // Read H.264/HEVC SPS display crop (`MFVideoArea` = 16 bytes: OffsetX, OffsetY, SIZE{cx, cy})
+            // so 16-px macroblock padding rows are cropped cleanly instead of showing green bars.
+            let mut area_blob = [0u8; 16];
+            self.display_aperture = if cur
+                .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut area_blob, None)
+                .is_ok()
+            {
+                let cx = i32::from_le_bytes([
+                    area_blob[8],
+                    area_blob[9],
+                    area_blob[10],
+                    area_blob[11],
+                ]);
+                let cy = i32::from_le_bytes([
+                    area_blob[12],
+                    area_blob[13],
+                    area_blob[14],
+                    area_blob[15],
+                ]);
+                if cx > 0 && cy > 0 {
+                    Some((
+                        (cx as u32).min(self.coded_width),
+                        (cy as u32).min(self.coded_height),
+                    ))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            // Respect VUI nominal range & YUV matrix advertised by Media Foundation, defaulting to
+            // full-range BT.709 when unspecified (matching Apple VideoToolbox `420f` full-range output).
+            let nominal_range_raw = cur.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or(0);
+            let yuv_matrix_raw = cur.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or(0);
+            let full_range = nominal_range_raw != MFNominalRange_16_235.0 as u32;
+            let bt601 = yuv_matrix_raw == MFVideoTransferMatrix_BT601.0 as u32;
+            self.color_space = Nv12ColorSpace { full_range, bt601 };
+
             self.stride = cur
                 .GetUINT32(&MF_MT_DEFAULT_STRIDE)
                 .ok()
                 .map(|s| (s as i32).unsigned_abs() as usize)
-                .filter(|&s| s >= self.width as usize)
-                .unwrap_or(self.width as usize);
+                .filter(|&s| s >= self.coded_width as usize)
+                .unwrap_or(self.coded_width as usize);
 
             if let Ok(info) = self.transform.GetOutputStreamInfo(0) {
                 let flags = info.dwFlags;
@@ -237,8 +285,22 @@ impl WindowsVideoDecoder {
                     & (MFT_OUTPUT_STREAM_PROVIDES_SAMPLES.0 as u32
                         | MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES.0 as u32))
                     != 0;
-                self.output_sample_size = info.cbSize.max(self.width * self.height * 3 / 2);
+                self.output_sample_size = info
+                    .cbSize
+                    .max(self.coded_width * self.coded_height * 3 / 2);
             }
+            debug!(
+                codec = ?self.codec,
+                coded_w = self.coded_width,
+                coded_h = self.coded_height,
+                aperture = ?self.display_aperture,
+                stride = self.stride,
+                nominal_range_raw,
+                yuv_matrix_raw,
+                full_range,
+                bt601,
+                "Windows Media Foundation NV12 output format negotiated"
+            );
             Ok(())
         }
     }
@@ -305,22 +367,40 @@ impl WindowsVideoDecoder {
                             if buf.Lock(&mut data_ptr, None, Some(&mut cur_len)).is_ok() {
                                 let slice =
                                     std::slice::from_raw_parts(data_ptr, cur_len as usize);
-                                let w = self.width as usize;
-                                let h = self.height as usize;
-                                let stride = self.stride.max(w);
-                                let y_bytes = stride * h;
-                                let uv_bytes = stride * (h / 2);
+                                let coded_w = self.coded_width as usize;
+                                let coded_h = self.coded_height as usize;
+                                let (vis_w, vis_h) = if let Some((aw, ah)) = self.display_aperture {
+                                    (aw as usize, ah as usize)
+                                } else {
+                                    let fw = if frame.width > 0 {
+                                        (frame.width as usize).min(coded_w)
+                                    } else {
+                                        coded_w
+                                    };
+                                    let fh = if frame.height > 0 {
+                                        (frame.height as usize).min(coded_h)
+                                    } else {
+                                        coded_h
+                                    };
+                                    (fw, fh)
+                                };
+                                let out_w = (vis_w & !1).max(2);
+                                let out_h = (vis_h & !1).max(2);
+                                let stride = self.stride.max(coded_w);
+                                let y_bytes = stride * coded_h;
+                                let uv_bytes = stride * (coded_h / 2);
                                 if slice.len() >= y_bytes + uv_bytes {
                                     nv12_to_bgra(
                                         &slice[..y_bytes],
                                         stride,
                                         &slice[y_bytes..y_bytes + uv_bytes],
                                         stride,
-                                        w,
-                                        h,
+                                        out_w,
+                                        out_h,
+                                        self.color_space,
                                         bgra_out,
                                     );
-                                    decoded = Some((self.width, self.height));
+                                    decoded = Some((out_w as u32, out_h as u32));
                                 }
                                 let _ = buf.Unlock();
                             }
@@ -353,73 +433,5 @@ impl Drop for WindowsVideoDecoder {
                 let _ = MFShutdown();
             }
         }
-    }
-}
-
-/// Convert BT.709 NV12 planes to tightly packed BGRA8888 pixels.
-///
-/// Processes 2x2 pixel blocks per iteration so chroma coefficients are computed once
-/// per 4 pixels (~3x faster than scalar per-pixel conversion).
-fn nv12_to_bgra(
-    y_plane: &[u8],
-    y_stride: usize,
-    uv_plane: &[u8],
-    uv_stride: usize,
-    width: usize,
-    height: usize,
-    out: &mut Vec<u8>,
-) {
-    out.resize(width * height * 4, 255);
-    let even_w = width & !1;
-    let even_h = height & !1;
-    let dst_row_bytes = width * 4;
-
-    let mut row = 0usize;
-    while row < even_h {
-        let y_row0 = &y_plane[row * y_stride..row * y_stride + width];
-        let y_row1 = &y_plane[(row + 1) * y_stride..(row + 1) * y_stride + width];
-        let uv_row = &uv_plane[(row >> 1) * uv_stride..(row >> 1) * uv_stride + even_w];
-        let (dst0, dst1) =
-            out[row * dst_row_bytes..(row + 2) * dst_row_bytes].split_at_mut(dst_row_bytes);
-
-        let mut col = 0usize;
-        while col < even_w {
-            let cb = i32::from(uv_row[col]) - 128;
-            let cr = i32::from(uv_row[col + 1]) - 128;
-
-            let r_c = 459 * cr + 128;
-            let g_c = -55 * cb - 136 * cr + 128;
-            let b_c = 541 * cb + 128;
-
-            let o0 = col * 4;
-            let o1 = o0 + 4;
-
-            let c00 = (i32::from(y_row0[col]) - 16).max(0) * 298;
-            dst0[o0] = ((c00 + b_c) >> 8).clamp(0, 255) as u8;
-            dst0[o0 + 1] = ((c00 + g_c) >> 8).clamp(0, 255) as u8;
-            dst0[o0 + 2] = ((c00 + r_c) >> 8).clamp(0, 255) as u8;
-            dst0[o0 + 3] = 255;
-
-            let c01 = (i32::from(y_row0[col + 1]) - 16).max(0) * 298;
-            dst0[o1] = ((c01 + b_c) >> 8).clamp(0, 255) as u8;
-            dst0[o1 + 1] = ((c01 + g_c) >> 8).clamp(0, 255) as u8;
-            dst0[o1 + 2] = ((c01 + r_c) >> 8).clamp(0, 255) as u8;
-            dst0[o1 + 3] = 255;
-
-            let c10 = (i32::from(y_row1[col]) - 16).max(0) * 298;
-            dst1[o0] = ((c10 + b_c) >> 8).clamp(0, 255) as u8;
-            dst1[o0 + 1] = ((c10 + g_c) >> 8).clamp(0, 255) as u8;
-            dst1[o0 + 2] = ((c10 + r_c) >> 8).clamp(0, 255) as u8;
-            dst1[o0 + 3] = 255;
-
-            let c11 = (i32::from(y_row1[col + 1]) - 16).max(0) * 298;
-            dst1[o1] = ((c11 + b_c) >> 8).clamp(0, 255) as u8;
-            dst1[o1 + 1] = ((c11 + g_c) >> 8).clamp(0, 255) as u8;
-            dst1[o1 + 2] = ((c11 + r_c) >> 8).clamp(0, 255) as u8;
-            dst1[o1 + 3] = 255;
-
-            col += 2;
-        }
-        row += 2;
     }
 }
