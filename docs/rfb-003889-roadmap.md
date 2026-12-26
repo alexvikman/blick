@@ -50,7 +50,7 @@ This document tracks the planned `RFB 003.889` (macOS Screen Sharing / Apple Rem
 
 ---
 
-## 2. Native RFB File Transfer & Drag-and-Drop over Port 5900 (`0x20`)
+## 2. Native RFB File Transfer & Drag-and-Drop over Port 5900 (`0x22`)
 
 **Goal:** Copy files to and from the remote Mac directly over port `5900` without requiring SSH / Remote Login (port `22`) to be enabled.
 

@@ -38,3 +38,28 @@ In `gpui_platform_apple 0.3.0` (`src/metal_renderer.rs`):
    - Tracks viewport layout tear-free inside `CATransaction` (`setDisableActions:YES`), respects `root_layer.isGeometryFlipped`, wraps each new `P010` `CVPixelBuffer` in an immediate-display `CMSampleBuffer` (`kCMSampleAttachmentKey_DisplayImmediately = kCFBooleanTrue`), and flushes automatically if `status == AVQueuedSampleBufferRenderingStatusFailed`.
    - Automatically hides on any popover, modal, drawer, curtain, toast, fullscreen HUD, or tab switch, and detaches cleanly on disconnect/drop.
    - `window.paint_surface` is strictly guarded by `is_sdr_nv12_full_range(&buf)` in both `ScreenView` and `VirtualDisplayWindow` so a `P010` buffer can never trigger GPUI's `420f` assertion.
+
+---
+
+## 4. `0x22` File Copy Chunk Sizing & `screensharingd` Decryption Buffer Watermark
+
+Inspection of `TCPServer.m` (`DecryptNextMessage`) and `ViewerMessages.m` (`HandleFileCopyMessage`) in macOS `screensharingd` reveals a hard server-side buffering constraint on encrypted `RFB 003.889` sessions:
+
+- `viewer->ndata` (the decrypted plaintext `NetBuffer`) is allocated with a fixed capacity of **`0x40000` (256 KiB)**, and `viewer->encryptedData` with **`0x20000` (128 KiB)**.
+- `DecryptNextMessage` stops decrypting inbound AES-128-CBC records whenever `NetBufferGetDataSize(viewer->ndata) >= NetBufferGetFreeSpace(viewer->ndata)` — i.e., once `viewer->ndata` reaches **50% (128 KiB)**.
+- Meanwhile, `HandleFileCopyMessage` requires the **entire** `0x22` message (`6 + messageSize` bytes) to sit in `viewer->ndata` before removing and dispatching it.
+- Consequently, any single `FileData` (`0x66`) chunk approaching or exceeding 128 KiB deadlocks `DecryptNextMessage` and causes `screensharingd` to forcibly terminate the TCP connection after creating a 0-byte target file.
+- Blick uses **`UPLOAD_CHUNK_SIZE = 32 KiB`** (`crates/blick-rfb/src/file_copy.rs`): each `FileData` message (`32,786` bytes) fits inside a single encrypted RFB record (`<= 65,498` bytes) and occupies only 1/4 of the 128 KiB decrypt watermark, verified live with multi-chunk uploads and byte-for-byte download roundtrips.
+
+---
+
+## 5. Windows High Performance Media & Input Pipeline Notes
+
+- **Full-Range YUV & Display Aperture Cropping (`windows_video_decoder.rs`, `media_worker.rs`):**
+  - macOS `screensharingd` encodes High Performance H.264/HEVC streams in **full-range (`0..255`) BT.709** (`MF_MT_VIDEO_NOMINAL_RANGE = MFNominalRange_0_255`). Decoding as limited-range (`16..235`) clips light grays (`Y = 236..255`, such as Finder's alternating `#F4F5F5` stripes) to pure white and crushes dark tones. Blick queries `MF_MT_VIDEO_NOMINAL_RANGE` and `MF_MT_YUV_MATRIX` from Media Foundation's negotiated NV12 output type (defaulting to full-range BT.709) and converts NV12→BGRA using runtime-detected **AVX2** SIMD with scalar fallback.
+  - Coded H.264/HEVC heights are macroblock-aligned (e.g. `1168` for `1156` or `1808` for `1800`). Blick indexes the NV12 UV plane at `stride * coded_height` while cropping output pixels to `MF_MT_MINIMUM_DISPLAY_APERTURE` (or `frame.height`) so bottom padding rows never render as green bars.
+  - Media Foundation input/output buffers are reused across frames, `MF_E_TRANSFORM_NEED_MORE_INPUT` during initial DPB warmup is distinguished from decode errors, and `MFShutdown` is guaranteed via an RAII guard on init failures.
+- **WASAPI Audio Recovery (`windows_audio.rs`):** Pre-buffers before `Start()`, trims stale overflow latency, and automatically reinitializes the default audio render endpoint on `AUDCLNT_E_DEVICE_INVALIDATED` (headphone / Bluetooth output switches).
+- **Fractional DPI & Input Capture (`apple_proto.rs`, `windows_keyboard_hook.rs`, `screen_view.rs`):**
+  - `2×` Retina virtual display density engages at `scale_factor >= 1.5` so `125%` Windows scaling avoids 2.56× pixel oversampling.
+  - The low-level Windows keyboard hook tracks `VK_LWIN` and `VK_RWIN` independently, keeps `Win`-key capture active across both primary and Virtual Display #2 windows, and suppresses transient `Ctrl+Alt` re-assertion during Swedish `AltGr` key releases.

@@ -1,33 +1,43 @@
 # Blick
 
-Blick is a fast, 100% native GPU-rendered **Apple Remote Desktop (ARD)** and **macOS Screen Sharing** client for **macOS** and **Windows**, built in Rust with **GPUI** (Metal + CoreText on macOS, Direct3D 11 + DirectWrite on Windows).
+Blick is a fast, 100% native GPU-rendered **Apple Remote Desktop (ARD)** and **macOS Screen Sharing (`RFB 003.889`)** client for **macOS** and **Windows**, built in Rust with **GPUI** (Metal + CoreText on macOS, Direct3D 11 + DirectWrite on Windows).
 
 [![CI](https://github.com/alexvikman/blick/actions/workflows/ci.yml/badge.svg)](https://github.com/alexvikman/blick/actions/workflows/ci.yml)
 
 ## Features
 
-- **Native Apple Remote Desktop & RFB 3.8 / 3.889 (`blick-rfb`)**:
-  - **ARD Diffie-Hellman (Security Type 30)** for signing in directly with a regular macOS username and password, plus classic VNC DES (**Type 2**) fallback.
-  - Full decoder suite: `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `ZRLE`, and `Tight` (including JPEG compression for smooth VPN sessions), plus `RichCursor`, `CursorWithAlpha`, `DesktopSize`, `ExtendedDesktopSize`, `ContinuousUpdates`, and two-way clipboard sync.
-  - **Dirty-Tile GPU Rendering**: 256×256 BGRA8888 dirty-tile tracking uploads only changed screen regions to Metal / Direct3D 11 with strict texture cleanup.
-  - **Adaptive Quality & Multi-Display**: Automatic LAN (`LAN Crisp`) vs. VPN (`VPN Balanced`) encoding adaptation, `Fit` / `1:1 Native` scaling, multi-monitor display switching, Privacy Curtain overlay, and a one-click macOS **Special Keys** chord bar (`⌘ Space`, `⌘ Tab`, `⌘ ⌥ Esc`, `⌃ ⌘ Q`, Mission Control, Screenshot).
-  - **Mac & Windows Ergonomics**: Swedish/Unicode keysym support, **Keyboard Capture** (`Ctrl+Option+G`), and configurable Windows `Ctrl → Command` / `Win → Command` modifier mapping.
+- **Full Native `RFB 003.889` & ARD Engine (`blick-rfb`, `#![forbid(unsafe_code)]`)**:
+  - **Modern Authentication & Record Encryption**: Pure-Rust **RSA-Protected SRP (`Type 33`)** with **TOFU SHA-256 host-key pinning** and pre-credential key-change warnings, **SRP-6a (`Type 36`)**, **ARD Diffie-Hellman (`Type 30`)**, interactive **Ask-for-Permission (`Type 31`/`32`)**, classic VNC DES (`Type 2`) fallback, and **AES-128-CBC + SHA-1** record-layer encryption (`0x44f`).
+  - **High Performance 60 fps Video + Audio (`1010` / `0x1c` UDP SRTP)**:
+    - **macOS**: Hardware VideoToolbox HEVC & H.264 decoding with zero-copy `IOSurface` Metal surfaces (`420f`), native **10-bit EDR (`P010` / `x420` via `AVSampleBufferDisplayLayer`)** on Apple XDR/EDR displays, and CoreAudio AAC-ELD stereo audio playback.
+    - **Windows**: Media Foundation H.264 and optional hardware HEVC decoding with full-range BT.709/BT.601 **AVX2 NV12→BGRA** conversion, SPS display-aperture cropping, 256×256 dirty-tile Direct3D 11 uploads, and WASAPI AAC-ELD audio with automatic device-change recovery.
+  - **Standard RFB Fast Path**: Apple **`0x3f3` Adaptive DCT** + rolling tile cache, `0x3ea` RGB555 zlib, `Raw`, `CopyRect`, `RRE`, `Hextile`, `Zlib`, `ZRLE`, and `Tight` (with JPEG), presented via **ARM64 NEON zero-copy Metal NV12** on macOS and dirty-tile D3D11 quads on Windows.
+  - **Window-Matched Retina Virtual Displays (`0x1d`)**: Share the Mac's physical screen or spin up **1 or 2 virtual Retina displays** matched to your window size, including a **dedicated pop-out window** for Virtual Display #2 (`video2_port`).
+  - **Native Port-5900 File Transfer & Window-Aware Drag-and-Drop (`0x22`, `0x20`, `0x1e`)**: Drag files directly from macOS Finder or Windows Explorer into remote Mac windows/folders (and back) over port `5900` without SSH enabled, with 32 KiB encrypted chunking.
+  - **Rich Two-Way Clipboard (`0x1f`)**: Seamless bidirectional sync of text and PNG/TIFF/JPEG/BMP images on focus, window activation, and paste chords.
+  - **Native Mac Input, Gestures & Session Controls**: `0x17` hardware `CGKeyCode` keystrokes, `0x455`/`0x1a` keyboard layout sync, trackpad scroll/momentum phases and pinch-to-zoom, `0x26` raw HID media keys (volume, playback, brightness), true server-side **Curtain Mode (`0x0c`)**, Observe-mode **Assist Cursor (`0x16`)**, low-level Windows `Win`→`Cmd` & Swedish `AltGr` capture, and one-click Mac shortcut chords.
 - **Encrypted Cross-Device Sync Vault (`blick-vault`)**:
-  - File-per-Mac encrypted storage (`Argon2id` + `XChaCha20-Poly1305`, `.blick` files) built for iCloud Drive, Dropbox, OneDrive, Syncthing, or Git, with live directory watching and per-OS plaintext overrides (`os/macos.json`, `os/windows.json`).
+  - File-per-Mac encrypted storage (`Argon2id` + `XChaCha20-Poly1305`, `.blick` files) built for iCloud Drive, Dropbox, OneDrive, Syncthing, or Git, storing credentials and pinned RSA host-key fingerprints with live directory watching and per-OS plaintext overrides (`os/macos.json`, `os/windows.json`).
   - macOS Keychain & Windows Credential Manager integration for seamless unlock, dual LAN + VPN hostnames per Mac, and memory zeroization on lock/drop.
 - **Discovery, Live Observe Grid, SSH Tunnel, Wake-on-LAN & SFTP (`blick-net`)**:
   - Zero-config **mDNS / Bonjour** LAN discovery (`_rfb._tcp.local.`) on both macOS and Windows.
   - **Live Observe Grid** (`Cmd+G` / `Ctrl+Shift+G`): monitor multiple pinned Macs simultaneously in low-bandwidth read-only thumbnails with 1-click **Take Control** or **Pop Out Window**.
-  - **Built-in Encrypted SSH Tunnel (`russh`)**: tunnel RFB over SSH with `~/.ssh` keys or password + `known_hosts` TOFU verification.
-  - **SFTP File Transfer**: built-in SFTP v3 modal to browse, upload, and download files directly to and from remote Macs.
-  - **Wake-on-LAN**: send UDP magic packets directly from the Dashboard, Sidebar, or Observe Grid.
-  - **`blick://` URL Scheme**: `blick://connect/<host>[:port]?user=<u>`, `blick://host/<name>?vpn=1`, and `blick://observe`.
+  - **Built-in Encrypted SSH Tunnel (`russh`) & SFTP Browser**: optional RFB-over-SSH tunneling (`known_hosts` TOFU) and SFTP v3 directory browsing alongside native port-5900 RFB File Copy.
+  - **Wake-on-LAN & `blick://` URLs**: UDP magic packets plus `blick://connect/<host>[:port]?user=<u>`, `blick://host/<name>?vpn=1`, and `blick://observe`.
+- **In-App Self-Updater**:
+  - Built-in **Stable** and **Nightly** update channels with SHA-256 checksum & Ed25519 signature verification for macOS `.app` bundles and Windows `.msi` / portable installs.
 
-## Build & Run
+## Build, Run & Diagnostics
 
 ```bash
 # Run locally (add `--features blick-app/runtime-shaders` on macOS without Xcode Metal Toolchain)
 cargo run -p blick-app --features blick-app/runtime-shaders
+
+# Run with built-in debug logging (`debug.log`) and flight-recorder profiler (`profiles/latest*.{jsonl,txt}`)
+cargo run --release -p blick-app -- --debug --profile
+
+# Run headless live benchmark / protocol probe against a Mac configured in `.env`
+cargo run --release -p blick-app -- --probe --mode=both --duration=8
 
 # Run full lint, test, and script verification suite
 ./ci/check.sh
@@ -36,9 +46,14 @@ cargo run -p blick-app --features blick-app/runtime-shaders
 ./scripts/bundle-macos.sh --release --dmg dist/Blick-macos-arm64.dmg
 ```
 
+## Protocol & Architecture Docs
+
+- [RFB 003.889 Protocol Roadmap](docs/rfb-003889-roadmap.md)
+- [RFB 003.889 Extensions, FileCopy Limits, Windows Media Pipeline & macOS 10-Bit EDR](docs/rfb-003889-extensions-and-edr.md)
+
 ## Nightly Builds
 
-Every push to `main` automatically builds and publishes signed-provenance Nightly pre-releases for **macOS (Apple Silicon `.dmg` / `.app.zip`)** and **Windows (`x86_64` `.zip`)** under [GitHub Releases](https://github.com/alexvikman/blick/releases).
+Every push to `main` automatically builds and publishes Nightly pre-releases for **macOS (Apple Silicon `.dmg` / `.app.zip`)** and **Windows (`x86_64` `.msi` installer / portable `.zip`)** under [GitHub Releases](https://github.com/alexvikman/blick/releases).
 
 ## License
 
