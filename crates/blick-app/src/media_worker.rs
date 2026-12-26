@@ -45,7 +45,9 @@ pub enum MediaWorkerEvent {
 
 enum MediaWork {
     Video(EncodedVideoFrame),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Audio(EncodedAudioFrame),
+    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     SetMuted(bool),
     Reset,
     Shutdown,
