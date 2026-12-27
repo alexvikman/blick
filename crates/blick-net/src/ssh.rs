@@ -37,6 +37,10 @@ pub struct SshConnectConfig {
     pub port: u16,
     pub username: String,
     pub password: Option<String>,
+    /// Optional explicit `known_hosts` file path (defaults to `~/.ssh/known_hosts`).
+    pub known_hosts_path: Option<PathBuf>,
+    /// Optional explicit private key file to use instead of probing `~/.ssh/`.
+    pub identity_file: Option<PathBuf>,
 }
 
 impl SshConnectConfig {
@@ -51,7 +55,19 @@ impl SshConnectConfig {
             port,
             username: username.into(),
             password,
+            known_hosts_path: None,
+            identity_file: None,
         }
+    }
+
+    pub fn with_known_hosts_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.known_hosts_path = Some(path.into());
+        self
+    }
+
+    pub fn with_identity_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.identity_file = Some(path.into());
+        self
     }
 }
 
@@ -94,6 +110,7 @@ impl From<russh::Error> for SshHandlerError {
 pub(crate) struct BlickSshHandler {
     host: String,
     port: u16,
+    known_hosts_path: Option<PathBuf>,
 }
 
 impl Handler for BlickSshHandler {
@@ -109,20 +126,37 @@ impl Handler for BlickSshHandler {
         };
         let host = self.host.clone();
         let port = self.port;
+        let known_hosts_path = self.known_hosts_path.clone();
         let fp = pubkey.fingerprint(HashAlg::Sha256).to_string();
 
-        // Check ~/.ssh/known_hosts (TOFU: accept matching key, learn unseen key, reject changed key).
+        // Check known_hosts (TOFU: accept matching key, learn unseen key, reject changed key).
         let check = tokio::task::spawn_blocking(move || {
             if !is_safe_known_hosts_token(&host) {
                 return Err(format!(
                     "SSH host {host:?} contains invalid characters for known_hosts verification"
                 ));
             }
-            match russh::keys::known_hosts::check_known_hosts(&host, port, &pubkey) {
+            let check_res = match &known_hosts_path {
+                Some(path) => {
+                    russh::keys::known_hosts::check_known_hosts_path(&host, port, &pubkey, path)
+                }
+                None => russh::keys::known_hosts::check_known_hosts(&host, port, &pubkey),
+            };
+            let learn = || match &known_hosts_path {
+                Some(path) => {
+                    let _ = russh::keys::known_hosts::learn_known_hosts_path(
+                        &host, port, &pubkey, path,
+                    );
+                }
+                None => {
+                    let _ = russh::keys::known_hosts::learn_known_hosts(&host, port, &pubkey);
+                }
+            };
+            match check_res {
                 Ok(true) => Ok(true),
                 Ok(false) => {
-                    // First connection to this host: record in ~/.ssh/known_hosts.
-                    let _ = russh::keys::known_hosts::learn_known_hosts(&host, port, &pubkey);
+                    // First connection to this host: record in known_hosts.
+                    learn();
                     Ok(true)
                 }
                 Err(russh::keys::Error::KeyChanged { line }) => Err(format!(
@@ -131,8 +165,8 @@ impl Handler for BlickSshHandler {
                 Err(russh::keys::Error::IO(ref io_err))
                     if io_err.kind() == std::io::ErrorKind::NotFound =>
                 {
-                    // ~/.ssh/known_hosts does not exist yet: learn first key via TOFU.
-                    let _ = russh::keys::known_hosts::learn_known_hosts(&host, port, &pubkey);
+                    // known_hosts does not exist yet: learn first key via TOFU.
+                    learn();
                     Ok(true)
                 }
                 Err(err) => Err(format!(
@@ -214,6 +248,7 @@ pub(crate) async fn connect_ssh_handle(
     let handler = BlickSshHandler {
         host: cfg.host.clone(),
         port: cfg.port,
+        known_hosts_path: cfg.known_hosts_path.clone(),
     };
 
     let addr = format!("{}:{}", cfg.host, cfg.port);
@@ -242,28 +277,35 @@ pub(crate) async fn connect_ssh_handle(
     .map_err(|_| NetError::Ssh(format!("SSH handshake timed out with {addr}")))?
     .map_err(|e| NetError::Ssh(e.to_string()))?;
 
-    // 1. Try default unencrypted private keys from ~/.ssh/
-    if let Some(ssh_dir) = dirs::home_dir().map(|h| h.join(".ssh")) {
-        for key_name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
-            let path: PathBuf = ssh_dir.join(key_name);
-            if !path.is_file() {
-                continue;
-            }
-            if let Ok(secret_key) = load_secret_key(&path, None) {
-                let hash_alg = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .ok()
-                    .flatten()
-                    .flatten();
-                let key_with_alg =
-                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(secret_key), hash_alg);
-                if let Ok(AuthResult::Success) =
-                    handle.authenticate_publickey(&cfg.username, key_with_alg).await
-                {
-                    debug!(key = %key_name, "Authenticated SSH with local private key");
-                    return Ok(handle);
-                }
+    // 1. Try explicit identity file or default unencrypted private keys from ~/.ssh/
+    let key_candidates: Vec<PathBuf> = if let Some(ref explicit) = cfg.identity_file {
+        vec![explicit.clone()]
+    } else if let Some(ssh_dir) = dirs::home_dir().map(|h| h.join(".ssh")) {
+        ["id_ed25519", "id_ecdsa", "id_rsa"]
+            .into_iter()
+            .map(|name| ssh_dir.join(name))
+            .collect()
+    } else {
+        Vec::new()
+    };
+    for path in key_candidates {
+        if !path.is_file() {
+            continue;
+        }
+        if let Ok(secret_key) = load_secret_key(&path, None) {
+            let hash_alg = handle
+                .best_supported_rsa_hash()
+                .await
+                .ok()
+                .flatten()
+                .flatten();
+            let key_with_alg =
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(secret_key), hash_alg);
+            if let Ok(AuthResult::Success) =
+                handle.authenticate_publickey(&cfg.username, key_with_alg).await
+            {
+                debug!(key = %path.display(), "Authenticated SSH with private key");
+                return Ok(handle);
             }
         }
     }

@@ -52,6 +52,9 @@ cargo run --release -p blick-app -- --debug --profile
 cargo run --release -p blick-app -- --probe --mode=both --duration=8
 cargo run --release -p blick-app -- --probe --self-check
 
+# Run Docker interop & network-chaos probe (TigerVNC, OpenSSH/SFTP, isolated SSH tunnel, MITM refusal, tc netem, WoL)
+./ci/docker-probe/run.sh
+
 # Run full lint, test, and script verification suite
 ./ci/check.sh
 

@@ -1,0 +1,128 @@
+name: blick-docker-probe
+
+networks:
+  edge:
+    driver: bridge
+  isolated:
+    driver: bridge
+    internal: true
+
+services:
+  vnc-direct:
+    build: .
+    image: blick-docker-probe:local
+    environment:
+      PROBE_ROLE: vnc-direct
+      PROBE_USER: probe
+      PROBE_PASS: ${BLICK_DOCKER_SSH_PASS}
+      PROBE_VNC_PASS: ${BLICK_DOCKER_VNC_PASS}
+    ports:
+      - "127.0.0.1:15901:5900"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 5900"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  vnc-isolated:
+    image: blick-docker-probe:local
+    depends_on:
+      - vnc-direct
+    environment:
+      PROBE_ROLE: vnc-isolated
+      PROBE_USER: probe
+      PROBE_PASS: ${BLICK_DOCKER_SSH_PASS}
+      PROBE_VNC_PASS: ${BLICK_DOCKER_VNC_PASS}
+    networks:
+      - isolated
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 5900"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  ssh-bastion:
+    image: blick-docker-probe:local
+    depends_on:
+      - vnc-direct
+    environment:
+      PROBE_ROLE: ssh-bastion
+      PROBE_USER: probe
+      PROBE_PASS: ${BLICK_DOCKER_SSH_PASS}
+    volumes:
+      - ${BLICK_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    ports:
+      - "127.0.0.1:12221:22"
+    networks:
+      - edge
+      - isolated
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  ssh-mitm:
+    image: blick-docker-probe:local
+    depends_on:
+      - vnc-direct
+    environment:
+      PROBE_ROLE: ssh-mitm
+      PROBE_USER: probe
+      PROBE_PASS: ${BLICK_DOCKER_SSH_PASS}
+    volumes:
+      - ${BLICK_DOCKER_KEYS_DIR}:/run/probe-keys:ro
+    ports:
+      - "127.0.0.1:12222:22"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 22"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  netem-vnc:
+    image: blick-docker-probe:local
+    depends_on:
+      - vnc-direct
+    cap_add:
+      - NET_ADMIN
+    environment:
+      PROBE_ROLE: netem-vnc
+      PROBE_USER: probe
+      PROBE_PASS: ${BLICK_DOCKER_SSH_PASS}
+      PROBE_VNC_PASS: ${BLICK_DOCKER_VNC_PASS}
+      BLICK_MAC_RELAY_HOST: ${BLICK_MAC_RELAY_HOST:-}
+      BLICK_MAC_RELAY_PORT: ${BLICK_MAC_RELAY_PORT:-5900}
+    ports:
+      - "127.0.0.1:15902:5900"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 5900"]
+      interval: 1s
+      timeout: 2s
+      retries: 20
+
+  wol-sink:
+    image: blick-docker-probe:local
+    depends_on:
+      - vnc-direct
+    environment:
+      PROBE_ROLE: wol-sink
+      PROBE_USER: probe
+      PROBE_PASS: ${BLICK_DOCKER_SSH_PASS}
+    volumes:
+      - ${BLICK_DOCKER_OUT_DIR}:/run/probe-out
+    ports:
+      - "127.0.0.1:19009:9/udp"
+    networks:
+      - edge
+    healthcheck:
+      test: ["CMD-SHELL", "test -f /run/probe-out/wol_ready"]
+      interval: 1s
+      timeout: 2s
+      retries: 20

@@ -121,6 +121,13 @@ struct ProbeReport {
 
 /// Entrypoint invoked from `main()` when `--probe` is passed on the command line.
 pub fn run_cli(args: &[String]) -> i32 {
+    if args
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case("--mode=docker"))
+    {
+        return crate::docker_probe::run_docker_probe(args);
+    }
+
     let opts = match parse_options(args) {
         Ok(o) => o,
         Err(msg) => {

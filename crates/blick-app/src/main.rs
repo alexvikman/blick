@@ -6,6 +6,7 @@
 mod aac_eld;
 mod actions;
 mod command_palette;
+mod docker_probe;
 mod file_transfer;
 mod host_editor;
 mod icons;

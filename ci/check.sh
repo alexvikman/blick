@@ -18,7 +18,7 @@ cargo test --locked --workspace ${CARGO_FEATURES[@]+"${CARGO_FEATURES[@]}"} --no
 
 if command -v shellcheck >/dev/null 2>&1; then
     echo "==> Running shellcheck..."
-    shellcheck ci/*.sh scripts/*.sh
+    shellcheck ci/*.sh ci/docker-probe/*.sh scripts/*.sh
 fi
 
 echo "==> All checks passed!"
