@@ -1,5 +1,6 @@
 //! Pure-Rust SFTP v3 client over `russh` for browsing, uploading, and downloading files to remote Macs.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use russh::client::Handle;
@@ -38,6 +39,7 @@ const ATTR_ACMODTIME: u32 = 0x08;
 const ATTR_EXTENDED: u32 = 0x8000_0000;
 
 const CHUNK_SIZE: usize = 32 * 1024;
+const PIPELINE_DEPTH: usize = 12;
 const MAX_PACKET_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DIR_ENTRIES: usize = 20_000;
 
@@ -216,19 +218,35 @@ impl SftpClient {
 
         let mut buf = vec![0u8; CHUNK_SIZE];
         let mut offset = 0u64;
-        loop {
-            let n = file.read(&mut buf).await?;
-            if n == 0 {
+        let mut eof = false;
+        let mut in_flight: HashSet<u32> = HashSet::with_capacity(PIPELINE_DEPTH);
+
+        while !eof || !in_flight.is_empty() {
+            let mut sent_any = false;
+            while !eof && in_flight.len() < PIPELINE_DEPTH {
+                let n = file.read(&mut buf).await?;
+                if n == 0 {
+                    eof = true;
+                    break;
+                }
+                let wid = self.alloc_id();
+                let mut req = Vec::with_capacity(24 + handle.len() + n);
+                req.push(SSH_FXP_WRITE);
+                req.extend_from_slice(&wid.to_be_bytes());
+                put_bytes(&mut req, &handle);
+                req.extend_from_slice(&offset.to_be_bytes());
+                put_bytes(&mut req, &buf[..n]);
+                self.write_packet_unflushed(&req).await?;
+                in_flight.insert(wid);
+                offset += n as u64;
+                sent_any = true;
+            }
+            if sent_any {
+                self.stream.flush().await?;
+            }
+            if in_flight.is_empty() {
                 break;
             }
-            let wid = self.alloc_id();
-            let mut req = Vec::with_capacity(24 + handle.len() + n);
-            req.push(SSH_FXP_WRITE);
-            req.extend_from_slice(&wid.to_be_bytes());
-            put_bytes(&mut req, &handle);
-            req.extend_from_slice(&offset.to_be_bytes());
-            put_bytes(&mut req, &buf[..n]);
-            self.write_packet(&req).await?;
 
             let (rty, rbody) = self.read_packet().await?;
             if rty != SSH_FXP_STATUS {
@@ -236,13 +254,18 @@ impl SftpClient {
                 return Err(NetError::Sftp(format!("expected STATUS after WRITE, got {rty}")));
             }
             let mut rc = Cursor::new(&rbody);
-            let _rid = rc.read_u32()?;
+            let rid = rc.read_u32()?;
             let code = rc.read_u32()?;
+            if !in_flight.remove(&rid) {
+                let _ = self.close_handle(&handle).await;
+                return Err(NetError::Sftp(format!(
+                    "unexpected SFTP WRITE status request id {rid}"
+                )));
+            }
             if code != SSH_FX_OK {
                 let _ = self.close_handle(&handle).await;
                 return Err(parse_status_err(rty, &rbody));
             }
-            offset += n as u64;
         }
 
         self.close_handle(&handle).await?;
@@ -280,48 +303,108 @@ impl SftpClient {
                 return Err(NetError::Io(err));
             }
         };
-        let mut offset = 0u64;
+
+        // Pipeline up to PIPELINE_DEPTH reads (384 KiB window) while reordering any out-of-order
+        // replies and cleanly handling mid-file short reads.
+        let mut next_read_offset = 0u64;
+        let mut next_write_offset = 0u64;
+        let mut saw_eof_at: Option<u64> = None;
+        let mut pending: HashMap<u32, (u64, usize)> = HashMap::with_capacity(PIPELINE_DEPTH);
+        let mut completed: BTreeMap<u64, Vec<u8>> = BTreeMap::new();
+
         loop {
-            let rid = self.alloc_id();
-            let mut req = Vec::with_capacity(28 + handle.len());
-            req.push(SSH_FXP_READ);
-            req.extend_from_slice(&rid.to_be_bytes());
-            put_bytes(&mut req, &handle);
-            req.extend_from_slice(&offset.to_be_bytes());
-            req.extend_from_slice(&(CHUNK_SIZE as u32).to_be_bytes());
-            self.write_packet(&req).await?;
+            let mut sent_any = false;
+            while saw_eof_at.is_none() && pending.len() < PIPELINE_DEPTH {
+                let rid = self.alloc_id();
+                let mut req = Vec::with_capacity(28 + handle.len());
+                req.push(SSH_FXP_READ);
+                req.extend_from_slice(&rid.to_be_bytes());
+                put_bytes(&mut req, &handle);
+                req.extend_from_slice(&next_read_offset.to_be_bytes());
+                req.extend_from_slice(&(CHUNK_SIZE as u32).to_be_bytes());
+                self.write_packet_unflushed(&req).await?;
+                pending.insert(rid, (next_read_offset, CHUNK_SIZE));
+                next_read_offset = next_read_offset.saturating_add(CHUNK_SIZE as u64);
+                sent_any = true;
+            }
+            if sent_any {
+                self.stream.flush().await?;
+            }
+            if pending.is_empty() {
+                break;
+            }
 
             let (rty, rbody) = self.read_packet().await?;
             match rty {
                 SSH_FXP_DATA => {
                     let mut c = Cursor::new(&rbody);
-                    let _id = c.read_u32()?;
+                    let rid = c.read_u32()?;
                     let data = c.read_bytes()?;
+                    let Some((req_off, req_len)) = pending.remove(&rid) else {
+                        let _ = self.close_handle(&handle).await;
+                        return Err(NetError::Sftp(format!(
+                            "unexpected SFTP READ data request id {rid}"
+                        )));
+                    };
                     if data.is_empty() {
-                        break;
+                        saw_eof_at = Some(saw_eof_at.map_or(req_off, |prev| prev.min(req_off)));
+                    } else {
+                        let got = data.len();
+                        completed.insert(req_off, data);
+                        // If a server returned a short read before EOF, request the missing tail
+                        // so subsequent pipelined chunks stay contiguous.
+                        if got < req_len && saw_eof_at.is_none_or(|eof_off| req_off + got as u64 <= eof_off) {
+                            let tail_off = req_off + got as u64;
+                            let tail_len = req_len - got;
+                            let tid = self.alloc_id();
+                            let mut treq = Vec::with_capacity(28 + handle.len());
+                            treq.push(SSH_FXP_READ);
+                            treq.extend_from_slice(&tid.to_be_bytes());
+                            put_bytes(&mut treq, &handle);
+                            treq.extend_from_slice(&tail_off.to_be_bytes());
+                            treq.extend_from_slice(&(tail_len as u32).to_be_bytes());
+                            self.write_packet(&treq).await?;
+                            pending.insert(tid, (tail_off, tail_len));
+                        }
                     }
-                    out_file.write_all(&data).await?;
-                    offset += data.len() as u64;
                 }
                 SSH_FXP_STATUS => {
                     let mut c = Cursor::new(&rbody);
-                    let _id = c.read_u32()?;
+                    let rid = c.read_u32()?;
                     let code = c.read_u32()?;
+                    let Some((req_off, _)) = pending.remove(&rid) else {
+                        let _ = self.close_handle(&handle).await;
+                        return Err(NetError::Sftp(format!(
+                            "unexpected SFTP READ status request id {rid}"
+                        )));
+                    };
                     if code == SSH_FX_EOF {
-                        break;
+                        saw_eof_at = Some(saw_eof_at.map_or(req_off, |prev| prev.min(req_off)));
+                    } else {
+                        let _ = self.close_handle(&handle).await;
+                        return Err(parse_status_err(rty, &rbody));
                     }
-                    let _ = self.close_handle(&handle).await;
-                    return Err(parse_status_err(rty, &rbody));
                 }
                 other => {
                     let _ = self.close_handle(&handle).await;
                     return Err(NetError::Sftp(format!("unexpected packet {other} on READ")));
                 }
             }
+
+            while let Some(chunk) = completed.remove(&next_write_offset) {
+                out_file.write_all(&chunk).await?;
+                next_write_offset += chunk.len() as u64;
+            }
         }
+
+        while let Some(chunk) = completed.remove(&next_write_offset) {
+            out_file.write_all(&chunk).await?;
+            next_write_offset += chunk.len() as u64;
+        }
+
         out_file.flush().await?;
         self.close_handle(&handle).await?;
-        Ok(offset)
+        Ok(next_write_offset)
     }
 
     async fn close_handle(&mut self, handle: &[u8]) -> Result<(), NetError> {
@@ -341,10 +424,17 @@ impl SftpClient {
         id
     }
 
-    async fn write_packet(&mut self, payload: &[u8]) -> Result<(), NetError> {
+    async fn write_packet_unflushed(&mut self, payload: &[u8]) -> Result<(), NetError> {
         let len = payload.len() as u32;
-        self.stream.write_all(&len.to_be_bytes()).await?;
-        self.stream.write_all(payload).await?;
+        let mut framed = Vec::with_capacity(4 + payload.len());
+        framed.extend_from_slice(&len.to_be_bytes());
+        framed.extend_from_slice(payload);
+        self.stream.write_all(&framed).await?;
+        Ok(())
+    }
+
+    async fn write_packet(&mut self, payload: &[u8]) -> Result<(), NetError> {
+        self.write_packet_unflushed(payload).await?;
         self.stream.flush().await?;
         Ok(())
     }

@@ -94,6 +94,10 @@ enum WireOut {
         width: u16,
         height: u16,
     },
+    FenceReply {
+        flags: u32,
+        payload: Vec<u8>,
+    },
     Shutdown,
 }
 
@@ -956,6 +960,9 @@ async fn run_session_inner(
                     } => {
                         send_enable_continuous_updates(&mut writer, enable, width, height).await
                     }
+                    WireOut::FenceReply { flags, payload } => {
+                        send_fence_reply(&mut writer, flags, &payload).await
+                    }
                     WireOut::Command(cmd) => match cmd {
                         RfbCommand::Pointer { x, y, buttons } => {
                             last_buttons = buttons;
@@ -1300,6 +1307,7 @@ async fn run_session_inner(
     let mut rects_in_window = 0u32;
     let mut last_frame_ms = 0u32;
     let mut last_encoding_name: &'static str = if apple_889 { "ARD 889" } else { "Init" };
+    let mut reported_encoding_name: &'static str = last_encoding_name;
     let mut fbu_seq = 0u64;
     let mut last_fbu_at: Option<Instant> = None;
     let mut saw_first_layout = false;
@@ -1830,6 +1838,15 @@ async fn run_session_inner(
                                                 (crate::MediaCodec::Hevc, false) => "HP HEVC",
                                                 (crate::MediaCodec::H264, _) => "HP H.264",
                                             };
+                                            if last_encoding_name != reported_encoding_name {
+                                                reported_encoding_name = last_encoding_name;
+                                                let _ = event_tx.send(RfbEvent::Stats(SessionStats {
+                                                    fps: frames_in_window,
+                                                    rects_per_sec: rects_in_window,
+                                                    frame_ms: last_frame_ms,
+                                                    encoding: last_encoding_name,
+                                                }));
+                                            }
                                             let _ = wire_tx.send(WireOut::SendEncodings {
                                                 quality: reader_quality,
                                                 high_performance: true,
@@ -1995,6 +2012,15 @@ async fn run_session_inner(
                         }
 
                         if drew_pixels && fbu_pixels > 0 {
+                            if last_encoding_name != reported_encoding_name {
+                                reported_encoding_name = last_encoding_name;
+                                let _ = event_tx.send(RfbEvent::Stats(SessionStats {
+                                    fps: frames_in_window,
+                                    rects_per_sec: rects_in_window,
+                                    frame_ms: last_frame_ms,
+                                    encoding: last_encoding_name,
+                                }));
+                            }
                             let _ = event_tx.send(RfbEvent::FrameUpdated);
                         }
                     }
@@ -2415,6 +2441,29 @@ async fn run_session_inner(
                             });
                         }
                     }
+                    // RFB Fence (pseudo-encoding -312, RFC 6143 / TigerVNC congestion control)
+                    248 => {
+                        let mut hdr = [0u8; 8];
+                        reader.read_exact(&mut hdr).await?;
+                        let flags = u32::from_be_bytes([hdr[3], hdr[4], hdr[5], hdr[6]]);
+                        let payload_len = usize::from(hdr[7]);
+                        if payload_len > 64 {
+                            break Err(RfbError::Protocol(format!(
+                                "RFB Fence payload length {payload_len} exceeds 64-byte spec limit"
+                            )));
+                        }
+                        let mut payload = vec![0u8; payload_len];
+                        if payload_len > 0 {
+                            reader.read_exact(&mut payload).await?;
+                        }
+                        // Bit 31 (0x8000_0000) is the Request flag: echo back with Request cleared.
+                        if (flags & 0x8000_0000) != 0 {
+                            let _ = wire_tx.send(WireOut::FenceReply {
+                                flags: flags & !0x8000_0000,
+                                payload,
+                            });
+                        }
+                    }
                     other => {
                         warn!(msg_type = other, "Unknown RFB server message type");
                         break Err(RfbError::Protocol(format!(
@@ -2708,6 +2757,7 @@ async fn send_set_encodings<W: tokio::io::AsyncWrite + Unpin>(
                 enc::CURSOR_WITH_ALPHA,
                 enc::DESKTOP_SIZE,
                 enc::EXTENDED_DESKTOP_SIZE,
+                enc::FENCE,
                 enc::CONTINUOUS_UPDATES,
                 enc::LAST_RECT,
                 enc::EXTENDED_CLIPBOARD,
@@ -2725,6 +2775,7 @@ async fn send_set_encodings<W: tokio::io::AsyncWrite + Unpin>(
                         enc::CURSOR_WITH_ALPHA,
                         enc::DESKTOP_SIZE,
                         enc::EXTENDED_DESKTOP_SIZE,
+                        enc::FENCE,
                         enc::CONTINUOUS_UPDATES,
                         enc::LAST_RECT,
                         enc::EXTENDED_CLIPBOARD,
@@ -2743,6 +2794,7 @@ async fn send_set_encodings<W: tokio::io::AsyncWrite + Unpin>(
                         enc::CURSOR_WITH_ALPHA,
                         enc::DESKTOP_SIZE,
                         enc::EXTENDED_DESKTOP_SIZE,
+                        enc::FENCE,
                         enc::CONTINUOUS_UPDATES,
                         enc::LAST_RECT,
                         enc::EXTENDED_CLIPBOARD,
@@ -2762,6 +2814,7 @@ async fn send_set_encodings<W: tokio::io::AsyncWrite + Unpin>(
                 enc::CURSOR_WITH_ALPHA,
                 enc::DESKTOP_SIZE,
                 enc::EXTENDED_DESKTOP_SIZE,
+                enc::FENCE,
                 enc::CONTINUOUS_UPDATES,
                 enc::LAST_RECT,
                 enc::EXTENDED_CLIPBOARD,
@@ -2778,6 +2831,8 @@ async fn send_set_encodings<W: tokio::io::AsyncWrite + Unpin>(
                 enc::RICH_CURSOR,
                 enc::DESKTOP_SIZE,
                 enc::EXTENDED_DESKTOP_SIZE,
+                enc::FENCE,
+                enc::CONTINUOUS_UPDATES,
                 enc::LAST_RECT,
             ],
         }
@@ -2822,6 +2877,21 @@ async fn send_enable_continuous_updates<W: tokio::io::AsyncWrite + Unpin>(
     buf[4..6].copy_from_slice(&0u16.to_be_bytes());
     buf[6..8].copy_from_slice(&width.to_be_bytes());
     buf[8..10].copy_from_slice(&height.to_be_bytes());
+    writer.write_all(&buf).await
+}
+
+async fn send_fence_reply<W: tokio::io::AsyncWrite + Unpin>(
+    writer: &mut SessionWriter<W>,
+    flags: u32,
+    payload: &[u8],
+) -> Result<(), RfbError> {
+    let len = payload.len().min(64);
+    let mut buf = Vec::with_capacity(9 + len);
+    buf.push(248);
+    buf.extend_from_slice(&[0u8; 3]);
+    buf.extend_from_slice(&flags.to_be_bytes());
+    buf.push(len as u8);
+    buf.extend_from_slice(&payload[..len]);
     writer.write_all(&buf).await
 }
 

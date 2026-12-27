@@ -6,7 +6,10 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use russh::client::{self, AuthResult, Handle, Handler, KeyboardInteractiveAuthResponse};
+use russh::keys::agent::AgentIdentity;
+use russh::keys::agent::client::{AgentClient, AgentStream};
 use russh::keys::{HashAlg, PublicKeyOrCertificate, load_secret_key};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::runtime::Runtime;
 use tokio::sync::{mpsc, watch};
@@ -41,6 +44,8 @@ pub struct SshConnectConfig {
     pub known_hosts_path: Option<PathBuf>,
     /// Optional explicit private key file to use instead of probing `~/.ssh/`.
     pub identity_file: Option<PathBuf>,
+    /// Optional explicit SSH agent socket path (Unix) to authenticate with.
+    pub agent_socket: Option<PathBuf>,
 }
 
 impl SshConnectConfig {
@@ -57,6 +62,7 @@ impl SshConnectConfig {
             password,
             known_hosts_path: None,
             identity_file: None,
+            agent_socket: None,
         }
     }
 
@@ -67,6 +73,11 @@ impl SshConnectConfig {
 
     pub fn with_identity_file(mut self, path: impl Into<PathBuf>) -> Self {
         self.identity_file = Some(path.into());
+        self
+    }
+
+    pub fn with_agent_socket(mut self, path: impl Into<PathBuf>) -> Self {
+        self.agent_socket = Some(path.into());
         self
     }
 }
@@ -235,7 +246,95 @@ async fn connect_tcp_happy_eyeballs(addr: &str) -> std::io::Result<TcpStream> {
     }))
 }
 
-/// Connect and authenticate an SSH client session (tries local keys -> password -> keyboard-interactive).
+async fn try_agent_identities<S>(
+    handle: &mut Handle<BlickSshHandler>,
+    username: &str,
+    mut agent: AgentClient<S>,
+) -> bool
+where
+    S: AgentStream + AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let Ok(identities) = agent.request_identities().await else {
+        return false;
+    };
+    if identities.is_empty() {
+        return false;
+    }
+    let rsa_hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    for identity in identities {
+        let key = match identity {
+            AgentIdentity::PublicKey { key, .. } => key,
+            AgentIdentity::Certificate { certificate, .. } => certificate.public_key().clone().into(),
+        };
+        let hash_alg = if key.algorithm().is_rsa() {
+            rsa_hash
+        } else {
+            None
+        };
+        if let Ok(AuthResult::Success) = handle
+            .authenticate_publickey_with(username, key, hash_alg, &mut agent)
+            .await
+        {
+            debug!("Authenticated SSH via ssh-agent");
+            return true;
+        }
+    }
+    false
+}
+
+async fn try_authenticate_with_agent(
+    handle: &mut Handle<BlickSshHandler>,
+    cfg: &SshConnectConfig,
+) -> bool {
+    let agent_timeout = Duration::from_millis(500);
+    #[cfg(unix)]
+    {
+        if let Some(ref sock) = cfg.agent_socket {
+            if let Ok(Ok(agent)) =
+                tokio::time::timeout(agent_timeout, AgentClient::connect_uds(sock)).await
+            {
+                return try_agent_identities(handle, &cfg.username, agent).await;
+            }
+            return false;
+        }
+        if let Ok(Ok(agent)) = tokio::time::timeout(agent_timeout, AgentClient::connect_env()).await
+        {
+            return try_agent_identities(handle, &cfg.username, agent).await;
+        }
+        false
+    }
+    #[cfg(windows)]
+    {
+        if let Ok(Ok(agent)) = tokio::time::timeout(
+            agent_timeout,
+            AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent"),
+        )
+        .await
+            && try_agent_identities(handle, &cfg.username, agent).await
+        {
+            return true;
+        }
+        if let Ok(Ok(agent)) =
+            tokio::time::timeout(agent_timeout, AgentClient::connect_pageant()).await
+            && try_agent_identities(handle, &cfg.username, agent).await
+        {
+            return true;
+        }
+        false
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = (handle, cfg, agent_timeout);
+        false
+    }
+}
+
+/// Connect and authenticate an SSH client session (tries ssh-agent -> local keys -> password -> keyboard-interactive).
 pub(crate) async fn connect_ssh_handle(
     cfg: &SshConnectConfig,
 ) -> Result<Handle<BlickSshHandler>, NetError> {
@@ -276,6 +375,14 @@ pub(crate) async fn connect_ssh_handle(
     .await
     .map_err(|_| NetError::Ssh(format!("SSH handshake timed out with {addr}")))?
     .map_err(|e| NetError::Ssh(e.to_string()))?;
+
+    // 0. Try SSH agent (explicit socket, SSH_AUTH_SOCK on Unix, or OpenSSH Agent / Pageant on Windows)
+    // unless an explicit identity_file was supplied without an agent socket.
+    if (cfg.agent_socket.is_some() || cfg.identity_file.is_none())
+        && try_authenticate_with_agent(&mut handle, cfg).await
+    {
+        return Ok(handle);
+    }
 
     // 1. Try explicit identity file or default unencrypted private keys from ~/.ssh/
     let key_candidates: Vec<PathBuf> = if let Some(ref explicit) = cfg.identity_file {

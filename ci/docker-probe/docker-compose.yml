@@ -97,12 +97,15 @@ services:
       PROBE_VNC_PASS: ${BLICK_DOCKER_VNC_PASS}
       BLICK_MAC_RELAY_HOST: ${BLICK_MAC_RELAY_HOST:-}
       BLICK_MAC_RELAY_PORT: ${BLICK_MAC_RELAY_PORT:-5900}
+    volumes:
+      - ${BLICK_DOCKER_KEYS_DIR}:/run/probe-keys:ro
     ports:
       - "127.0.0.1:15902:5900"
+      - "127.0.0.1:12223:22"
     networks:
       - edge
     healthcheck:
-      test: ["CMD-SHELL", "nc -z 127.0.0.1 5900"]
+      test: ["CMD-SHELL", "nc -z 127.0.0.1 5900 && nc -z 127.0.0.1 22"]
       interval: 1s
       timeout: 2s
       retries: 20

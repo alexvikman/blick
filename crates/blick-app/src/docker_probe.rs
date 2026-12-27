@@ -38,10 +38,12 @@ struct DockerLabEnv {
     vnc_pass: String,
     known_hosts: PathBuf,
     client_key: PathBuf,
+    agent_sock: Option<PathBuf>,
     vnc_direct_port: u16,
     vnc_netem_port: u16,
     ssh_bastion_port: u16,
     ssh_mitm_port: u16,
+    ssh_netem_port: u16,
     wol_port: u16,
     wol_log: PathBuf,
     mac_relay_active: bool,
@@ -71,10 +73,15 @@ impl DockerLabEnv {
             vnc_pass: req("BLICK_DOCKER_VNC_PASS")?,
             known_hosts: PathBuf::from(req("BLICK_DOCKER_KNOWN_HOSTS")?),
             client_key: PathBuf::from(req("BLICK_DOCKER_CLIENT_KEY")?),
+            agent_sock: std::env::var("BLICK_DOCKER_AGENT_SOCK")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .map(PathBuf::from),
             vnc_direct_port: port("BLICK_DOCKER_VNC_DIRECT_PORT")?,
             vnc_netem_port: port("BLICK_DOCKER_VNC_NETEM_PORT")?,
             ssh_bastion_port: port("BLICK_DOCKER_SSH_BASTION_PORT")?,
             ssh_mitm_port: port("BLICK_DOCKER_SSH_MITM_PORT")?,
+            ssh_netem_port: port("BLICK_DOCKER_SSH_NETEM_PORT")?,
             wol_port: port("BLICK_DOCKER_WOL_PORT")?,
             wol_log: PathBuf::from(req("BLICK_DOCKER_WOL_LOG")?),
             mac_relay_active: std::env::var("BLICK_MAC_RELAY_HOST")
@@ -118,9 +125,11 @@ pub fn run_docker_probe(_args: &[String]) -> i32 {
         let mut results = Vec::new();
         results.push(check_vnc_direct(&env).await);
         results.push(check_ssh_tofu_and_sftp(&env).await);
+        results.push(check_ssh_agent_auth(&env).await);
         results.push(check_ssh_mitm_refusal(&env).await);
         results.push(check_rfb_over_ssh_tunnel(&env).await);
         results.push(check_netem_rfb(&env).await);
+        results.push(check_netem_sftp_pipeline(&env).await);
         results.push(check_wol_delivery(&env).await);
         results
     });
@@ -265,7 +274,9 @@ async fn run_vnc_session_check(
         && dims.0 > 0
         && dims.1 > 0
         && frames >= 1
-        && non_black_pixels > 0;
+        && non_black_pixels > 0
+        && last_encoding != "Init"
+        && last_encoding != "RFB";
     CheckResult {
         name: name.to_string(),
         passed,
@@ -395,6 +406,118 @@ async fn check_ssh_tofu_and_sftp(env: &DockerLabEnv) -> CheckResult {
         },
         Err(err) => CheckResult {
             name: "ssh_tofu_and_sftp_v3".into(),
+            passed: false,
+            elapsed_ms,
+            detail: err,
+        },
+    }
+}
+
+async fn check_ssh_agent_auth(env: &DockerLabEnv) -> CheckResult {
+    let t0 = Instant::now();
+    let Some(ref sock) = env.agent_sock else {
+        return CheckResult {
+            name: "ssh_agent_auth".into(),
+            passed: true,
+            elapsed_ms: 0,
+            detail: "skipped (no BLICK_DOCKER_AGENT_SOCK on this platform)".into(),
+        };
+    };
+
+    // Pass NO password and a nonexistent identity_file so authentication MUST succeed via ssh-agent.
+    let cfg = SshConnectConfig::new("127.0.0.1", env.ssh_bastion_port, &env.user, None)
+        .with_known_hosts_path(&env.known_hosts)
+        .with_identity_file(PathBuf::from("/nonexistent-key-forces-agent"))
+        .with_agent_socket(sock);
+
+    match SftpClient::connect(&cfg).await {
+        Ok(mut sftp) => match sftp.realpath(".").await {
+            Ok(home) => CheckResult {
+                name: "ssh_agent_auth".into(),
+                passed: true,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("passphrase-protected key signed via ssh-agent (home={home})"),
+            },
+            Err(err) => CheckResult {
+                name: "ssh_agent_auth".into(),
+                passed: false,
+                elapsed_ms: t0.elapsed().as_millis() as u64,
+                detail: format!("connected via agent but realpath failed: {err}"),
+            },
+        },
+        Err(err) => CheckResult {
+            name: "ssh_agent_auth".into(),
+            passed: false,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            detail: format!("ssh-agent auth failed: {err}"),
+        },
+    }
+}
+
+async fn check_netem_sftp_pipeline(env: &DockerLabEnv) -> CheckResult {
+    let t0 = Instant::now();
+    let step = async {
+        let cfg = SshConnectConfig::new("127.0.0.1", env.ssh_netem_port, &env.user, None)
+            .with_known_hosts_path(&env.known_hosts)
+            .with_identity_file(&env.client_key);
+        let mut sftp = SftpClient::connect(&cfg)
+            .await
+            .map_err(|e| format!("netem SFTP connect failed: {e}"))?;
+        let home = sftp
+            .realpath(".")
+            .await
+            .map_err(|e| format!("netem realpath failed: {e}"))?;
+        let remote_path = format!("{home}/probe-work/netem-512k.bin");
+
+        let size = 512 * 1024usize;
+        let payload: Vec<u8> = (0..size).map(|i| ((i * 73 + 19) & 0xff) as u8).collect();
+        let tmp_dir =
+            std::env::temp_dir().join(format!("blick-netem-sftp-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).map_err(|e| format!("mkdir failed: {e}"))?;
+        let up_local = tmp_dir.join("up.bin");
+        let down_local = tmp_dir.join("down.bin");
+        fs::write(&up_local, &payload).map_err(|e| format!("write failed: {e}"))?;
+
+        let t_up = Instant::now();
+        let up_bytes = sftp
+            .upload_file(&up_local, &remote_path)
+            .await
+            .map_err(|e| format!("netem upload failed: {e}"))?;
+        let up_ms = t_up.elapsed().as_millis().max(1) as u64;
+
+        let t_down = Instant::now();
+        let down_bytes = sftp
+            .download_file(&remote_path, &down_local)
+            .await
+            .map_err(|e| format!("netem download failed: {e}"))?;
+        let down_ms = t_down.elapsed().as_millis().max(1) as u64;
+
+        let fetched = fs::read(&down_local).map_err(|e| format!("read failed: {e}"))?;
+        let _ = fs::remove_dir_all(&tmp_dir);
+        if up_bytes != size as u64 || down_bytes != size as u64 || fetched != payload {
+            return Err(format!(
+                "512 KiB netem roundtrip mismatch (up={up_bytes} down={down_bytes})"
+            ));
+        }
+        let up_kbs = (size as u64 * 1000) / (up_ms * 1024);
+        let down_kbs = (size as u64 * 1000) / (down_ms * 1024);
+        Ok::<String, String>(format!(
+            "512KiB up={up_ms}ms ({up_kbs} KiB/s) down={down_ms}ms ({down_kbs} KiB/s) byte_match=true"
+        ))
+    }
+    .await;
+
+    let elapsed_ms = t0.elapsed().as_millis() as u64;
+    match step {
+        Ok(detail) => CheckResult {
+            name: "netem_sftp_pipelined".into(),
+            passed: true,
+            elapsed_ms,
+            detail,
+        },
+        Err(err) => CheckResult {
+            name: "netem_sftp_pipelined".into(),
             passed: false,
             elapsed_ms,
             detail: err,

@@ -47,42 +47,32 @@ start_tigervnc() {
   wait "${vnc_pid}"
 }
 
-case "${ROLE}" in
-  vnc-direct|vnc-isolated)
-    start_tigervnc
-    ;;
+configure_sshd() {
+  local key_role="$1"
+  install -d -m 700 -o "${PROBE_USER}" -g "${PROBE_USER}" "/home/${PROBE_USER}/.ssh"
+  : > "/home/${PROBE_USER}/.ssh/authorized_keys"
+  if [[ -f /run/probe-keys/client_ed25519.pub ]]; then
+    cat /run/probe-keys/client_ed25519.pub >> "/home/${PROBE_USER}/.ssh/authorized_keys"
+  fi
+  if [[ -f /run/probe-keys/agent_ed25519.pub ]]; then
+    cat /run/probe-keys/agent_ed25519.pub >> "/home/${PROBE_USER}/.ssh/authorized_keys"
+  fi
+  chmod 600 "/home/${PROBE_USER}/.ssh/authorized_keys"
+  chown "${PROBE_USER}:${PROBE_USER}" "/home/${PROBE_USER}/.ssh/authorized_keys"
 
-  netem-vnc)
-    if ! tc qdisc replace dev eth0 root netem delay 55ms 15ms loss 2%; then
-      echo "warning: tc netem unavailable in container kernel; continuing without shaping" >&2
-    fi
-    if [[ -n "${BLICK_MAC_RELAY_HOST:-}" ]]; then
-      exec socat "TCP-LISTEN:5900,fork,reuseaddr" "TCP:${BLICK_MAC_RELAY_HOST}:${BLICK_MAC_RELAY_PORT:-5900}"
-    fi
-    start_tigervnc
-    ;;
+  # Seed deterministic fixture files for SFTP probes.
+  install -d -m 755 -o "${PROBE_USER}" -g "${PROBE_USER}" "/home/${PROBE_USER}/probe-work"
+  printf 'BLICK_DOCKER_SEED_OK\n' > "/home/${PROBE_USER}/probe-work/seed.txt"
+  chown "${PROBE_USER}:${PROBE_USER}" "/home/${PROBE_USER}/probe-work/seed.txt"
 
-  ssh-bastion|ssh-mitm)
-    install -d -m 700 -o "${PROBE_USER}" -g "${PROBE_USER}" "/home/${PROBE_USER}/.ssh"
-    if [[ -f /run/probe-keys/client_ed25519.pub ]]; then
-      install -m 600 -o "${PROBE_USER}" -g "${PROBE_USER}" \
-        /run/probe-keys/client_ed25519.pub \
-        "/home/${PROBE_USER}/.ssh/authorized_keys"
-    fi
+  local host_key_src="/run/probe-keys/${key_role}_host_ed25519_key"
+  local host_key_dst="/etc/ssh/ssh_host_ed25519_key"
+  install -m 600 "${host_key_src}" "${host_key_dst}"
 
-    # Seed deterministic fixture files for SFTP probes.
-    install -d -m 755 -o "${PROBE_USER}" -g "${PROBE_USER}" "/home/${PROBE_USER}/probe-work"
-    printf 'BLICK_DOCKER_SEED_OK\n' > "/home/${PROBE_USER}/probe-work/seed.txt"
-    chown "${PROBE_USER}:${PROBE_USER}" "/home/${PROBE_USER}/probe-work/seed.txt"
-
-    HOST_KEY_SRC="/run/probe-keys/${ROLE}_host_ed25519_key"
-    HOST_KEY_DST="/etc/ssh/ssh_host_ed25519_key"
-    install -m 600 "${HOST_KEY_SRC}" "${HOST_KEY_DST}"
-
-    cat > /etc/ssh/sshd_config <<EOF
+  cat > /etc/ssh/sshd_config <<EOF
 Port 22
 ListenAddress 0.0.0.0
-HostKey ${HOST_KEY_DST}
+HostKey ${host_key_dst}
 PermitRootLogin no
 PasswordAuthentication yes
 KbdInteractiveAuthentication no
@@ -92,7 +82,27 @@ GatewayPorts no
 UseDNS no
 Subsystem sftp internal-sftp
 EOF
+}
 
+case "${ROLE}" in
+  vnc-direct|vnc-isolated)
+    start_tigervnc
+    ;;
+
+  netem-vnc)
+    if ! tc qdisc replace dev eth0 root netem delay 55ms 15ms loss 2%; then
+      echo "warning: tc netem unavailable in container kernel; continuing without shaping" >&2
+    fi
+    configure_sshd "netem-vnc"
+    /usr/sbin/sshd -e
+    if [[ -n "${BLICK_MAC_RELAY_HOST:-}" ]]; then
+      exec socat "TCP-LISTEN:5900,fork,reuseaddr" "TCP:${BLICK_MAC_RELAY_HOST}:${BLICK_MAC_RELAY_PORT:-5900}"
+    fi
+    start_tigervnc
+    ;;
+
+  ssh-bastion|ssh-mitm)
+    configure_sshd "${ROLE}"
     exec /usr/sbin/sshd -D -e
     ;;
 

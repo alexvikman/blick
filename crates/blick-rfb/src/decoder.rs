@@ -53,6 +53,7 @@ pub mod enc {
     pub const QEMU_EXTENDED_KEY_EVENT: i32 = -258;
     pub const EXTENDED_CLIPBOARD: i32 = -307;
     pub const EXTENDED_DESKTOP_SIZE: i32 = -308;
+    pub const FENCE: i32 = -312;
     pub const CONTINUOUS_UPDATES: i32 = -313;
     pub const CURSOR_WITH_ALPHA: i32 = -314;
 }
@@ -348,6 +349,7 @@ impl DecoderState {
             }
             enc::QEMU_EXTENDED_KEY_EVENT
             | enc::EXTENDED_CLIPBOARD
+            | enc::FENCE
             | enc::CONTINUOUS_UPDATES => Ok(RectOutcome::Continue),
             other => Err(RfbError::UnsupportedEncoding(other)),
         }

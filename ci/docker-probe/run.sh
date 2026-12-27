@@ -52,7 +52,11 @@ KNOWN_HOSTS="${WORK_DIR}/known_hosts"
 mkdir -p "${KEYS_DIR}" "${OUT_DIR}"
 chmod 700 "${WORK_DIR}" "${KEYS_DIR}"
 
+AGENT_PID=""
 cleanup() {
+  if [[ -n "${AGENT_PID}" ]]; then
+    kill "${AGENT_PID}" >/dev/null 2>&1 || true
+  fi
   if [[ "${KEEP_CONTAINERS}" -eq 0 ]]; then
     docker compose -f "${COMPOSE_DIR}/docker-compose.yml" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
@@ -71,10 +75,27 @@ export BLICK_MAC_RELAY_HOST="${MAC_RELAY_HOST}"
 export BLICK_MAC_RELAY_PORT="${MAC_RELAY_PORT}"
 
 ssh-keygen -q -t ed25519 -N "" -C "blick-probe-client" -f "${KEYS_DIR}/client_ed25519"
+# Separate passphrase-protected key loaded ONLY into an ephemeral ssh-agent to verify agent auth.
+AGENT_KEY_PASS="$(openssl rand -hex 8)"
+ssh-keygen -q -t ed25519 -N "${AGENT_KEY_PASS}" -C "blick-probe-agent" -f "${KEYS_DIR}/agent_ed25519"
 ssh-keygen -q -t ed25519 -N "" -C "blick-ssh-bastion" -f "${KEYS_DIR}/ssh-bastion_host_ed25519_key"
 ssh-keygen -q -t ed25519 -N "" -C "blick-ssh-mitm" -f "${KEYS_DIR}/ssh-mitm_host_ed25519_key"
+ssh-keygen -q -t ed25519 -N "" -C "blick-netem-vnc" -f "${KEYS_DIR}/netem-vnc_host_ed25519_key"
 # Generate a distinct decoy key to pre-seed known_hosts for port 12222 (MITM mismatch check).
 ssh-keygen -q -t ed25519 -N "" -C "blick-ssh-mitm-decoy" -f "${KEYS_DIR}/ssh-mitm-decoy_ed25519_key"
+
+AGENT_SOCK="${WORK_DIR}/agent.sock"
+eval "$(ssh-agent -s -a "${AGENT_SOCK}")" >/dev/null
+AGENT_PID="${SSH_AGENT_PID:-}"
+ASKPASS_SCRIPT="${WORK_DIR}/askpass.sh"
+cat > "${ASKPASS_SCRIPT}" <<EOF
+#!/bin/sh
+printf '%s\n' '${AGENT_KEY_PASS}'
+EOF
+chmod 700 "${ASKPASS_SCRIPT}"
+DISPLAY=none SSH_ASKPASS="${ASKPASS_SCRIPT}" SSH_ASKPASS_REQUIRE=force \
+  SSH_AUTH_SOCK="${AGENT_SOCK}" ssh-add "${KEYS_DIR}/agent_ed25519" </dev/null >/dev/null 2>&1
+rm -f "${ASKPASS_SCRIPT}" "${KEYS_DIR}/agent_ed25519"
 
 echo "==> Building & starting Blick Docker interop lab (TigerVNC, OpenSSH/SFTP, Isolated VNC, MITM, tc netem, WoL)"
 docker compose --progress=quiet -f "${COMPOSE_DIR}/docker-compose.yml" build vnc-direct
@@ -90,10 +111,12 @@ chmod 600 "${KNOWN_HOSTS}"
 export BLICK_DOCKER_USER="probe"
 export BLICK_DOCKER_KNOWN_HOSTS="${KNOWN_HOSTS}"
 export BLICK_DOCKER_CLIENT_KEY="${KEYS_DIR}/client_ed25519"
+export BLICK_DOCKER_AGENT_SOCK="${AGENT_SOCK}"
 export BLICK_DOCKER_VNC_DIRECT_PORT="15901"
 export BLICK_DOCKER_VNC_NETEM_PORT="15902"
 export BLICK_DOCKER_SSH_BASTION_PORT="12221"
 export BLICK_DOCKER_SSH_MITM_PORT="12222"
+export BLICK_DOCKER_SSH_NETEM_PORT="12223"
 export BLICK_DOCKER_WOL_PORT="19009"
 export BLICK_DOCKER_WOL_LOG="${OUT_DIR}/wol_received.txt"
 
