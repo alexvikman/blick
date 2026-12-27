@@ -166,7 +166,7 @@ impl CommandPalette {
     fn filtered(&self) -> Vec<PaletteEntry> {
         let q = self.query.text().trim().to_lowercase();
         if q.is_empty() {
-            return self.all_entries.iter().take(10).cloned().collect();
+            return self.all_entries.clone();
         }
         self.all_entries
             .iter()
@@ -175,7 +175,6 @@ impl CommandPalette {
                     || e.subtitle.to_lowercase().contains(&q)
                     || e.badge.to_lowercase().contains(&q)
             })
-            .take(10)
             .cloned()
             .collect()
     }
@@ -230,6 +229,7 @@ impl Render for CommandPalette {
             .inset_0()
             .bg(theme.overlay_backdrop)
             .flex()
+            .items_start()
             .justify_center()
             .pt(px(90.0))
             .track_focus(&self.focus_handle)
@@ -248,17 +248,35 @@ impl Render for CommandPalette {
                     .bg(theme.card_bg)
                     .border_1()
                     .border_color(theme.border)
+                    .shadow_lg()
+                    .occlude()
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
                     .gap(px(10.0))
                     .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(self.query.render(
-                        "Search Macs (LAN / VPN), Bonjour hosts, or commands…",
-                        true,
-                        theme,
-                    ))
                     .child(
+                        div().flex_shrink_0().child(self.query.render(
+                            "Search Macs, hosts, or commands…",
+                            true,
+                            theme,
+                        )),
+                    )
+                    .child(if items.is_empty() {
                         div()
+                            .id("palette-empty")
+                            .px(px(10.0))
+                            .py(px(16.0))
+                            .text_size(px(12.0))
+                            .text_color(theme.text_muted)
+                            .child("No matching Macs or commands.")
+                    } else {
+                        div()
+                            .id("palette-results")
+                            .flex_1()
+                            .min_h_0()
+                            .max_h(px(370.0))
+                            .overflow_y_scroll()
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
@@ -267,6 +285,7 @@ impl Render for CommandPalette {
                                 let action = item.action.clone();
                                 div()
                                     .id(("palette-row", idx))
+                                    .flex_shrink_0()
                                     .px(px(10.0))
                                     .py(px(8.0))
                                     .rounded(px(8.0))
@@ -278,6 +297,7 @@ impl Render for CommandPalette {
                                     .flex()
                                     .items_center()
                                     .justify_between()
+                                    .gap(px(12.0))
                                     .cursor_pointer()
                                     .hover(|s| s.bg(theme.card_hover_bg))
                                     .on_click(cx.listener(move |_, _, _, cx| {
@@ -285,6 +305,9 @@ impl Render for CommandPalette {
                                     }))
                                     .child(
                                         div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
                                             .flex()
                                             .flex_col()
                                             .gap(px(1.0))
@@ -292,17 +315,20 @@ impl Render for CommandPalette {
                                                 div()
                                                     .text_size(px(13.0))
                                                     .text_color(theme.text_primary)
+                                                    .truncate()
                                                     .child(SharedString::from(item.title)),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.0))
                                                     .text_color(theme.text_muted)
+                                                    .truncate()
                                                     .child(SharedString::from(item.subtitle)),
                                             ),
                                     )
                                     .child(
                                         div()
+                                            .flex_shrink_0()
                                             .px(px(7.0))
                                             .py(px(2.0))
                                             .rounded(px(5.0))
@@ -315,8 +341,8 @@ impl Render for CommandPalette {
                                             })
                                             .child(item.badge),
                                     )
-                            })),
-                    ),
+                            }))
+                    }),
             )
     }
 }

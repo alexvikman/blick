@@ -435,6 +435,7 @@ impl TextField {
         div()
             .w_full()
             .h(px(34.0))
+            .flex_shrink_0()
             .px(px(10.0))
             .rounded(px(7.0))
             .bg(theme.input_bg)
@@ -462,7 +463,7 @@ impl TextField {
                     move |bounds, window, _cx| {
                         let mut st = inner_prepaint.borrow_mut();
                         let is_empty = st.value.is_empty();
-                        let show_placeholder = is_empty && !focused;
+                        let show_placeholder = is_empty;
                         let display = if show_placeholder {
                             placeholder.to_string()
                         } else {

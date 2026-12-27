@@ -10,8 +10,8 @@ use blick_net::{
 };
 use blick_rfb::{ConnectionConfig, QualityProfile};
 use blick_vault::{
-    DisplayMode, HostIcon, LocalAppConfig, MacHost, QualityPreset, VaultSnapshot, VaultStore,
-    keychain, start_vault_watcher,
+    DisplayMode, HostIcon, LocalAppConfig, MacHost, QualityPreset, RecentHost, VaultSnapshot,
+    VaultStore, keychain, start_vault_watcher,
 };
 use gpui::{App, Context, Entity, FocusHandle, Focusable, Subscription, Task, Window, prelude::*};
 use tracing::warn;
@@ -73,6 +73,13 @@ enum ActiveModal {
     },
 }
 
+/// Selected Mac in the Home (`Macs`) master–detail split view.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HomeSelection {
+    Saved(Uuid),
+    Nearby(String),
+}
+
 /// Top-level window view for both the main tabbed workspace and standalone popped-out Mac windows.
 pub struct Workspace {
     focus_handle: FocusHandle,
@@ -83,8 +90,8 @@ pub struct Workspace {
     /// Inline filter / quick-connect field on the Home (`Macs`) directory.
     home_query: TextField,
     home_query_focused: bool,
-    /// Currently open `⋯` overflow menu for a saved Mac row on the Home directory.
-    open_row_menu: Option<Uuid>,
+    /// Currently selected Mac in the Home master–detail inspector.
+    selected_home_item: Option<HomeSelection>,
 
     // Encrypted Vault + live folder watcher
     vault: VaultStore,
@@ -140,7 +147,10 @@ impl Workspace {
             sidebar_open,
             home_query: TextField::new(false),
             home_query_focused: false,
-            open_row_menu: None,
+            selected_home_item: vault_snapshot
+                .hosts
+                .first()
+                .map(|h| HomeSelection::Saved(h.id)),
             vault,
             vault_snapshot,
             _vault_watcher: None,
@@ -214,7 +224,7 @@ impl Workspace {
             sidebar_open: false,
             home_query: TextField::new(false),
             home_query_focused: false,
-            open_row_menu: None,
+            selected_home_item: None,
             vault,
             vault_snapshot: VaultSnapshot::default(),
             _vault_watcher: None,
@@ -857,6 +867,7 @@ impl Workspace {
                         this.toast = Some(format!("Failed to save host: {err}"));
                     } else {
                         this.vault_snapshot = this.vault.snapshot();
+                        this.selected_home_item = Some(HomeSelection::Saved(h.id));
                         this.sync_tab_labels_from_vault(cx);
                         this.toast = Some(format!("Saved {name} to encrypted vault."));
                     }
@@ -867,6 +878,13 @@ impl Workspace {
                 HostEditorEvent::Delete(id) => {
                     let _ = this.vault.delete_host(*id);
                     this.vault_snapshot = this.vault.snapshot();
+                    if this.selected_home_item == Some(HomeSelection::Saved(*id)) {
+                        this.selected_home_item = this
+                            .vault_snapshot
+                            .hosts
+                            .first()
+                            .map(|h| HomeSelection::Saved(h.id));
+                    }
                     this.modal = None;
                     this.toast = Some("Removed Mac from vault.".to_string());
                     this.focus_active_view(window, cx);
@@ -893,11 +911,25 @@ impl Workspace {
             cx.notify();
             return;
         }
+        let unsaved_recents = self.unsaved_recent_hosts();
+        let unsaved_discovered: Vec<DiscoveredMac> = self
+            .discovered_macs
+            .iter()
+            .filter(|mac| {
+                self.find_saved_host_for_address(&mac.hostname).is_none()
+                    && !mac
+                        .addresses
+                        .iter()
+                        .any(|ip| self.find_saved_host_for_address(&ip.to_string()).is_some())
+                    && self.find_saved_host_for_address(&mac.name).is_none()
+            })
+            .cloned()
+            .collect();
         let modal = cx.new(|cx| {
             CommandPalette::new(
                 &self.vault_snapshot.hosts,
-                &self.discovered_macs,
-                &self.config.recent_hosts,
+                &unsaved_discovered,
+                &unsaved_recents,
                 self.vault.is_unlocked(),
                 self.theme.clone(),
                 window,
@@ -988,9 +1020,6 @@ impl Workspace {
             self.config.default_hdr,
             self.config.video_codec,
         );
-        self.config
-            .record_recent(&conn.host, conn.port, conn.username.as_deref());
-        let _ = self.config.save();
         self.open_session_tab(
             conn,
             ssh,
@@ -1053,20 +1082,24 @@ impl Workspace {
                         crate::media_worker::host_supports_hevc_decode(),
                     );
                     this.modal = None;
-                    this.config.record_recent(
-                        &config.host,
-                        config.port,
-                        config.username.as_deref(),
-                    );
-                    let _ = this.config.save();
+                    let matched_saved = this
+                        .find_saved_host_for_address(&config.host)
+                        .map(|h| (h.id, h.name.clone(), h.resolved_icon()));
+                    if matched_saved.is_none() {
+                        this.config.record_recent(
+                            &config.host,
+                            config.port,
+                            config.username.as_deref(),
+                        );
+                        let _ = this.config.save();
+                    }
 
                     if *open_in_new_window {
                         crate::open_session_window(cx, config.clone(), None);
                     } else {
                         let inferred = HostIcon::infer_from_name(&config.host, &config.host);
-                        let (saved_host, icon) = match this.find_saved_host_for_address(&config.host)
-                        {
-                            Some(h) => (Some((h.id, h.name.clone())), h.resolved_icon()),
+                        let (saved_host, icon) = match matched_saved {
+                            Some((id, name, icon)) => (Some((id, name)), icon),
                             None => (None, inferred),
                         };
                         this.open_session_tab(
@@ -1094,6 +1127,49 @@ impl Workspace {
         cx.notify();
     }
 
+    fn active_tab_for_saved_host(&self, host_id: Uuid) -> Option<usize> {
+        self.tabs
+            .iter()
+            .position(|t| t.saved_host_id == Some(host_id))
+    }
+
+    fn update_saved_host_pref(
+        &mut self,
+        host_id: Uuid,
+        mutate: impl FnOnce(&mut MacHost),
+        cx: &mut Context<Self>,
+    ) {
+        if !self.vault.is_unlocked() {
+            return;
+        }
+        let Some(mut host) = self
+            .vault_snapshot
+            .hosts
+            .iter()
+            .find(|h| h.id == host_id)
+            .cloned()
+        else {
+            return;
+        };
+        mutate(&mut host);
+        if let Err(err) = self.vault.save_host(&mut host) {
+            self.toast = Some(format!("Failed to update host: {err}"));
+        } else {
+            self.vault_snapshot = self.vault.snapshot();
+            self.sync_tab_labels_from_vault(cx);
+        }
+        cx.notify();
+    }
+
+    fn unsaved_recent_hosts(&self) -> Vec<RecentHost> {
+        self.config
+            .recent_hosts
+            .iter()
+            .filter(|r| self.find_saved_host_for_address(&r.host).is_none())
+            .cloned()
+            .collect()
+    }
+
     fn find_saved_host_for_address(&self, addr: &str) -> Option<&MacHost> {
         let norm = addr.trim().trim_end_matches('.').to_ascii_lowercase();
         if norm.is_empty() {
@@ -1104,15 +1180,24 @@ impl Workspace {
             let h_vpn = h
                 .vpn_hostname
                 .as_deref()
-                .map(|v| v.trim().trim_end_matches('.').to_ascii_lowercase());
+                .map(|v| v.trim().trim_end_matches('.').to_ascii_lowercase())
+                .filter(|v| !v.is_empty());
             let h_short = h_lan.strip_suffix(".local").unwrap_or(&h_lan);
             h_lan == norm
                 || h_short == norm
                 || h_vpn.as_deref() == Some(norm.as_str())
                 || self.discovered_macs.iter().any(|mac| {
                     let mac_host = mac.hostname.trim().trim_end_matches('.').to_ascii_lowercase();
-                    (mac_host == h_lan || mac.name.eq_ignore_ascii_case(&h.name))
-                        && (mac.addresses.iter().any(|ip| ip.to_string() == norm)
+                    let mac_matches_saved = mac_host == h_lan
+                        || h_vpn.as_deref() == Some(mac_host.as_str())
+                        || mac.addresses.iter().any(|ip| {
+                            let ip_s = ip.to_string();
+                            h_lan == ip_s || h_vpn.as_deref() == Some(ip_s.as_str())
+                        })
+                        || mac.name.eq_ignore_ascii_case(&h.name);
+                    mac_matches_saved
+                        && (mac_host == norm
+                            || mac.addresses.iter().any(|ip| ip.to_string() == norm)
                             || mac.name.eq_ignore_ascii_case(&norm))
                 })
         })
@@ -1301,7 +1386,6 @@ impl Workspace {
             _sub: sub,
         });
         self.active_tab = ActiveTab::Session(id);
-        self.open_row_menu = None;
         self.home_query_focused = false;
         cx.notify();
     }
@@ -1370,7 +1454,6 @@ impl Workspace {
 
     fn switch_to_tab(&mut self, target: ActiveTab, window: &mut Window, cx: &mut Context<Self>) {
         self.active_tab = target;
-        self.open_row_menu = None;
         self.home_query_focused = false;
         self.focus_active_view(window, cx);
         cx.notify();

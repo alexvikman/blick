@@ -629,6 +629,30 @@ impl ScreenView {
         cx.notify();
     }
 
+    /// Whether this session is currently configured for a Window-Matched Virtual Display.
+    pub fn is_virtual_display(&self) -> bool {
+        self.config.virtual_display
+    }
+
+    /// Whether this session is currently in View Only (observe) mode.
+    pub fn is_observe_only(&self) -> bool {
+        self.config.observe_only
+    }
+
+    /// Switch live between Window-Matched Virtual Display and Mac's physical screen.
+    pub fn set_virtual_display(&mut self, virtual_display: bool, cx: &mut Context<Self>) {
+        if self.config.virtual_display != virtual_display {
+            self.toggle_virtual_display(cx);
+        }
+    }
+
+    /// Enable or disable View Only (observe) mode on this live session.
+    pub fn set_observe_only(&mut self, observe_only: bool, cx: &mut Context<Self>) {
+        if self.config.observe_only != observe_only {
+            self.toggle_observe_only(cx);
+        }
+    }
+
     /// Toggle between native Window-Matched Virtual Display (`0x1d` + High Performance 60 fps)
     /// and Physical Display mode.
     pub fn toggle_virtual_display(&mut self, cx: &mut Context<Self>) {
@@ -3310,10 +3334,18 @@ impl Render for ScreenView {
                                                 } else {
                                                     div()
                                                         .id(("ft-toast-dismiss", tid))
-                                                        .px(px(5.0))
-                                                        .text_size(px(12.0))
+                                                        .w(px(18.0))
+                                                        .h(px(18.0))
+                                                        .rounded_full()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
                                                         .text_color(theme.text_muted)
                                                         .cursor_pointer()
+                                                        .hover(|s| {
+                                                            s.bg(theme.card_hover_bg)
+                                                                .text_color(theme.text_primary)
+                                                        })
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
                                                                 if let Some(r) = this
@@ -3326,7 +3358,12 @@ impl Render for ScreenView {
                                                                 }
                                                             },
                                                         ))
-                                                        .child("×")
+                                                        .child(
+                                                            gpui::svg()
+                                                                .path(crate::icons::ICON_CLOSE)
+                                                                .size(px(10.0))
+                                                                .flex_shrink_0(),
+                                                        )
                                                 }),
                                         )
                                         .child(
