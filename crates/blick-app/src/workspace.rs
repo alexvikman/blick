@@ -22,7 +22,7 @@ use crate::file_transfer::{FileTransferEvent, FileTransferModal};
 use crate::host_editor::{HostEditorEvent, HostEditorModal};
 use crate::observe_grid::{ObserveGridEvent, ObserveGridView};
 use crate::quick_connect::{QuickConnectEvent, QuickConnectModal};
-use crate::screen_view::{ScreenView, ScreenViewEvent};
+use crate::screen_view::{ScreenView, ScreenViewEvent, compute_stage_viewport_points};
 use crate::settings_view::{SettingsEvent, SettingsView};
 use crate::text_input::TextField;
 use crate::theme::Theme;
@@ -1256,28 +1256,26 @@ impl Workspace {
         let standalone = self.is_standalone_window;
         let theme = self.theme.clone();
 
-        // Pre-compute the exact stage canvas dimensions (subtracting the left rail and titlebar)
-        // so macOS creates the virtual display at the final size on first connect without an
-        // immediate second resize.
+        // Pre-compute the exact stage canvas dimensions (subtracting the left rail, titlebar,
+        // inset stage borders, and non-macOS manual window border) so macOS creates the virtual
+        // display at the final size on first connect without clipping the bottom row in Native
+        // scaling or triggering an immediate second resize.
         let mut conn = conn;
         if conn.initial_viewport.is_none() {
             let vp = window.viewport_size();
-            let titlebar_h = if window.is_fullscreen() {
-                0.0
-            } else {
-                theme.titlebar_height
-            };
-            let rail_w = if !standalone && self.sidebar_open && !window.is_fullscreen() {
-                theme.rail_width
-            } else {
-                0.0
-            };
-            let w_pts = (f32::from(vp.width) - rail_w)
-                .round()
-                .clamp(800.0, 3840.0) as u16;
-            let h_pts = (f32::from(vp.height) - titlebar_h)
-                .round()
-                .clamp(600.0, 2160.0) as u16;
+            let show_titlebar = !window.is_fullscreen();
+            let show_rail = !standalone && self.sidebar_open && show_titlebar;
+            let has_manual_border =
+                !cfg!(target_os = "macos") && !window.is_fullscreen() && !window.is_maximized();
+            let (w_pts, h_pts) = compute_stage_viewport_points(
+                f32::from(vp.width),
+                f32::from(vp.height),
+                theme.titlebar_height,
+                theme.rail_width,
+                show_titlebar,
+                show_rail,
+                has_manual_border,
+            );
             conn.initial_viewport = Some((w_pts, h_pts, window.scale_factor()));
         }
 

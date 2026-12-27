@@ -10,7 +10,7 @@ use blick_net::{SshConnectConfig, SshTunnel, net_runtime};
 use blick_rfb::{
     ClipboardImageFormat, ConnectionConfig, FileTransferDirection, MediaCodec, ModifierState,
     QualityProfile, RemoteScreen, RfbEvent, RfbSession, SessionStats,
-    apple_proto::{gesture_phase, scroll_phase},
+    apple_proto::{compute_virtual_display_mode, gesture_phase, scroll_phase},
     gpui_key_to_keysym_for_mode, gpui_key_to_mac_keycode,
 };
 use blick_vault::{ScalingMode, WindowsModifierMap};
@@ -237,6 +237,70 @@ impl PointerCoalescer {
         self.last_sent = Some((rx, ry, buttons));
         Some((rx, ry, buttons))
     }
+
+    /// Immediately send an edge-snap coordinate (e.g. a fast downward sweep exiting the bottom
+    /// edge toward macOS's auto-hiding Dock), clearing any throttled intermediate position.
+    fn on_edge_snap(
+        &mut self,
+        now: Instant,
+        rx: u16,
+        ry: u16,
+        buttons: u8,
+    ) -> Option<(u16, u16, u8)> {
+        self.on_button(now, rx, ry, buttons)
+    }
+}
+
+/// Compute exact stage canvas dimensions in logical points from the window's viewport size,
+/// accounting for the unified titlebar, left rail, inset stage 1-px borders, and the manual
+/// 1-px outer window frame on non-macOS windowed frames.
+///
+/// Uses `floor()` so the requested virtual display never exceeds the actual canvas bounds in
+/// `ScalingMode::Native` (which would otherwise clip the bottom Dock-trigger pixel row).
+pub(crate) fn compute_stage_viewport_points(
+    viewport_width: f32,
+    viewport_height: f32,
+    titlebar_height: f32,
+    rail_width: f32,
+    show_titlebar: bool,
+    show_rail: bool,
+    has_manual_window_border: bool,
+) -> (u16, u16) {
+    let outer_border = if has_manual_window_border { 2.0 } else { 0.0 };
+    let used_w = outer_border + if show_rail { rail_width + 1.0 } else { 0.0 };
+    let used_h = outer_border + if show_titlebar { titlebar_height + 1.0 } else { 0.0 };
+    let w_pts = (viewport_width - used_w).floor().clamp(800.0, 3840.0) as u16;
+    let h_pts = (viewport_height - used_h).floor().clamp(600.0, 2160.0) as u16;
+    (w_pts, h_pts)
+}
+
+/// Decide whether a virtual-display resize (`0x1d`) should be sent for `(target_w, target_h)`.
+///
+/// Applies an 8-point hysteresis for normal drift, but always shrinks when the previously
+/// requested virtual display mode would overflow the available canvas (preventing `Native`
+/// scaling from clipping off the bottom edge where macOS's auto-hiding Dock lives).
+fn should_request_virtual_display_resize(
+    last_requested: Option<(u16, u16, u8)>,
+    target_w: u16,
+    target_h: u16,
+    scale_factor: f32,
+) -> bool {
+    let density_key: u8 = if scale_factor >= 1.5 { 2 } else { 1 };
+    let Some((pw, ph, pd)) = last_requested else {
+        return true;
+    };
+    if pd != density_key {
+        return true;
+    }
+    let next_mode = compute_virtual_display_mode(target_w, target_h, scale_factor);
+    let prev_mode = compute_virtual_display_mode(pw, ph, scale_factor);
+    if next_mode.pixels == prev_mode.pixels && next_mode.scaled == prev_mode.scaled {
+        return false;
+    }
+    if (target_w as i32 - pw as i32).abs() >= 8 || (target_h as i32 - ph as i32).abs() >= 8 {
+        return true;
+    }
+    prev_mode.scaled.0 > target_w || prev_mode.scaled.1 > target_h
 }
 
 /// Active remote Mac screen session view.
@@ -386,15 +450,18 @@ impl ScreenView {
         let mut config = config;
         if config.initial_viewport.is_none() {
             let vp = window.viewport_size();
-            let titlebar_h = if window.is_fullscreen() {
-                0.0
-            } else {
-                theme.titlebar_height
-            };
-            let w_pts = f32::from(vp.width).round().clamp(800.0, 3840.0) as u16;
-            let h_pts = (f32::from(vp.height) - titlebar_h)
-                .round()
-                .clamp(600.0, 2160.0) as u16;
+            let show_titlebar = !window.is_fullscreen();
+            let has_manual_border =
+                !cfg!(target_os = "macos") && !window.is_fullscreen() && !window.is_maximized();
+            let (w_pts, h_pts) = compute_stage_viewport_points(
+                f32::from(vp.width),
+                f32::from(vp.height),
+                theme.titlebar_height,
+                theme.rail_width,
+                show_titlebar,
+                false,
+                has_manual_border,
+            );
             config.initial_viewport = Some((w_pts, h_pts, window.scale_factor()));
         }
         let initial_viewport_key = config.initial_viewport.map(|(w, h, s)| {
@@ -1356,11 +1423,12 @@ impl ScreenView {
         let density_key: u8 = if scale_factor >= 1.5 { 2 } else { 1 };
         let clamped_w = width_pts.clamp(800, 3840);
         let clamped_h = height_pts.clamp(600, 2160);
-        if let Some((pw, ph, pd)) = self.last_requested_viewport
-            && pd == density_key
-            && (clamped_w as i32 - pw as i32).abs() < 8
-            && (clamped_h as i32 - ph as i32).abs() < 8
-        {
+        if !should_request_virtual_display_resize(
+            self.last_requested_viewport,
+            clamped_w,
+            clamped_h,
+            scale_factor,
+        ) {
             return;
         }
         self.last_requested_viewport = Some((clamped_w, clamped_h, density_key));
@@ -2311,6 +2379,7 @@ impl ScreenView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let prev_hover_pos = self.hover_pos;
         self.hover_pos = Some(event.position);
         if window.is_fullscreen() {
             let y = f32::from(event.position.y);
@@ -2356,14 +2425,37 @@ impl ScreenView {
         }
 
         let allow_outside = self.mouse_buttons != 0;
-        let Some((rx, ry)) = self.map_window_point_to_remote_opt(event.position, allow_outside)
-        else {
-            // Pointer moved outside the remote Mac canvas (e.g. into black letterbox/pillarbox
-            // or toward the window titlebar/Close button): drop any pending move so macOS does
-            // not slam into a screen corner.
-            self.pointer_coalescer.cancel_pending();
-            self._pointer_flush_task = None;
-            return;
+        let (rx, ry) = match self.map_window_point_to_remote_opt(event.position, allow_outside) {
+            Some(coords) => coords,
+            None => match map_bottom_edge_dock_sweep(
+                event.position,
+                prev_hover_pos,
+                self.viewport_bounds,
+                self.active_source_rect(),
+                self.fb_width,
+                self.fb_height,
+            ) {
+                Some(BottomEdgeSweep::SnapNow(sx, sy)) => {
+                    self._pointer_flush_task = None;
+                    if let Some((fx, fy, buttons)) =
+                        self.pointer_coalescer
+                            .on_edge_snap(now, sx, sy, self.mouse_buttons)
+                        && let Some(ref session) = self.session
+                    {
+                        session.send_pointer(fx, fy, buttons);
+                    }
+                    return;
+                }
+                Some(BottomEdgeSweep::SlideCoalesced(sx, sy)) => (sx, sy),
+                None => {
+                    // Pointer moved outside the remote Mac canvas (e.g. into black letterbox/pillarbox,
+                    // toward the window titlebar/Close button, or into a bottom Hot Corner zone):
+                    // drop any pending move so macOS does not slam into a screen corner.
+                    self.pointer_coalescer.cancel_pending();
+                    self._pointer_flush_task = None;
+                    return;
+                }
+            },
         };
 
         match self.pointer_coalescer.on_move(now, rx, ry, self.mouse_buttons) {
@@ -3639,8 +3731,8 @@ impl Element for ScreenCanvasElement {
                 && avail_h >= 200.0
             {
                 view.schedule_virtual_display_resize(
-                    avail_w.round() as u16,
-                    avail_h.round() as u16,
+                    avail_w.floor() as u16,
+                    avail_h.floor() as u16,
                     window.scale_factor(),
                     cx,
                 );
@@ -4024,6 +4116,68 @@ fn map_viewport_point_to_remote(
     Some((rx, ry))
 }
 
+/// Outcome of checking whether a hover move past the bottom edge of the viewport is a Dock sweep.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BottomEdgeSweep {
+    /// Cursor just transitioned from inside the viewport across the bottom edge between the corners:
+    /// flush the clamped bottom-row coordinate immediately so fast downward flicks open the Dock.
+    SnapNow(u16, u16),
+    /// Cursor is resting or sliding along the narrow bottom border strip just below the viewport
+    /// (e.g. Windows 1-px window border): coalesce normally at the bottom pixel row.
+    SlideCoalesced(u16, u16),
+}
+
+/// Detect a downward hover sweep exiting the bottom edge of `viewport` between the bottom corners
+/// (reaching for macOS's auto-hiding Dock) while still protecting bottom-left and bottom-right
+/// Hot Corners (`48 px` inset on each side).
+fn map_bottom_edge_dock_sweep(
+    pos: Point<Pixels>,
+    prev_pos: Option<Point<Pixels>>,
+    viewport: Bounds<Pixels>,
+    source_rect: (f32, f32, f32, f32),
+    fb_width: u32,
+    fb_height: u32,
+) -> Option<BottomEdgeSweep> {
+    if fb_width == 0 || fb_height == 0 {
+        return None;
+    }
+    let vw = f32::from(viewport.size.width);
+    let vh = f32::from(viewport.size.height);
+    if vw <= 1.0 || vh <= 1.0 {
+        return None;
+    }
+    let left = f32::from(viewport.origin.x);
+    let right = left + vw;
+    let bottom = f32::from(viewport.origin.y) + vh;
+    let px_x = f32::from(pos.x);
+    let px_y = f32::from(pos.y);
+
+    if px_y < bottom {
+        return None;
+    }
+    let corner_guard = 48.0_f32.min(vw * 0.15);
+    if px_x < left + corner_guard || px_x > right - corner_guard {
+        return None;
+    }
+
+    let rel_x = ((px_x - left) / vw).clamp(0.0, 1.0);
+    let (sx, sy, sw, sh) = source_rect;
+    let rx = (sx + rel_x * (sw - 1.0).max(0.0))
+        .clamp(0.0, fb_width.saturating_sub(1) as f32)
+        .round() as u16;
+    let ry = (sy + (sh - 1.0).max(0.0))
+        .clamp(0.0, fb_height.saturating_sub(1) as f32)
+        .round() as u16;
+
+    if prev_pos.is_some_and(|p| viewport.contains(&p)) {
+        Some(BottomEdgeSweep::SnapNow(rx, ry))
+    } else if (px_y - bottom) <= 8.0 {
+        Some(BottomEdgeSweep::SlideCoalesced(rx, ry))
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4124,5 +4278,140 @@ mod tests {
             Some((1012, 502, 1))
         );
         assert_eq!(pc.on_flush(t0 + Duration::from_millis(20), 1), None);
+    }
+
+    #[test]
+    fn stage_viewport_points_subtracts_chrome_and_manual_borders_exactly() {
+        // Windows windowed frame with sidebar open (rail=76, titlebar=40, stage borders=1+1,
+        // manual outer border=2+2): 1251 - 43 = 1208, matching live Windows canvas bounds.
+        assert_eq!(
+            compute_stage_viewport_points(2011.0, 1251.0, 40.0, 76.0, true, true, true),
+            (1932, 1208)
+        );
+        // Fractional viewport height floors instead of rounding up so Native never clips 1 px.
+        assert_eq!(
+            compute_stage_viewport_points(2011.8, 1251.9, 40.0, 76.0, true, true, true),
+            (1932, 1208)
+        );
+        // macOS / maximized Windows has no manual outer border (only titlebar+1 and rail+1).
+        assert_eq!(
+            compute_stage_viewport_points(2000.0, 1200.0, 40.0, 76.0, true, true, false),
+            (1923, 1159)
+        );
+        // Fullscreen hides titlebar, rail, and manual border completely.
+        assert_eq!(
+            compute_stage_viewport_points(2560.0, 1440.0, 40.0, 76.0, false, false, false),
+            (2560, 1440)
+        );
+    }
+
+    #[test]
+    fn virtual_display_resize_shrinks_small_overflow_without_looping() {
+        // 3 px overflow (1974x1210 requested vs 1971x1207 actual canvas): MUST trigger a shrink
+        // even though |diff| < 8 so the bottom Dock-trigger pixel row is never clipped in Native.
+        assert!(should_request_virtual_display_resize(
+            Some((1974, 1210, 1)),
+            1971,
+            1207,
+            1.0
+        ));
+        // Once updated to (1971, 1207), re-checking the same or even-equivalent (1970, 1206)
+        // bounds is a no-op (zero resize loop).
+        assert!(!should_request_virtual_display_resize(
+            Some((1971, 1207, 1)),
+            1971,
+            1207,
+            1.0
+        ));
+        assert!(!should_request_virtual_display_resize(
+            Some((1971, 1207, 1)),
+            1970,
+            1206,
+            1.0
+        ));
+        // Small non-overflowing growth (e.g. +4 px) still respects the 8-point hysteresis.
+        assert!(!should_request_virtual_display_resize(
+            Some((1932, 1208, 1)),
+            1936,
+            1210,
+            1.0
+        ));
+        // Large growth (>= 8 px) resizes normally.
+        assert!(should_request_virtual_display_resize(
+            Some((1932, 1208, 1)),
+            1940,
+            1208,
+            1.0
+        ));
+    }
+
+    #[test]
+    fn bottom_edge_dock_sweep_snaps_between_corners_and_protects_hot_corners() {
+        let vp = Bounds::new(point(px(77.0), px(41.0)), size(px(1932.0), px(1208.0)));
+        let src = (0.0, 0.0, 1932.0, 1208.0);
+        let inside = Some(point(px(1000.0), px(1235.0)));
+
+        // Fast downward sweep from inside viewport past bottom edge -> SnapNow at y = 1207.
+        assert_eq!(
+            map_bottom_edge_dock_sweep(
+                point(px(1000.0), px(1265.0)),
+                inside,
+                vp,
+                src,
+                1932,
+                1208
+            ),
+            Some(BottomEdgeSweep::SnapNow(923, 1207))
+        );
+
+        // Resting/sliding on the 1 px Windows frame border just below viewport -> SlideCoalesced.
+        let on_border = Some(point(px(1000.0), px(1250.0)));
+        assert_eq!(
+            map_bottom_edge_dock_sweep(
+                point(px(1100.0), px(1250.0)),
+                on_border,
+                vp,
+                src,
+                1932,
+                1208
+            ),
+            Some(BottomEdgeSweep::SlideCoalesced(1022, 1207))
+        );
+
+        // Moving deep below the viewport after already exiting -> ignored.
+        assert_eq!(
+            map_bottom_edge_dock_sweep(
+                point(px(1100.0), px(1280.0)),
+                on_border,
+                vp,
+                src,
+                1932,
+                1208
+            ),
+            None
+        );
+
+        // Bottom-left and bottom-right corner zones stay protected against Hot Corners.
+        assert_eq!(
+            map_bottom_edge_dock_sweep(point(px(90.0), px(1255.0)), inside, vp, src, 1932, 1208),
+            None
+        );
+        assert_eq!(
+            map_bottom_edge_dock_sweep(
+                point(px(1995.0), px(1255.0)),
+                inside,
+                vp,
+                src,
+                1932,
+                1208
+            ),
+            None
+        );
+
+        // Top exit (titlebar / Close button) -> ignored.
+        assert_eq!(
+            map_bottom_edge_dock_sweep(point(px(1000.0), px(10.0)), inside, vp, src, 1932, 1208),
+            None
+        );
     }
 }
