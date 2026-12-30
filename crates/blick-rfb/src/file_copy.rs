@@ -6,10 +6,104 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use flate2::{Decompress, FlushDecompress};
 
 use crate::RfbError;
+
+/// Seconds between the classic Mac / Carbon `UTCDateTime` epoch (`1904-01-01 00:00:00 UTC`)
+/// and the Unix epoch (`1970-01-01 00:00:00 UTC`): `66 * 365 + 17 = 24,107` days.
+pub const UNIX_TO_MAC_EPOCH_SECS: u64 = 2_082_844_800;
+
+/// File timestamps carried in Apple File Copy `NewItem` (`cmd = 0x65`) messages.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FileTimestamps {
+    pub created: Option<SystemTime>,
+    pub modified: Option<SystemTime>,
+    pub accessed: Option<SystemTime>,
+}
+
+impl FileTimestamps {
+    /// Extract local filesystem timestamps from `fs::Metadata`.
+    pub fn from_metadata(meta: &fs::Metadata) -> Self {
+        Self {
+            created: meta.created().ok(),
+            modified: meta.modified().ok(),
+            accessed: meta.accessed().ok(),
+        }
+    }
+
+    /// Current wall-clock timestamp for all fields.
+    pub fn now() -> Self {
+        let now = SystemTime::now();
+        Self {
+            created: Some(now),
+            modified: Some(now),
+            accessed: Some(now),
+        }
+    }
+}
+
+/// Encode a `SystemTime` into Apple Carbon's 8-byte big-endian `UTCDateTime` wire format:
+/// `[highSeconds: u16 BE][lowSeconds: u32 BE][fraction: u16 BE]` with epoch `1904-01-01 00:00:00 UTC`.
+pub fn encode_mac_utc_datetime(time: SystemTime) -> [u8; 8] {
+    let (total_secs, subsec_nanos) = match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => (
+            UNIX_TO_MAC_EPOCH_SECS.saturating_add(d.as_secs()),
+            d.subsec_nanos(),
+        ),
+        Err(e) => {
+            let before = e.duration();
+            let before_secs = before.as_secs();
+            let before_nanos = before.subsec_nanos();
+            if before_nanos == 0 {
+                (UNIX_TO_MAC_EPOCH_SECS.saturating_sub(before_secs), 0)
+            } else if before_secs < UNIX_TO_MAC_EPOCH_SECS {
+                (
+                    UNIX_TO_MAC_EPOCH_SECS - before_secs - 1,
+                    1_000_000_000 - before_nanos,
+                )
+            } else {
+                (0, 0)
+            }
+        }
+    };
+    let high = ((total_secs >> 32) & 0xffff) as u16;
+    let low = (total_secs & 0xffff_ffff) as u32;
+    let frac = ((u64::from(subsec_nanos) << 16) / 1_000_000_000) as u16;
+    let mut out = [0u8; 8];
+    out[0..2].copy_from_slice(&high.to_be_bytes());
+    out[2..6].copy_from_slice(&low.to_be_bytes());
+    out[6..8].copy_from_slice(&frac.to_be_bytes());
+    out
+}
+
+/// Decode an 8-byte big-endian Apple Carbon `UTCDateTime` (`1904-01-01 00:00:00 UTC` epoch)
+/// into a `SystemTime`. Returns `None` for all-zero (unset) timestamps.
+pub fn decode_mac_utc_datetime(bytes: &[u8]) -> Option<SystemTime> {
+    if bytes.len() < 8 {
+        return None;
+    }
+    let high = u16::from_be_bytes([bytes[0], bytes[1]]);
+    let low = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+    let frac = u16::from_be_bytes([bytes[6], bytes[7]]);
+    let total_secs = (u64::from(high) << 32) | u64::from(low);
+    if total_secs == 0 && frac == 0 {
+        return None;
+    }
+    let nanos = ((u64::from(frac) * 1_000_000_000) >> 16) as u32;
+    if total_secs >= UNIX_TO_MAC_EPOCH_SECS {
+        UNIX_EPOCH.checked_add(Duration::new(total_secs - UNIX_TO_MAC_EPOCH_SECS, nanos))
+    } else {
+        let back_secs = UNIX_TO_MAC_EPOCH_SECS - total_secs;
+        if nanos == 0 {
+            UNIX_EPOCH.checked_sub(Duration::new(back_secs, 0))
+        } else {
+            UNIX_EPOCH.checked_sub(Duration::new(back_secs - 1, 1_000_000_000 - nanos))
+        }
+    }
+}
 
 /// Bidirectional RFB message type for Apple File Copy (`0x22`).
 pub const MSG_FILE_COPY: u8 = 0x22;
@@ -85,6 +179,8 @@ pub enum ServerFileCopyMsg {
         data_size: u64,
         rsrc_size: u64,
         posix_mode: u16,
+        created: Option<SystemTime>,
+        modified: Option<SystemTime>,
     },
     FileData {
         session_id: u32,
@@ -206,7 +302,8 @@ pub fn build_item_info(
     out
 }
 
-/// Build `NewItem` (`cmd = 0x65`) for a regular file (`item_type::FILE`) or folder (`item_type::FOLDER`).
+/// Build `NewItem` (`cmd = 0x65`) for a regular file (`item_type::FILE`) or folder (`item_type::FOLDER`),
+/// using current wall-clock timestamps.
 ///
 /// `name` must be a single path component (no `/` or NUL bytes).
 pub fn build_new_item(
@@ -216,6 +313,32 @@ pub fn build_new_item(
     name: &str,
     data_size: u64,
     posix_mode: u16,
+) -> Result<Vec<u8>, RfbError> {
+    build_new_item_with_timestamps(
+        session_id,
+        kind,
+        level,
+        name,
+        data_size,
+        posix_mode,
+        FileTimestamps::now(),
+    )
+}
+
+/// Build `NewItem` (`cmd = 0x65`) with explicit file metadata timestamps encoded in Apple's
+/// 8-byte big-endian `UTCDateTime` (`1904-01-01` epoch) layout expected by `SSFileCopyReceiver`.
+///
+/// `SSFileCopyReceiver` unconditionally applies all 5 `UTCDateTime` slots (`createDate`,
+/// `contentModDate`, `attributeModDate`, `accessDate`, `backupDate`) via `FSSetCatalogInfo`
+/// (`kFSCatInfoAllDates`), so sending zeros results in `1970-01-01` timestamps on macOS.
+pub fn build_new_item_with_timestamps(
+    session_id: u32,
+    kind: u8,
+    level: u16,
+    name: &str,
+    data_size: u64,
+    posix_mode: u16,
+    timestamps: FileTimestamps,
 ) -> Result<Vec<u8>, RfbError> {
     let name_bytes = name.as_bytes();
     if name_bytes.is_empty() || name_bytes.len() > 255 {
@@ -230,6 +353,11 @@ pub fn build_new_item(
         )));
     }
 
+    let fallback = SystemTime::now();
+    let modified = timestamps.modified.unwrap_or(fallback);
+    let created = timestamps.created.unwrap_or(modified);
+    let accessed = timestamps.accessed.unwrap_or(modified);
+
     let msg_size = 0x70u32 + name_bytes.len() as u32 + 1;
     let mut out = Vec::with_capacity(6 + msg_size as usize);
     push_header(&mut out, msg_size, FILE_COPY_VERSION_1, cmd::NEW_ITEM, session_id);
@@ -239,7 +367,11 @@ pub fn build_new_item(
     out.extend_from_slice(&0u64.to_be_bytes()); // [0x30..0x38] rsrcLogicalSize
     let wire_data_size = if kind == item_type::FILE { data_size } else { 0 };
     out.extend_from_slice(&wire_data_size.to_be_bytes()); // [0x38..0x40] dataLogicalSize
-    out.extend_from_slice(&[0u8; 40]); // [0x40..0x68] 5 x UTCDateTime (zeros = current time)
+    out.extend_from_slice(&encode_mac_utc_datetime(created)); // [0x40..0x48] createDate
+    out.extend_from_slice(&encode_mac_utc_datetime(modified)); // [0x48..0x50] contentModDate
+    out.extend_from_slice(&encode_mac_utc_datetime(modified)); // [0x50..0x58] attributeModDate
+    out.extend_from_slice(&encode_mac_utc_datetime(accessed)); // [0x58..0x60] accessDate
+    out.extend_from_slice(&[0u8; 8]); // [0x60..0x68] backupDate (0 = never backed up)
     out.extend_from_slice(&0u16.to_be_bytes()); // [0x68..0x6a] nodeFlags
     out.extend_from_slice(&level.to_be_bytes()); // [0x6a..0x6c] folder depth level
     out.extend_from_slice(&posix_mode.to_be_bytes()); // [0x6c..0x6e] POSIX permissions
@@ -389,6 +521,8 @@ pub fn parse_server_file_copy(payload: &[u8]) -> Result<ServerFileCopyMsg, RfbEr
                 payload[0x38],
                 payload[0x39],
             ]);
+            let created = decode_mac_utc_datetime(&payload[0x3a..0x42]);
+            let modified = decode_mac_utc_datetime(&payload[0x42..0x4a]);
             let level = u16::from_be_bytes([payload[0x64], payload[0x65]]);
             let posix_mode = u16::from_be_bytes([payload[0x66], payload[0x67]]);
             let name_len = u16::from_be_bytes([payload[0x6c], payload[0x6d]]) as usize;
@@ -405,6 +539,8 @@ pub fn parse_server_file_copy(payload: &[u8]) -> Result<ServerFileCopyMsg, RfbEr
                 data_size,
                 rsrc_size,
                 posix_mode,
+                created,
+                modified,
             })
         }
         cmd::FILE_DATA => {
@@ -471,6 +607,7 @@ pub struct UploadEntry {
     pub level: u16,
     pub size: u64,
     pub posix_mode: u16,
+    pub timestamps: FileTimestamps,
 }
 
 /// Scan a local file or directory recursively into an ordered upload plan.
@@ -496,6 +633,7 @@ pub fn scan_local_upload(path: &Path) -> Result<(Vec<UploadEntry>, u64, u64, u64
             level: 0,
             size,
             posix_mode: extract_posix_mode(&meta, false),
+            timestamps: FileTimestamps::from_metadata(&meta),
         });
         total_bytes = size;
         file_count = 1;
@@ -539,6 +677,7 @@ fn scan_dir_recursive(
         level,
         size: 0,
         posix_mode: extract_posix_mode(&meta, true),
+        timestamps: FileTimestamps::from_metadata(&meta),
     });
     *folder_count += 1;
 
@@ -577,6 +716,7 @@ fn scan_dir_recursive(
                 level: level + 1,
                 size,
                 posix_mode: extract_posix_mode(&cmeta, false),
+                timestamps: FileTimestamps::from_metadata(&cmeta),
             });
             *total_bytes += size;
             *file_count += 1;
@@ -730,6 +870,7 @@ pub struct DownloadReceiver {
     pub root_name: String,
     folder_stack: Vec<PathBuf>,
     active_file: Option<File>,
+    active_modified: Option<SystemTime>,
     remaining_data: u64,
     remaining_rsrc: u64,
     inflater: Option<Decompress>,
@@ -746,9 +887,21 @@ impl DownloadReceiver {
             root_path: None,
             root_name: fallback_name,
             active_file: None,
+            active_modified: None,
             remaining_data: 0,
             remaining_rsrc: 0,
             inflater: None,
+        }
+    }
+
+    fn finish_active_file(&mut self) {
+        if let Some(mut f) = self.active_file.take() {
+            let _ = f.flush();
+            if let Some(mtime) = self.active_modified.take() {
+                let _ = f.set_modified(mtime);
+            }
+        } else {
+            self.active_modified = None;
         }
     }
 
@@ -756,6 +909,7 @@ impl DownloadReceiver {
         self.total_bytes = total_bytes;
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn on_new_item(
         &mut self,
         kind: u8,
@@ -764,9 +918,10 @@ impl DownloadReceiver {
         data_size: u64,
         rsrc_size: u64,
         posix_mode: u16,
+        modified: Option<SystemTime>,
     ) -> Result<(), RfbError> {
-        // Close any previous open file cleanly.
-        self.active_file = None;
+        // Close any previous open file cleanly (preserving its remote mtime).
+        self.finish_active_file();
         self.remaining_data = 0;
         self.remaining_rsrc = 0;
 
@@ -844,6 +999,9 @@ impl DownloadReceiver {
                 self.remaining_rsrc = rsrc_size;
                 if data_size > 0 {
                     self.active_file = Some(file);
+                    self.active_modified = modified;
+                } else if let Some(mtime) = modified {
+                    let _ = file.set_modified(mtime);
                 }
             }
             _ => {
@@ -916,10 +1074,7 @@ impl DownloadReceiver {
             self.bytes_received += take as u64;
             bytes = &bytes[take..];
             if self.remaining_data == 0 {
-                if let Some(ref mut f) = self.active_file {
-                    let _ = f.flush();
-                }
-                self.active_file = None;
+                self.finish_active_file();
             }
         }
         // Any remaining bytes belong to macOS resource forks — consume without writing.
@@ -977,7 +1132,21 @@ mod tests {
             }
         );
 
-        let item = build_new_item(7, item_type::FILE, 0, "hello.txt", 11, 0o644).unwrap();
+        let ts = FileTimestamps {
+            created: Some(UNIX_EPOCH + Duration::new(1_798_600_000, 0)),
+            modified: Some(UNIX_EPOCH + Duration::new(1_798_639_020, 500_000_000)),
+            accessed: Some(UNIX_EPOCH + Duration::new(1_798_639_100, 0)),
+        };
+        let item = build_new_item_with_timestamps(
+            7,
+            item_type::FILE,
+            0,
+            "hello.txt",
+            11,
+            0o644,
+            ts,
+        )
+        .unwrap();
         assert_eq!(
             parse_server_file_copy(&item[6..]).unwrap(),
             ServerFileCopyMsg::NewItem {
@@ -988,6 +1157,8 @@ mod tests {
                 data_size: 11,
                 rsrc_size: 0,
                 posix_mode: 0o644,
+                created: ts.created,
+                modified: ts.modified,
             }
         );
 
@@ -1052,13 +1223,14 @@ mod tests {
         fs::create_dir_all(&tmp).unwrap();
 
         let mut rx = DownloadReceiver::new(1, tmp.clone(), "fallback".to_string());
-        assert!(rx.on_new_item(item_type::FILE, 0, "../evil.txt", 4, 0, 0o644).is_err());
-        assert!(rx.on_new_item(item_type::FILE, 0, "CON.txt", 4, 0, 0o644).is_err());
-        assert!(rx.on_new_item(item_type::FILE, 0, "file.txt:ads", 4, 0, 0o644).is_err());
-        assert!(rx.on_new_item(item_type::FILE, 0, "trailing.", 4, 0, 0o644).is_err());
-        assert!(rx.on_new_item(item_type::FILE, 0, "bad\x01name", 4, 0, 0o644).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "../evil.txt", 4, 0, 0o644, None).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "CON.txt", 4, 0, 0o644, None).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "file.txt:ads", 4, 0, 0o644, None).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "trailing.", 4, 0, 0o644, None).is_err());
+        assert!(rx.on_new_item(item_type::FILE, 0, "bad\x01name", 4, 0, 0o644, None).is_err());
 
         let payload = b"Blick native RFB file transfer over port 5900!";
+        let expected_mtime = UNIX_EPOCH + Duration::from_secs(1_798_639_020);
         rx.on_item_info(payload.len() as u64);
         rx.on_new_item(
             item_type::FILE,
@@ -1067,6 +1239,7 @@ mod tests {
             payload.len() as u64,
             0,
             0o644,
+            Some(expected_mtime),
         )
         .unwrap();
 
@@ -1077,9 +1250,42 @@ mod tests {
         rx.on_compressed_data(1, payload.len() as u32, &zbuf[..zlen])
             .unwrap();
 
-        let written = fs::read(rx.root_path.as_ref().unwrap()).unwrap();
+        let saved_path = rx.root_path.as_ref().unwrap();
+        let written = fs::read(saved_path).unwrap();
         assert_eq!(written, payload);
+        let actual_mtime = fs::metadata(saved_path).unwrap().modified().unwrap();
+        let delta = actual_mtime
+            .duration_since(expected_mtime)
+            .or_else(|e| Ok::<_, ()>(e.duration()))
+            .unwrap();
+        assert!(
+            delta < Duration::from_secs(2),
+            "downloaded file mtime should match remote Mac mtime (delta={delta:?})"
+        );
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn mac_utc_datetime_roundtrips_modern_post_2040_and_zero_values() {
+        // Zero timestamp decodes as None (unset).
+        assert_eq!(decode_mac_utc_datetime(&[0u8; 8]), None);
+
+        // Modern timestamp: 2026-12-30 13:57:00.500 UTC.
+        let t_2026 = UNIX_EPOCH + Duration::new(1_798_639_020, 500_000_000);
+        let enc_2026 = encode_mac_utc_datetime(t_2026);
+        assert_eq!(u16::from_be_bytes([enc_2026[0], enc_2026[1]]), 0);
+        assert_eq!(
+            u32::from_be_bytes([enc_2026[2], enc_2026[3], enc_2026[4], enc_2026[5]]),
+            (1_798_639_020u64 + UNIX_TO_MAC_EPOCH_SECS) as u32
+        );
+        assert_eq!(u16::from_be_bytes([enc_2026[6], enc_2026[7]]), 0x8000);
+        assert_eq!(decode_mac_utc_datetime(&enc_2026), Some(t_2026));
+
+        // Post-2040 timestamp (overflows u32 seconds since 1904 into highSeconds = 1).
+        let t_2050 = UNIX_EPOCH + Duration::from_secs(2_524_608_000);
+        let enc_2050 = encode_mac_utc_datetime(t_2050);
+        assert_eq!(u16::from_be_bytes([enc_2050[0], enc_2050[1]]), 1);
+        assert_eq!(decode_mac_utc_datetime(&enc_2050), Some(t_2050));
     }
 
     #[test]

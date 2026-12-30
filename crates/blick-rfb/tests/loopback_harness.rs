@@ -768,6 +768,7 @@ async fn loopback_889_two_way_file_copy_upload_and_download() {
         let mut uploaded_bytes = Vec::new();
         let mut upload_sid = 0u32;
         let mut uploaded_name = String::new();
+        let mut uploaded_modified = None;
         let mut saw_start_rx = false;
         let mut saw_end_session = false;
         for _ in 0..16 {
@@ -782,7 +783,10 @@ async fn loopback_889_two_way_file_copy_upload_and_download() {
                 saw_start_rx = true;
             } else {
                 match parse_server_file_copy(&body).unwrap() {
-                    ServerFileCopyMsg::NewItem { name, .. } => uploaded_name = name,
+                    ServerFileCopyMsg::NewItem { name, modified, .. } => {
+                        uploaded_name = name;
+                        uploaded_modified = modified;
+                    }
                     ServerFileCopyMsg::FileData { data, .. } => uploaded_bytes.extend_from_slice(&data),
                     ServerFileCopyMsg::EndSession { .. } => {
                         saw_end_session = true;
@@ -794,6 +798,12 @@ async fn loopback_889_two_way_file_copy_upload_and_download() {
         }
         assert!(saw_start_rx && saw_end_session);
         assert_eq!(uploaded_name, "hello.txt");
+        assert!(
+            uploaded_modified
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .is_some_and(|d| d.as_secs() > 1_577_836_800),
+            "uploaded NewItem must carry real file modified timestamp, not 1970-01-01 (got {uploaded_modified:?})"
+        );
         assert_eq!(uploaded_bytes, expected_bytes);
 
         // Reply with EndStatus (cmd = 200, error_code = 0, final_name = "hello.txt").

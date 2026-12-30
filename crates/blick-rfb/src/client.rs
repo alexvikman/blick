@@ -2249,12 +2249,14 @@ async fn run_session_inner(
                                     data_size,
                                     rsrc_size,
                                     posix_mode,
+                                    modified,
+                                    ..
                                 } => {
                                     let mut failed: Option<String> = None;
                                     if let Some((rx, _)) = active_downloads.get_mut(&session_id)
                                         && let Err(err) = rx.on_new_item(
                                             item_type, level, &name, data_size, rsrc_size,
-                                            posix_mode,
+                                            posix_mode, modified,
                                         )
                                     {
                                         failed = Some(err.to_string());
@@ -3091,13 +3093,14 @@ async fn run_rfb_upload_task(
         } else {
             file_copy::item_type::FILE
         };
-        let item_msg = match file_copy::build_new_item(
+        let item_msg = match file_copy::build_new_item_with_timestamps(
             transfer_id,
             kind,
             entry.level,
             &entry.name,
             entry.size,
             entry.posix_mode,
+            entry.timestamps,
         ) {
             Ok(m) => m,
             Err(err) => {
