@@ -571,7 +571,7 @@ dependencies = [
 
 [[package]]
 name = "blick-app"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blick-net",
  "blick-rfb",
@@ -601,7 +601,7 @@ dependencies = [
 
 [[package]]
 name = "blick-net"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "dirs",
  "mdns-sd",
@@ -614,7 +614,7 @@ dependencies = [
 
 [[package]]
 name = "blick-rfb"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "aes 0.8.4",
  "des 0.8.1",
@@ -637,7 +637,7 @@ dependencies = [
 
 [[package]]
 name = "blick-vault"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2 0.5.3",
  "base64 0.22.1",
