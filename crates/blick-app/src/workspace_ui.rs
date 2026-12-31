@@ -15,9 +15,9 @@ use crate::actions::{
     ToggleScaling, ToggleSidebar, ToggleTheme,
 };
 use crate::icons::{
-    ICON_CLOSE, ICON_FILES, ICON_HOME, ICON_OBSERVE, ICON_PANEL_LEFT, ICON_PANEL_RIGHT, ICON_PLUS,
-    ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_SOUND_OFF, ICON_SOUND_ON, host_icon_path,
-    render_icon,
+    ICON_CLOSE, ICON_FILES, ICON_HOME, ICON_LOCK, ICON_OBSERVE, ICON_PANEL_LEFT, ICON_PANEL_RIGHT,
+    ICON_PLUS, ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_SOUND_OFF, ICON_SOUND_ON,
+    host_icon_path, render_icon,
 };
 use crate::theme::Theme;
 use crate::updater::{UpdateChannel, UpdateState, can_self_install_release, relaunch_installed_app};
@@ -876,18 +876,154 @@ impl Workspace {
                             )
                             .child(if !vault_unlocked {
                                 div()
-                                    .px(px(10.0))
-                                    .py(px(10.0))
-                                    .rounded(px(9.0))
+                                    .p(px(12.0))
+                                    .rounded(px(10.0))
                                     .bg(theme.card_bg)
                                     .border_1()
-                                    .border_color(theme.border_subtle)
-                                    .text_size(px(12.0))
-                                    .text_color(theme.text_muted)
-                                    .child(if vault_exists {
-                                        "Vault is locked."
+                                    .border_color(if vault_exists {
+                                        theme.accent
                                     } else {
-                                        "No vault configured yet."
+                                        theme.border
+                                    })
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(9.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.0))
+                                            .child(render_icon(
+                                                ICON_LOCK,
+                                                14.0,
+                                                if vault_exists {
+                                                    theme.accent
+                                                } else {
+                                                    theme.text_secondary
+                                                },
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(theme.text_primary)
+                                                    .child(if vault_exists {
+                                                        "Vault is locked"
+                                                    } else {
+                                                        "Encrypted Vault"
+                                                    }),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .line_height(px(16.0))
+                                            .text_color(theme.text_muted)
+                                            .child(if vault_exists {
+                                                "Unlock to view and connect to your saved Macs."
+                                            } else {
+                                                "Open an existing synced vault or create a new one."
+                                            }),
+                                    )
+                                    .child(if vault_exists {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("home-list-unlock-vault")
+                                                    .flex_1()
+                                                    .h(px(30.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.accent_fg)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_vault_modal(window, cx);
+                                                    }))
+                                                    .child("Unlock Vault"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("home-list-switch-vault")
+                                                    .h(px(30.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme.card_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.browse_for_existing_vault(window, cx);
+                                                    }))
+                                                    .child("Switch…"),
+                                            )
+                                            .into_any_element()
+                                    } else {
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("home-list-open-existing-vault")
+                                                    .flex_1()
+                                                    .h(px(30.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.accent_fg)
+                                                    .cursor_pointer()
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.browse_for_existing_vault(window, cx);
+                                                    }))
+                                                    .child("Open Existing…"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("home-list-create-vault")
+                                                    .h(px(30.0))
+                                                    .px(px(10.0))
+                                                    .rounded(px(7.0))
+                                                    .bg(theme.surface_bg)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .text_size(px(12.0))
+                                                    .text_color(theme.text_secondary)
+                                                    .cursor_pointer()
+                                                    .hover(|s| {
+                                                        s.bg(theme.card_hover_bg)
+                                                            .text_color(theme.text_primary)
+                                                    })
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_vault_modal(window, cx);
+                                                    }))
+                                                    .child("Create"),
+                                            )
+                                            .into_any_element()
                                     })
                                     .into_any_element()
                             } else if saved.is_empty() {
@@ -2429,29 +2565,91 @@ impl Workspace {
                                 }),
                         ),
                 )
-                .child(
-                    div().flex().gap(px(8.0)).child(
-                        div()
-                            .id("home-vault-unlock-btn")
-                            .h(px(34.0))
-                            .px(px(16.0))
-                            .rounded(px(9.0))
-                            .bg(theme.accent)
-                            .flex()
-                            .items_center()
-                            .text_size(px(12.5))
-                            .text_color(theme.accent_fg)
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                this.open_vault_modal(window, cx);
-                            }))
-                            .child(if vault_exists {
-                                "Unlock Vault"
-                            } else {
-                                "Create Vault"
-                            }),
-                    ),
-                )
+                .child(if vault_exists {
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("home-vault-unlock-btn")
+                                .h(px(34.0))
+                                .px(px(16.0))
+                                .rounded(px(9.0))
+                                .bg(theme.accent)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .text_color(theme.accent_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_vault_modal(window, cx);
+                                }))
+                                .child("Unlock Vault"),
+                        )
+                        .child(
+                            div()
+                                .id("home-vault-switch-btn")
+                                .h(px(34.0))
+                                .px(px(14.0))
+                                .rounded(px(9.0))
+                                .bg(theme.surface_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.card_hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_for_existing_vault(window, cx);
+                                }))
+                                .child("Switch Folder…"),
+                        )
+                        .into_any_element()
+                } else {
+                    div()
+                        .flex()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .id("home-vault-open-existing-btn")
+                                .h(px(34.0))
+                                .px(px(16.0))
+                                .rounded(px(9.0))
+                                .bg(theme.accent)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .text_color(theme.accent_fg)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.browse_for_existing_vault(window, cx);
+                                }))
+                                .child("Open Existing Vault…"),
+                        )
+                        .child(
+                            div()
+                                .id("home-vault-unlock-btn")
+                                .h(px(34.0))
+                                .px(px(14.0))
+                                .rounded(px(9.0))
+                                .bg(theme.surface_bg)
+                                .border_1()
+                                .border_color(theme.border)
+                                .flex()
+                                .items_center()
+                                .text_size(px(12.5))
+                                .text_color(theme.text_primary)
+                                .cursor_pointer()
+                                .hover(|s| s.bg(theme.card_hover_bg))
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.open_vault_modal(window, cx);
+                                }))
+                                .child("Create Vault"),
+                        )
+                        .into_any_element()
+                })
                 .into_any_element();
         }
 

@@ -114,6 +114,9 @@ impl SettingsView {
             self.vault_dir_field =
                 TextField::with_text(config.vault_dir.display().to_string(), false);
         }
+        if vault_unlocked {
+            self.status_note = None;
+        }
         self.config = config;
         self.vault_exists = vault_exists;
         self.vault_unlocked = vault_unlocked;
@@ -143,7 +146,7 @@ impl SettingsView {
         self.editing_vault_dir = false;
         self.config.vault_dir = path.clone();
         let _ = self.config.save();
-        self.status_note = Some(format!("Vault folder updated to {}", path.display()));
+        self.status_note = None;
         cx.emit(SettingsEvent::VaultPathChanged(path));
         cx.notify();
     }
@@ -763,11 +766,11 @@ impl Render for SettingsView {
                             .child(settings_row(
                                 "Encrypted Vault",
                                 if self.vault_unlocked {
-                                    "Unlocked · syncs saved Macs across macOS & Windows"
+                                    "Unlocked — synced across macOS and Windows"
                                 } else if self.vault_exists {
-                                    "Locked · unlock to connect to saved Macs"
+                                    "Locked — enter your master passphrase to load saved Macs"
                                 } else {
-                                    "No vault created yet"
+                                    "No vault found in this folder yet"
                                 },
                                 if self.vault_unlocked {
                                     action_btn(
@@ -780,14 +783,10 @@ impl Render for SettingsView {
                                         }),
                                     )
                                     .into_any_element()
-                                } else {
+                                } else if self.vault_exists {
                                     action_btn(
                                         "settings-unlock-vault",
-                                        if self.vault_exists {
-                                            "Unlock Vault"
-                                        } else {
-                                            "Create Vault"
-                                        },
+                                        "Unlock Vault",
                                         true,
                                         theme,
                                         cx.listener(|_, _, _, cx| {
@@ -795,6 +794,30 @@ impl Render for SettingsView {
                                         }),
                                     )
                                     .into_any_element()
+                                } else {
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.0))
+                                        .child(action_btn(
+                                            "settings-open-existing-vault",
+                                            "Open Existing…",
+                                            true,
+                                            theme,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.browse_vault_dir(cx);
+                                            }),
+                                        ))
+                                        .child(action_btn(
+                                            "settings-unlock-vault",
+                                            "Create Vault",
+                                            false,
+                                            theme,
+                                            cx.listener(|_, _, _, cx| {
+                                                cx.emit(SettingsEvent::RequestVaultUnlockOrSetup);
+                                            }),
+                                        ))
+                                        .into_any_element()
                                 },
                                 true,
                                 theme,
@@ -888,7 +911,7 @@ impl Render for SettingsView {
                                 el.child(
                                     div()
                                         .text_size(px(11.0))
-                                        .text_color(theme.status_connected)
+                                        .text_color(theme.text_secondary)
                                         .child(SharedString::from(note)),
                                 )
                             }),

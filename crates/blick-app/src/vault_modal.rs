@@ -33,7 +33,9 @@ pub enum VaultModalEvent {
         passphrase: Zeroizing<String>,
         save_to_keychain: bool,
     },
-    UnlockWithKeychain,
+    UnlockWithKeychain {
+        vault_dir: PathBuf,
+    },
     Cancel,
 }
 
@@ -94,6 +96,20 @@ impl VaultModal {
         }
     }
 
+    fn sync_mode_from_vault_dir(&mut self) {
+        let dir_text = self.vault_dir.text();
+        let trimmed = dir_text.trim();
+        let already_exists = !trimmed.is_empty() && VaultStore::open(PathBuf::from(trimmed)).exists();
+        self.mode = if already_exists {
+            VaultModalMode::Unlock
+        } else {
+            VaultModalMode::Setup
+        };
+        if self.mode == VaultModalMode::Unlock && self.active_field == ActiveField::Confirm {
+            self.active_field = ActiveField::Passphrase;
+        }
+    }
+
     fn browse_vault_folder(&mut self, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
@@ -112,12 +128,7 @@ impl VaultModal {
                                 TextField::with_text(dir.display().to_string(), false);
                             // Automatically switch between Create and Unlock based on whether the
                             // chosen synced folder already contains a Blick vault.
-                            let already_exists = VaultStore::open(&dir).exists();
-                            this.mode = if already_exists {
-                                VaultModalMode::Unlock
-                            } else {
-                                VaultModalMode::Setup
-                            };
+                            this.sync_mode_from_vault_dir();
                             this.active_field = ActiveField::Passphrase;
                             this.error = None;
                             cx.notify();
@@ -164,6 +175,7 @@ impl VaultModal {
     }
 
     fn submit(&mut self, cx: &mut Context<Self>) {
+        self.sync_mode_from_vault_dir();
         let pass = self.passphrase.text();
         if pass.len() < 4 {
             self.error = Some("Master passphrase must be at least 4 characters.".to_string());
@@ -227,7 +239,11 @@ impl VaultModal {
                 cx.stop_propagation();
             }
             _ => {
+                let was_vault_dir = self.active_field == ActiveField::VaultDir;
                 if self.active_field_mut().handle_key_down(event, cx) {
+                    if was_vault_dir {
+                        self.sync_mode_from_vault_dir();
+                    }
                     self.error = None;
                     cx.notify();
                     cx.stop_propagation();
@@ -355,6 +371,20 @@ impl Render for VaultModal {
                                             }))
                                             .child("Browse…"),
                                     ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .text_color(if is_setup {
+                                        theme.text_muted
+                                    } else {
+                                        theme.accent
+                                    })
+                                    .child(if is_setup {
+                                        "No existing vault in this folder — a new vault will be created here."
+                                    } else {
+                                        "Existing Blick vault detected — enter your master passphrase to unlock."
+                                    }),
                             ),
                     )
                     .child(
@@ -487,8 +517,11 @@ impl Render for VaultModal {
                                         .text_size(px(12.0))
                                         .text_color(theme.accent)
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|_, _, _, cx| {
-                                            cx.emit(VaultModalEvent::UnlockWithKeychain);
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            let dir_text = this.vault_dir.text();
+                                            cx.emit(VaultModalEvent::UnlockWithKeychain {
+                                                vault_dir: PathBuf::from(dir_text.trim()),
+                                            });
                                         }))
                                         .child("Unlock via Keychain"),
                                 )

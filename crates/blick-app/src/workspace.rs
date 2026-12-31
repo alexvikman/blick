@@ -13,7 +13,10 @@ use blick_vault::{
     DisplayMode, HostIcon, LocalAppConfig, MacHost, QualityPreset, RecentHost, VaultSnapshot,
     VaultStore, keychain, start_vault_watcher,
 };
-use gpui::{App, Context, Entity, FocusHandle, Focusable, Subscription, Task, Window, prelude::*};
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, PathPromptOptions, Subscription, Task, Window,
+    prelude::*,
+};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -98,6 +101,7 @@ pub struct Workspace {
     vault_snapshot: VaultSnapshot,
     _vault_watcher: Option<Box<dyn std::any::Any>>,
     _vault_watch_task: Option<Task<()>>,
+    _vault_browse_task: Option<Task<()>>,
 
     // Live mDNS / Bonjour LAN discovery
     _discovery_handle: Option<LanDiscovery>,
@@ -155,6 +159,7 @@ impl Workspace {
             vault_snapshot,
             _vault_watcher: None,
             _vault_watch_task: None,
+            _vault_browse_task: None,
             _discovery_handle: None,
             _discovery_task: None,
             discovered_macs: Vec::new(),
@@ -229,6 +234,7 @@ impl Workspace {
             vault_snapshot: VaultSnapshot::default(),
             _vault_watcher: None,
             _vault_watch_task: None,
+            _vault_browse_task: None,
             _discovery_handle: None,
             _discovery_task: None,
             discovered_macs: Vec::new(),
@@ -672,7 +678,7 @@ impl Workspace {
                         cx.notify();
                     }
                     SettingsEvent::VaultPathChanged(path) => {
-                        this.switch_vault_dir(path.clone(), cx);
+                        this.switch_vault_dir(path.clone(), window, cx);
                     }
                     SettingsEvent::RequestVaultUnlockOrSetup => {
                         this.open_vault_modal(window, cx);
@@ -703,26 +709,87 @@ impl Workspace {
         cx.notify();
     }
 
-    fn switch_vault_dir(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+    fn browse_for_existing_vault(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose existing Blick encrypted vault folder".into()),
+        });
+        let task = cx.spawn_in(window, async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(dir) = paths.into_iter().next()
+            {
+                let _ = cx.update(|window, cx| {
+                    if let Some(entity) = weak.upgrade() {
+                        entity.update(cx, |this, cx| {
+                            let exists = VaultStore::open(&dir).exists();
+                            this.switch_vault_dir(dir, window, cx);
+                            if !exists {
+                                this.open_vault_modal(window, cx);
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        self._vault_browse_task = Some(task);
+    }
+
+    fn vault_unlocked_toast(&self, prefix: &str) -> String {
+        let count = self.vault_snapshot.hosts.len();
+        match count {
+            0 => format!("{prefix}."),
+            1 => format!("{prefix} — 1 saved Mac loaded."),
+            n => format!("{prefix} — {n} saved Macs loaded."),
+        }
+    }
+
+    fn switch_vault_dir(&mut self, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) {
         self.config.vault_dir = path.clone();
         let _ = self.config.save();
         self.vault = VaultStore::open(&path);
-        if self.vault.exists()
-            && self.config.use_keychain_unlock
-            && let Ok(Some(key)) = keychain::load_vault_key()
-        {
-            let _ = self.vault.unlock_with_key(key);
+        self.selected_home_item = None;
+
+        if self.vault.exists() {
+            if self.config.use_keychain_unlock
+                && let Ok(Some(key)) = keychain::load_vault_key()
+            {
+                let _ = self.vault.unlock_with_key(key);
+            }
+            self.vault_snapshot = self.vault.snapshot();
+            self.selected_home_item = self
+                .vault_snapshot
+                .hosts
+                .first()
+                .map(|h| HomeSelection::Saved(h.id));
+            self.restart_vault_watcher(cx);
+            self.sync_settings_view(cx);
+            self.sync_observe_grid(cx);
+            if self.vault.is_unlocked() {
+                self.toast = Some(self.vault_unlocked_toast("Vault unlocked"));
+            } else {
+                // Immediately prompt for the master passphrase instead of leaving the user
+                // staring at an apparently empty/stale UI after choosing an existing vault.
+                self.open_vault_modal(window, cx);
+            }
+        } else {
+            self.vault_snapshot = VaultSnapshot::default();
+            self.restart_vault_watcher(cx);
+            self.sync_settings_view(cx);
+            self.sync_observe_grid(cx);
+            self.toast = Some(format!(
+                "No existing Blick vault found in {}. Create a new vault or choose another folder.",
+                path.display()
+            ));
         }
-        self.vault_snapshot = self.vault.snapshot();
-        self.restart_vault_watcher(cx);
-        self.sync_settings_view(cx);
-        self.sync_observe_grid(cx);
         cx.notify();
     }
 
     fn lock_vault(&mut self, cx: &mut Context<Self>) {
         self.vault.lock();
         self.vault_snapshot = VaultSnapshot::default();
+        self.selected_home_item = None;
         self.toast = Some("Vault locked — credentials cleared from memory.".to_string());
         self.sync_settings_view(cx);
         self.sync_observe_grid(cx);
@@ -769,10 +836,16 @@ impl Workspace {
                                 let _ = keychain::delete_vault_key();
                             }
                             this.vault_snapshot = this.vault.snapshot();
+                            this.selected_home_item = this
+                                .vault_snapshot
+                                .hosts
+                                .first()
+                                .map(|h| HomeSelection::Saved(h.id));
                             this.restart_vault_watcher(cx);
                             this.modal = None;
                             this.toast = Some("Encrypted vault created and unlocked.".to_string());
                             this.sync_settings_view(cx);
+                            this.sync_observe_grid(cx);
                             this.focus_active_view(window, cx);
                             cx.notify();
                         }
@@ -798,10 +871,16 @@ impl Workspace {
                                 let _ = keychain::delete_vault_key();
                             }
                             this.vault_snapshot = this.vault.snapshot();
+                            this.selected_home_item = this
+                                .vault_snapshot
+                                .hosts
+                                .first()
+                                .map(|h| HomeSelection::Saved(h.id));
                             this.restart_vault_watcher(cx);
                             this.modal = None;
-                            this.toast = Some("Vault unlocked.".to_string());
+                            this.toast = Some(this.vault_unlocked_toast("Vault unlocked"));
                             this.sync_settings_view(cx);
+                            this.sync_observe_grid(cx);
                             this.focus_active_view(window, cx);
                             cx.notify();
                         }
@@ -810,27 +889,48 @@ impl Workspace {
                         }
                     }
                 }
-                VaultModalEvent::UnlockWithKeychain => match keychain::load_vault_key() {
-                    Ok(Some(key)) => match this.vault.unlock_with_key(key) {
-                        Ok(()) => {
-                            this.vault_snapshot = this.vault.snapshot();
-                            this.restart_vault_watcher(cx);
-                            this.modal = None;
-                            this.toast = Some("Vault unlocked via OS Keychain.".to_string());
-                            this.sync_settings_view(cx);
-                            this.focus_active_view(window, cx);
-                            cx.notify();
+                VaultModalEvent::UnlockWithKeychain { vault_dir } => {
+                    let target_dir = if vault_dir.as_os_str().is_empty() {
+                        this.config.vault_dir.clone()
+                    } else {
+                        vault_dir.clone()
+                    };
+                    match keychain::load_vault_key() {
+                        Ok(Some(key)) => {
+                            let mut store = VaultStore::open(&target_dir);
+                            match store.unlock_with_key(key) {
+                                Ok(()) => {
+                                    this.config.vault_dir = target_dir;
+                                    let _ = this.config.save();
+                                    this.vault = store;
+                                    this.vault_snapshot = this.vault.snapshot();
+                                    this.selected_home_item = this
+                                        .vault_snapshot
+                                        .hosts
+                                        .first()
+                                        .map(|h| HomeSelection::Saved(h.id));
+                                    this.restart_vault_watcher(cx);
+                                    this.modal = None;
+                                    this.toast =
+                                        Some(this.vault_unlocked_toast("Vault unlocked via OS Keychain"));
+                                    this.sync_settings_view(cx);
+                                    this.sync_observe_grid(cx);
+                                    this.focus_active_view(window, cx);
+                                    cx.notify();
+                                }
+                                Err(err) => {
+                                    modal_for_err
+                                        .update(cx, |m, cx| m.set_error(err.to_string(), cx));
+                                }
+                            }
                         }
-                        Err(err) => {
-                            modal_for_err.update(cx, |m, cx| m.set_error(err.to_string(), cx));
+                        _ => {
+                            modal_for_err.update(cx, |m, cx| {
+                                m.set_error("No valid key stored in OS Keychain.".to_string(), cx);
+                            });
                         }
-                    },
-                    _ => {
-                        modal_for_err.update(cx, |m, cx| {
-                            m.set_error("No valid key stored in OS Keychain.".to_string(), cx);
-                        });
                     }
-                },
+                }
                 VaultModalEvent::Cancel => {
                     this.modal = None;
                     this.focus_active_view(window, cx);

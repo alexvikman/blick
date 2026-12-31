@@ -22,6 +22,7 @@ pub const ICON_SERVER: &str = "icons/server.svg";
 pub const ICON_CHECK: &str = "icons/check.svg";
 pub const ICON_CLOSE: &str = "icons/close.svg";
 pub const ICON_SHIELD: &str = "icons/shield.svg";
+pub const ICON_LOCK: &str = "icons/lock.svg";
 
 const SVG_HOME: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="12" rx="2.5"/><path d="M8 20h8"/><path d="M12 16v4"/></svg>"##;
 const SVG_OBSERVE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="3" width="7.5" height="7.5" rx="2"/><rect x="3" y="13.5" width="7.5" height="7.5" rx="2"/><rect x="13.5" y="13.5" width="7.5" height="7.5" rx="2"/></svg>"##;
@@ -40,6 +41,7 @@ const SVG_SERVER: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="
 const SVG_CHECK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 13l4 4L19 7"/></svg>"##;
 const SVG_CLOSE: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6.5 6.5 17.5 17.5M17.5 6.5 6.5 17.5"/></svg>"##;
 const SVG_SHIELD: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.3-7 10-4-1.7-7-5.5-7-10V6l7-3Z"/><path d="m9.5 12 1.8 1.8L15 10"/></svg>"##;
+const SVG_LOCK: &[u8] = br##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>"##;
 
 const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_HOME, SVG_HOME),
@@ -59,6 +61,7 @@ const ALL_ICONS: &[(&str, &[u8])] = &[
     (ICON_CHECK, SVG_CHECK),
     (ICON_CLOSE, SVG_CLOSE),
     (ICON_SHIELD, SVG_SHIELD),
+    (ICON_LOCK, SVG_LOCK),
 ];
 
 /// Map a [`HostIcon`] to its embedded SVG asset path.
