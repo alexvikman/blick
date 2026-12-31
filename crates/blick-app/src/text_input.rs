@@ -422,25 +422,56 @@ impl TextField {
         focused: bool,
         theme: &Theme,
     ) -> impl IntoElement {
-        let border_color = if focused { theme.accent } else { theme.border };
+        self.render_styled(placeholder, focused, theme, true)
+    }
+
+    /// Render the bare text input without an outer box border or background so composite
+    /// inputs (like a search field with a leading icon) only draw a single outer frame.
+    pub fn render_borderless(
+        &self,
+        placeholder: &'static str,
+        focused: bool,
+        theme: &Theme,
+    ) -> impl IntoElement {
+        self.render_styled(placeholder, focused, theme, false)
+    }
+
+    fn render_styled(
+        &self,
+        placeholder: &'static str,
+        focused: bool,
+        theme: &Theme,
+        bordered: bool,
+    ) -> impl IntoElement {
+        let border_color = if focused {
+            theme.primary_btn_bg
+        } else {
+            theme.border
+        };
         let text_color = theme.text_primary;
         let muted_color = theme.text_muted;
         let selection_bg = theme.accent_soft;
-        let caret_color = theme.accent;
+        let caret_color = theme.primary_btn_bg;
 
         let inner_down = Rc::clone(&self.inner);
         let inner_prepaint = Rc::clone(&self.inner);
         let inner_paint = Rc::clone(&self.inner);
 
-        div()
-            .w_full()
-            .h(px(34.0))
-            .flex_shrink_0()
-            .px(px(10.0))
-            .rounded(px(7.0))
-            .bg(theme.input_bg)
-            .border_1()
-            .border_color(border_color)
+        let container = if bordered {
+            div()
+                .w_full()
+                .h(px(34.0))
+                .flex_shrink_0()
+                .px(px(10.0))
+                .rounded(px(7.0))
+                .bg(theme.input_bg)
+                .border_1()
+                .border_color(border_color)
+        } else {
+            div().w_full().h_full().flex_shrink_0()
+        };
+
+        container
             .flex()
             .items_center()
             .overflow_hidden()

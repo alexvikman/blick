@@ -16,40 +16,11 @@ use crate::actions::{
 };
 use crate::icons::{
     ICON_CLOSE, ICON_FILES, ICON_HOME, ICON_LOCK, ICON_OBSERVE, ICON_PANEL_LEFT, ICON_PANEL_RIGHT,
-    ICON_PLUS, ICON_SEARCH, ICON_SETTINGS, ICON_SHIELD, ICON_SOUND_OFF, ICON_SOUND_ON,
-    host_icon_path, render_icon,
+    ICON_PLUS, ICON_SEARCH, ICON_SETTINGS, ICON_SOUND_OFF, ICON_SOUND_ON, host_icon_path,
+    render_icon,
 };
 use crate::theme::Theme;
 use crate::updater::{UpdateChannel, UpdateState, can_self_install_release, relaunch_installed_app};
-
-fn host_icon_tint(icon: HostIcon, is_dark: bool) -> (Hsla, Hsla) {
-    match icon {
-        HostIcon::MacMini | HostIcon::Server => (
-            rgba(0x38bdf824).into(),
-            if is_dark {
-                rgb(0x38bdf8).into()
-            } else {
-                rgb(0x0284c7).into()
-            },
-        ),
-        HostIcon::MacBook => (
-            rgba(0xa855f724).into(),
-            if is_dark {
-                rgb(0xc084fc).into()
-            } else {
-                rgb(0x7c3aed).into()
-            },
-        ),
-        HostIcon::MacStudio => (
-            rgba(0x10b98124).into(),
-            if is_dark {
-                rgb(0x34d399).into()
-            } else {
-                rgb(0x059669).into()
-            },
-        ),
-    }
-}
 
 fn normalize_host_id(s: &str) -> String {
     s.trim().trim_end_matches('.').to_ascii_lowercase()
@@ -679,30 +650,24 @@ impl Workspace {
                 let icon_path = host_icon_path(tab.icon);
                 let short_title = tab.title.clone();
                 let icon_color = if active {
-                    theme.accent
+                    theme.text_primary
                 } else {
                     theme.text_secondary
                 };
                 let label_color = if active {
-                    theme.accent
+                    theme.text_primary
                 } else {
                     theme.text_secondary
                 };
                 div()
                     .id(("rail-session", id.as_u128() as u64))
                     .relative()
-                    .w(px(66.0))
-                    .px(px(3.0))
-                    .py(px(6.0))
-                    .rounded(px(10.0))
+                    .w(px(62.0))
+                    .px(px(4.0))
+                    .py(px(7.0))
+                    .rounded(px(8.0))
                     .bg(if active {
                         theme.tab_active_bg
-                    } else {
-                        gpui::transparent_black()
-                    })
-                    .border_1()
-                    .border_color(if active {
-                        theme.border
                     } else {
                         gpui::transparent_black()
                     })
@@ -715,18 +680,6 @@ impl Workspace {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.switch_to_tab(ActiveTab::Session(id), window, cx);
                     }))
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .left(px(-5.0))
-                                .top(px(10.0))
-                                .bottom(px(10.0))
-                                .w(px(3.0))
-                                .rounded_r(px(3.0))
-                                .bg(theme.accent),
-                        )
-                    })
                     .child(render_icon(icon_path, 18.0, icon_color))
                     .child(
                         div()
@@ -806,29 +759,29 @@ impl Workspace {
 
         // Left pane: Filter + Saved Macs + Nearby + unsaved Recents + Quick Connect footer
         let left_pane = div()
-            .w(px(312.0))
+            .w(px(288.0))
             .flex_shrink_0()
             .h_full()
             .border_r_1()
             .border_color(theme.border_subtle)
-            .bg(theme.surface_bg)
-            .p(px(14.0))
+            .bg(theme.list_bg)
+            .p(px(12.0))
             .flex()
             .flex_col()
             .gap(px(12.0))
-            // Search input
+            // Single-border search input
             .child(
                 div()
                     .id("home-quickbar")
                     .flex_shrink_0()
                     .w_full()
-                    .h(px(36.0))
+                    .h(px(32.0))
                     .px(px(10.0))
-                    .rounded(px(9.0))
-                    .bg(theme.card_bg)
+                    .rounded(px(7.0))
+                    .bg(theme.input_bg)
                     .border_1()
                     .border_color(if self.home_query_focused {
-                        theme.accent
+                        theme.primary_btn_bg
                     } else {
                         theme.border
                     })
@@ -844,12 +797,14 @@ impl Workspace {
                             cx.stop_propagation();
                         }),
                     )
-                    .child(render_icon(ICON_SEARCH, 15.0, theme.text_muted))
-                    .child(div().flex_1().min_w_0().child(self.home_query.render(
-                        "Filter Macs…",
-                        self.home_query_focused,
-                        theme,
-                    ))),
+                    .child(render_icon(ICON_SEARCH, 14.0, theme.text_muted))
+                    .child(div().flex_1().min_w_0().h_full().child(
+                        self.home_query.render_borderless(
+                            "Filter Macs…",
+                            self.home_query_focused,
+                            theme,
+                        ),
+                    )),
             )
             // Scrollable host list
             .child(
@@ -866,25 +821,22 @@ impl Workspace {
                         div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(4.0))
                             .child(
                                 div()
-                                    .px(px(4.0))
-                                    .text_size(px(10.5))
+                                    .px(px(8.0))
+                                    .pb(px(2.0))
+                                    .text_size(px(11.0))
                                     .text_color(theme.text_muted)
-                                    .child("SAVED MACS"),
+                                    .child("Saved Macs"),
                             )
                             .child(if !vault_unlocked {
                                 div()
                                     .p(px(12.0))
-                                    .rounded(px(10.0))
+                                    .rounded(px(8.0))
                                     .bg(theme.card_bg)
                                     .border_1()
-                                    .border_color(if vault_exists {
-                                        theme.accent
-                                    } else {
-                                        theme.border
-                                    })
+                                    .border_color(theme.border)
                                     .flex()
                                     .flex_col()
                                     .gap(px(9.0))
@@ -896,11 +848,7 @@ impl Workspace {
                                             .child(render_icon(
                                                 ICON_LOCK,
                                                 14.0,
-                                                if vault_exists {
-                                                    theme.accent
-                                                } else {
-                                                    theme.text_secondary
-                                                },
+                                                theme.text_secondary,
                                             ))
                                             .child(
                                                 div()
@@ -935,12 +883,12 @@ impl Workspace {
                                                     .flex_1()
                                                     .h(px(30.0))
                                                     .rounded(px(7.0))
-                                                    .bg(theme.accent)
+                                                    .bg(theme.primary_btn_bg)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .text_size(px(12.0))
-                                                    .text_color(theme.accent_fg)
+                                                    .text_color(theme.primary_btn_fg)
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
@@ -985,12 +933,12 @@ impl Workspace {
                                                     .flex_1()
                                                     .h(px(30.0))
                                                     .rounded(px(7.0))
-                                                    .bg(theme.accent)
+                                                    .bg(theme.primary_btn_bg)
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
                                                     .text_size(px(12.0))
-                                                    .text_color(theme.accent_fg)
+                                                    .text_color(theme.primary_btn_fg)
                                                     .cursor_pointer()
                                                     .on_click(cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
@@ -1028,7 +976,7 @@ impl Workspace {
                                     .into_any_element()
                             } else if saved.is_empty() {
                                 div()
-                                    .px(px(6.0))
+                                    .px(px(8.0))
                                     .py(px(6.0))
                                     .text_size(px(12.0))
                                     .text_color(theme.text_muted)
@@ -1042,7 +990,7 @@ impl Workspace {
                                 div()
                                     .flex()
                                     .flex_col()
-                                    .gap(px(3.0))
+                                    .gap(px(2.0))
                                     .children(saved.iter().map(|host| {
                                         let host_id = host.id;
                                         let id_u64 = host_id.as_u128() as u64;
@@ -1051,22 +999,14 @@ impl Workspace {
                                         let is_open =
                                             self.active_tab_for_saved_host(host_id).is_some();
                                         let resolved_icon = host.resolved_icon();
-                                        let (badge_bg, badge_fg) =
-                                            host_icon_tint(resolved_icon, theme.is_dark);
 
                                         div()
                                             .id(("saved-list-item", id_u64))
-                                            .px(px(10.0))
-                                            .py(px(9.0))
-                                            .rounded(px(10.0))
+                                            .px(px(9.0))
+                                            .py(px(8.0))
+                                            .rounded(px(7.0))
                                             .bg(if is_selected {
-                                                theme.card_bg
-                                            } else {
-                                                gpui::transparent_black()
-                                            })
-                                            .border_1()
-                                            .border_color(if is_selected {
-                                                theme.border
+                                                theme.row_active_bg
                                             } else {
                                                 gpui::transparent_black()
                                             })
@@ -1088,22 +1028,15 @@ impl Workspace {
                                                     Some(HomeSelection::Saved(host_id));
                                                 cx.notify();
                                             }))
-                                            .child(
-                                                div()
-                                                    .w(px(34.0))
-                                                    .h(px(34.0))
-                                                    .flex_shrink_0()
-                                                    .rounded(px(9.0))
-                                                    .bg(badge_bg)
-                                                    .flex()
-                                                    .items_center()
-                                                    .justify_center()
-                                                    .child(render_icon(
-                                                        host_icon_path(resolved_icon),
-                                                        18.0,
-                                                        badge_fg,
-                                                    )),
-                                            )
+                                            .child(render_icon(
+                                                host_icon_path(resolved_icon),
+                                                16.0,
+                                                if is_selected {
+                                                    theme.text_primary
+                                                } else {
+                                                    theme.text_muted
+                                                },
+                                            ))
                                             .child(
                                                 div()
                                                     .flex_1()
@@ -1138,12 +1071,12 @@ impl Workspace {
                                                 el.child(
                                                     div()
                                                         .flex_shrink_0()
-                                                        .px(px(7.0))
-                                                        .py(px(2.0))
-                                                        .rounded(px(99.0))
-                                                        .bg(theme.accent_soft)
+                                                        .px(px(6.0))
+                                                        .py(px(1.5))
+                                                        .rounded(px(4.0))
+                                                        .bg(theme.status_connected_soft)
                                                         .text_size(px(10.5))
-                                                        .text_color(theme.accent)
+                                                        .text_color(theme.status_connected)
                                                         .child("Open"),
                                                 )
                                             })
@@ -1157,17 +1090,18 @@ impl Workspace {
                             div()
                                 .flex()
                                 .flex_col()
-                                .gap(px(6.0))
+                                .gap(px(4.0))
                                 .child(
                                     div()
-                                        .px(px(4.0))
-                                        .text_size(px(10.5))
+                                        .px(px(8.0))
+                                        .pb(px(2.0))
+                                        .text_size(px(11.0))
                                         .text_color(theme.text_muted)
-                                        .child("NEARBY"),
+                                        .child("Nearby"),
                                 )
                                 .child(if nearby.is_empty() {
                                     div()
-                                        .px(px(6.0))
+                                        .px(px(8.0))
                                         .text_size(px(11.5))
                                         .text_color(theme.text_muted)
                                         .child("Scanning local network…")
@@ -1176,35 +1110,22 @@ impl Workspace {
                                     div()
                                         .flex()
                                         .flex_col()
-                                        .gap(px(3.0))
+                                        .gap(px(2.0))
                                         .children(nearby.iter().enumerate().map(|(idx, mac)| {
                                             let hostname = mac.hostname.clone();
                                             let is_selected = selected
                                                 == Some(HomeSelection::Nearby(hostname.clone()));
-                                            let (badge_bg, badge_fg) = host_icon_tint(
-                                                HostIcon::infer_from_name(
-                                                    &mac.name,
-                                                    &mac.hostname,
-                                                ),
-                                                theme.is_dark,
-                                            );
                                             let inferred_icon = HostIcon::infer_from_name(
                                                 &mac.name,
                                                 &mac.hostname,
                                             );
                                             div()
                                                 .id(("nearby-list-item", idx))
-                                                .px(px(10.0))
-                                                .py(px(9.0))
-                                                .rounded(px(10.0))
+                                                .px(px(9.0))
+                                                .py(px(8.0))
+                                                .rounded(px(7.0))
                                                 .bg(if is_selected {
-                                                    theme.card_bg
-                                                } else {
-                                                    gpui::transparent_black()
-                                                })
-                                                .border_1()
-                                                .border_color(if is_selected {
-                                                    theme.border
+                                                    theme.row_active_bg
                                                 } else {
                                                     gpui::transparent_black()
                                                 })
@@ -1228,22 +1149,15 @@ impl Workspace {
                                                         ));
                                                     cx.notify();
                                                 }))
-                                                .child(
-                                                    div()
-                                                        .w(px(34.0))
-                                                        .h(px(34.0))
-                                                        .flex_shrink_0()
-                                                        .rounded(px(9.0))
-                                                        .bg(badge_bg)
-                                                        .flex()
-                                                        .items_center()
-                                                        .justify_center()
-                                                        .child(render_icon(
-                                                            host_icon_path(inferred_icon),
-                                                            18.0,
-                                                            badge_fg,
-                                                        )),
-                                                )
+                                                .child(render_icon(
+                                                    host_icon_path(inferred_icon),
+                                                    16.0,
+                                                    if is_selected {
+                                                        theme.text_primary
+                                                    } else {
+                                                        theme.text_muted
+                                                    },
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -1296,9 +1210,9 @@ impl Workspace {
                                         .justify_between()
                                         .child(
                                             div()
-                                                .text_size(px(10.5))
+                                                .text_size(px(11.0))
                                                 .text_color(theme.text_muted)
-                                                .child("RECENT"),
+                                                .child("Recent"),
                                         )
                                         .child(
                                             div()
@@ -1421,12 +1335,12 @@ impl Workspace {
             .min_w_0()
             .h_full()
             .overflow_y_scroll()
-            .px(px(40.0))
-            .py(px(30.0))
+            .px(px(36.0))
+            .py(px(28.0))
             .child(
                 div()
                     .w_full()
-                    .max_w(px(740.0))
+                    .max_w(px(680.0))
                     .flex()
                     .flex_col()
                     .gap(px(22.0))
@@ -1434,12 +1348,12 @@ impl Workspace {
                     .when_some(self.toast.clone(), |el, msg| {
                         el.child(
                             div()
-                                .px(px(14.0))
-                                .py(px(9.0))
-                                .rounded(px(10.0))
-                                .bg(theme.accent_soft)
+                                .px(px(12.0))
+                                .py(px(8.0))
+                                .rounded(px(8.0))
+                                .bg(theme.list_bg)
                                 .border_1()
-                                .border_color(theme.accent)
+                                .border_color(theme.border)
                                 .flex()
                                 .items_center()
                                 .justify_between()
@@ -1454,9 +1368,10 @@ impl Workspace {
                                     div()
                                         .id("dismiss-toast")
                                         .flex_shrink_0()
-                                        .text_size(px(11.0))
-                                        .text_color(theme.accent)
+                                        .text_size(px(11.5))
+                                        .text_color(theme.text_secondary)
                                         .cursor_pointer()
+                                        .hover(|s| s.text_color(theme.text_primary))
                                         .on_click(cx.listener(|this, _, _, cx| {
                                             this.toast = None;
                                             cx.notify();
@@ -1494,8 +1409,6 @@ impl Workspace {
         let theme = &self.theme;
         let host_id = host.id;
         let id_u64 = host_id.as_u128() as u64;
-        let resolved_icon = host.resolved_icon();
-        let (badge_bg, badge_fg) = host_icon_tint(resolved_icon, theme.is_dark);
         let addr_full = format!("{}:{}", host.hostname, host.port);
         let addr_copy = addr_full.clone();
         let account = host
@@ -1539,31 +1452,15 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(px(24.0))
-                // Header
+                // Pure typographic header (no icon badge box)
                 .child(
                     div()
-                        .pb(px(20.0))
+                        .pb(px(18.0))
                         .border_b_1()
                         .border_color(theme.border_subtle)
                         .flex()
                         .items_center()
                         .gap(px(16.0))
-                        .child(
-                            div()
-                                .w(px(46.0))
-                                .h(px(46.0))
-                                .flex_shrink_0()
-                                .rounded(px(12.0))
-                                .bg(badge_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(render_icon(
-                                    host_icon_path(resolved_icon),
-                                    24.0,
-                                    badge_fg,
-                                )),
-                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1575,7 +1472,7 @@ impl Workspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(10.0))
+                                        .gap(px(9.0))
                                         .child(
                                             div()
                                                 .text_size(px(20.0))
@@ -1586,12 +1483,12 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(99.0))
-                                                .bg(theme.accent_soft)
-                                                .text_size(px(11.0))
-                                                .text_color(theme.accent)
+                                                .px(px(6.0))
+                                                .py(px(1.5))
+                                                .rounded(px(4.0))
+                                                .bg(theme.status_connected_soft)
+                                                .text_size(px(10.5))
+                                                .text_color(theme.status_connected)
                                                 .child("Connected"),
                                         ),
                                 )
@@ -1608,18 +1505,18 @@ impl Workspace {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(7.0))
                                 .child(
                                     div()
                                         .id(("insp-switch", id_u64))
-                                        .h(px(34.0))
-                                        .px(px(15.0))
-                                        .rounded(px(9.0))
-                                        .bg(theme.accent)
+                                        .h(px(31.0))
+                                        .px(px(13.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.primary_btn_bg)
                                         .flex()
                                         .items_center()
                                         .text_size(px(12.5))
-                                        .text_color(theme.accent_fg)
+                                        .text_color(theme.primary_btn_fg)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.switch_to_tab(
@@ -1633,17 +1530,17 @@ impl Workspace {
                                 .child(
                                     div()
                                         .id(("insp-disconnect", id_u64))
-                                        .h(px(34.0))
-                                        .px(px(13.0))
-                                        .rounded(px(9.0))
-                                        .bg(theme.danger_soft)
+                                        .h(px(31.0))
+                                        .px(px(12.0))
+                                        .rounded(px(7.0))
                                         .border_1()
-                                        .border_color(theme.status_error)
+                                        .border_color(theme.border)
                                         .flex()
                                         .items_center()
                                         .text_size(px(12.5))
                                         .text_color(theme.status_error)
                                         .cursor_pointer()
+                                        .hover(|s| s.bg(theme.danger_soft))
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.close_tab_by_id(tab_id, window, cx);
                                         }))
@@ -1652,9 +1549,9 @@ impl Workspace {
                                 .child(
                                     div()
                                         .id(("insp-edit-live", id_u64))
-                                        .h(px(34.0))
-                                        .px(px(13.0))
-                                        .rounded(px(9.0))
+                                        .h(px(31.0))
+                                        .px(px(12.0))
+                                        .rounded(px(7.0))
                                         .bg(theme.card_bg)
                                         .border_1()
                                         .border_color(theme.border)
@@ -1671,36 +1568,29 @@ impl Workspace {
                                 ),
                         ),
                 )
-                // Active Session live controls
+                // Active Session live controls (flat hairline rows)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .px(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("ACTIVE SESSION"),
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child("Active Session"),
                         )
                         .child(
                             div()
-                                .rounded(px(12.0))
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border_subtle)
                                 .flex()
                                 .flex_col()
                                 .child(inspector_row(
                                     "Display Mode",
                                     Some("Applies immediately to the running session"),
                                     div()
-                                        .p(px(3.0))
-                                        .rounded(px(8.0))
-                                        .bg(theme.surface_bg)
-                                        .border_1()
-                                        .border_color(theme.border_subtle)
+                                        .p(px(2.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.seg_bg)
                                         .flex()
                                         .items_center()
                                         .gap(px(2.0))
@@ -1708,8 +1598,8 @@ impl Workspace {
                                             div()
                                                 .id(("insp-live-match", id_u64))
                                                 .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
+                                                .py(px(4.5))
+                                                .rounded(px(5.0))
                                                 .bg(if live_virtual {
                                                     theme.card_bg
                                                 } else {
@@ -1734,8 +1624,8 @@ impl Workspace {
                                             div()
                                                 .id(("insp-live-phys", id_u64))
                                                 .px(px(10.0))
-                                                .py(px(5.0))
-                                                .rounded(px(6.0))
+                                                .py(px(4.5))
+                                                .rounded(px(5.0))
                                                 .bg(if !live_virtual {
                                                     theme.card_bg
                                                 } else {
@@ -1782,14 +1672,14 @@ impl Workspace {
                                     div()
                                         .flex()
                                         .items_center()
-                                        .gap(px(8.0))
+                                        .gap(px(7.0))
                                         .child(
                                             div()
                                                 .id(("insp-live-popout", id_u64))
                                                 .h(px(28.0))
                                                 .px(px(10.0))
-                                                .rounded(px(7.0))
-                                                .bg(theme.surface_bg)
+                                                .rounded(px(6.0))
+                                                .bg(theme.card_bg)
                                                 .border_1()
                                                 .border_color(theme.border)
                                                 .flex()
@@ -1808,8 +1698,8 @@ impl Workspace {
                                                 .id(("insp-live-files", id_u64))
                                                 .h(px(28.0))
                                                 .px(px(10.0))
-                                                .rounded(px(7.0))
-                                                .bg(theme.surface_bg)
+                                                .rounded(px(6.0))
+                                                .bg(theme.card_bg)
                                                 .border_1()
                                                 .border_color(theme.border)
                                                 .flex()
@@ -1835,25 +1725,20 @@ impl Workspace {
                                 )),
                         ),
                 )
-                // Host Details card
+                // Host Details section (flat hairline rows)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .px(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("HOST DETAILS"),
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child("Connection"),
                         )
                         .child(
                             div()
-                                .rounded(px(12.0))
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border_subtle)
                                 .flex()
                                 .flex_col()
                                 .child(inspector_row(
@@ -1872,18 +1757,18 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .id(("insp-copy-live", id_u64))
-                                                .h(px(26.0))
-                                                .px(px(9.0))
-                                                .rounded(px(7.0))
-                                                .bg(theme.surface_bg)
-                                                .border_1()
-                                                .border_color(theme.border)
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(5.0))
                                                 .flex()
                                                 .items_center()
                                                 .text_size(px(11.5))
-                                                .text_color(theme.text_primary)
+                                                .text_color(theme.text_secondary)
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme.card_hover_bg))
+                                                .hover(|s| {
+                                                    s.bg(theme.card_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
@@ -1930,19 +1815,11 @@ impl Workspace {
                                 ))
                                 .when_some(rsa_short, |card, fp| {
                                     card.child(inspector_row(
-                                        "Pinned RSA Host Key",
+                                        "Host Key",
                                         None,
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
                                             .text_size(px(12.0))
                                             .text_color(theme.text_secondary)
-                                            .child(render_icon(
-                                                ICON_SHIELD,
-                                                14.0,
-                                                theme.text_muted,
-                                            ))
                                             .child(SharedString::from(fp)),
                                         theme,
                                         false,
@@ -1966,31 +1843,15 @@ impl Workspace {
                 .flex()
                 .flex_col()
                 .gap(px(24.0))
-                // Header
+                // Pure typographic header (no icon badge box)
                 .child(
                     div()
-                        .pb(px(20.0))
+                        .pb(px(18.0))
                         .border_b_1()
                         .border_color(theme.border_subtle)
                         .flex()
                         .items_center()
                         .gap(px(16.0))
-                        .child(
-                            div()
-                                .w(px(46.0))
-                                .h(px(46.0))
-                                .flex_shrink_0()
-                                .rounded(px(12.0))
-                                .bg(badge_bg)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(render_icon(
-                                    host_icon_path(resolved_icon),
-                                    24.0,
-                                    badge_fg,
-                                )),
-                        )
                         .child(
                             div()
                                 .flex_1()
@@ -2018,18 +1879,18 @@ impl Workspace {
                                 .flex_shrink_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(8.0))
+                                .gap(px(7.0))
                                 .child(
                                     div()
                                         .id(("insp-connect", id_u64))
-                                        .h(px(34.0))
-                                        .px(px(16.0))
-                                        .rounded(px(9.0))
-                                        .bg(theme.accent)
+                                        .h(px(31.0))
+                                        .px(px(14.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.primary_btn_bg)
                                         .flex()
                                         .items_center()
                                         .text_size(px(12.5))
-                                        .text_color(theme.accent_fg)
+                                        .text_color(theme.primary_btn_fg)
                                         .cursor_pointer()
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.connect_saved_host(
@@ -2041,9 +1902,9 @@ impl Workspace {
                                 .child(
                                     div()
                                         .id(("insp-observe", id_u64))
-                                        .h(px(34.0))
-                                        .px(px(13.0))
-                                        .rounded(px(9.0))
+                                        .h(px(31.0))
+                                        .px(px(12.0))
+                                        .rounded(px(7.0))
                                         .bg(theme.card_bg)
                                         .border_1()
                                         .border_color(theme.border)
@@ -2063,9 +1924,9 @@ impl Workspace {
                                 .child(
                                     div()
                                         .id(("insp-edit", id_u64))
-                                        .h(px(34.0))
-                                        .px(px(13.0))
-                                        .rounded(px(9.0))
+                                        .h(px(31.0))
+                                        .px(px(12.0))
+                                        .rounded(px(7.0))
                                         .bg(theme.card_bg)
                                         .border_1()
                                         .border_color(theme.border)
@@ -2082,36 +1943,29 @@ impl Workspace {
                                 ),
                         ),
                 )
-                // Connection Defaults section
+                // Connection Defaults section (flat hairline rows)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .px(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("CONNECTION DEFAULTS"),
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child("Connection Defaults"),
                         )
                         .child(
                             div()
-                                .rounded(px(12.0))
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border_subtle)
                                 .flex()
                                 .flex_col()
                                 .child(inspector_row(
                                     "Display Mode",
                                     Some("Used when opening a new session to this Mac"),
                                     div()
-                                        .p(px(3.0))
-                                        .rounded(px(8.0))
-                                        .bg(theme.surface_bg)
-                                        .border_1()
-                                        .border_color(theme.border_subtle)
+                                        .p(px(2.0))
+                                        .rounded(px(7.0))
+                                        .bg(theme.seg_bg)
                                         .flex()
                                         .items_center()
                                         .gap(px(2.0))
@@ -2134,8 +1988,8 @@ impl Workspace {
                                                         id_u64.wrapping_add(m_idx as u64),
                                                     ))
                                                     .px(px(10.0))
-                                                    .py(px(5.0))
-                                                    .rounded(px(6.0))
+                                                    .py(px(4.5))
+                                                    .rounded(px(5.0))
                                                     .bg(if active {
                                                         theme.card_bg
                                                     } else {
@@ -2203,25 +2057,20 @@ impl Workspace {
                                 )),
                         ),
                 )
-                // Connection details card (omits unconfigured optional rows)
+                // Connection details section (flat hairline rows, omits unconfigured optional rows)
                 .child(
                     div()
                         .flex()
                         .flex_col()
-                        .gap(px(8.0))
+                        .gap(px(4.0))
                         .child(
                             div()
-                                .px(px(4.0))
-                                .text_size(px(11.0))
-                                .text_color(theme.text_muted)
-                                .child("CONNECTION"),
+                                .text_size(px(12.0))
+                                .text_color(theme.text_primary)
+                                .child("Connection"),
                         )
                         .child(
                             div()
-                                .rounded(px(12.0))
-                                .bg(theme.card_bg)
-                                .border_1()
-                                .border_color(theme.border_subtle)
                                 .flex()
                                 .flex_col()
                                 .child(inspector_row(
@@ -2240,18 +2089,18 @@ impl Workspace {
                                         .child(
                                             div()
                                                 .id(("insp-copy", id_u64))
-                                                .h(px(26.0))
-                                                .px(px(9.0))
-                                                .rounded(px(7.0))
-                                                .bg(theme.surface_bg)
-                                                .border_1()
-                                                .border_color(theme.border)
+                                                .h(px(24.0))
+                                                .px(px(8.0))
+                                                .rounded(px(5.0))
                                                 .flex()
                                                 .items_center()
                                                 .text_size(px(11.5))
-                                                .text_color(theme.text_primary)
+                                                .text_color(theme.text_secondary)
                                                 .cursor_pointer()
-                                                .hover(|s| s.bg(theme.card_hover_bg))
+                                                .hover(|s| {
+                                                    s.bg(theme.card_hover_bg)
+                                                        .text_color(theme.text_primary)
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.write_to_clipboard(
                                                         ClipboardItem::new_string(
@@ -2287,8 +2136,8 @@ impl Workspace {
                                             .id(("insp-vpn", id_u64))
                                             .h(px(28.0))
                                             .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(theme.surface_bg)
+                                            .rounded(px(6.0))
+                                            .bg(theme.card_bg)
                                             .border_1()
                                             .border_color(theme.border)
                                             .flex()
@@ -2315,8 +2164,8 @@ impl Workspace {
                                             .id(("insp-wol", id_u64))
                                             .h(px(28.0))
                                             .px(px(10.0))
-                                            .rounded(px(7.0))
-                                            .bg(theme.surface_bg)
+                                            .rounded(px(6.0))
+                                            .bg(theme.card_bg)
                                             .border_1()
                                             .border_color(theme.border)
                                             .flex()
@@ -2335,19 +2184,11 @@ impl Workspace {
                                 })
                                 .when_some(rsa_short, |card, fp| {
                                     card.child(inspector_row(
-                                        "Pinned RSA Host Key",
+                                        "Host Key",
                                         None,
                                         div()
-                                            .flex()
-                                            .items_center()
-                                            .gap(px(6.0))
                                             .text_size(px(12.0))
                                             .text_color(theme.text_secondary)
-                                            .child(render_icon(
-                                                ICON_SHIELD,
-                                                14.0,
-                                                theme.text_muted,
-                                            ))
                                             .child(SharedString::from(fp)),
                                         theme,
                                         false,
@@ -2364,8 +2205,6 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let theme = &self.theme;
-        let inferred_icon = HostIcon::infer_from_name(&mac.name, &mac.hostname);
-        let (badge_bg, badge_fg) = host_icon_tint(inferred_icon, theme.is_dark);
         let addr = mac.preferred_address();
         let addr_connect = addr.clone();
         let port = mac.port;
@@ -2378,28 +2217,12 @@ impl Workspace {
             .gap(px(24.0))
             .child(
                 div()
-                    .pb(px(20.0))
+                    .pb(px(18.0))
                     .border_b_1()
                     .border_color(theme.border_subtle)
                     .flex()
                     .items_center()
                     .gap(px(16.0))
-                    .child(
-                        div()
-                            .w(px(46.0))
-                            .h(px(46.0))
-                            .flex_shrink_0()
-                            .rounded(px(12.0))
-                            .bg(badge_bg)
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(render_icon(
-                                host_icon_path(inferred_icon),
-                                24.0,
-                                badge_fg,
-                            )),
-                    )
                     .child(
                         div()
                             .flex_1()
@@ -2427,18 +2250,18 @@ impl Workspace {
                             .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(7.0))
                             .child(
                                 div()
                                     .id("insp-nearby-connect")
-                                    .h(px(34.0))
-                                    .px(px(16.0))
-                                    .rounded(px(9.0))
-                                    .bg(theme.accent)
+                                    .h(px(31.0))
+                                    .px(px(14.0))
+                                    .rounded(px(7.0))
+                                    .bg(theme.primary_btn_bg)
                                     .flex()
                                     .items_center()
                                     .text_size(px(12.5))
-                                    .text_color(theme.accent_fg)
+                                    .text_color(theme.primary_btn_fg)
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.open_quick_connect(
@@ -2454,9 +2277,9 @@ impl Workspace {
                             .child(
                                 div()
                                     .id("insp-nearby-save")
-                                    .h(px(34.0))
-                                    .px(px(13.0))
-                                    .rounded(px(9.0))
+                                    .h(px(31.0))
+                                    .px(px(12.0))
+                                    .rounded(px(7.0))
                                     .bg(theme.card_bg)
                                     .border_1()
                                     .border_color(theme.border)
@@ -2481,20 +2304,15 @@ impl Workspace {
                 div()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(4.0))
                     .child(
                         div()
-                            .px(px(4.0))
-                            .text_size(px(11.0))
-                            .text_color(theme.text_muted)
-                            .child("DISCOVERED ON LOCAL NETWORK"),
+                            .text_size(px(12.0))
+                            .text_color(theme.text_primary)
+                            .child("Local Network"),
                     )
                     .child(
                         div()
-                            .rounded(px(12.0))
-                            .bg(theme.card_bg)
-                            .border_1()
-                            .border_color(theme.border_subtle)
                             .flex()
                             .flex_col()
                             .child(inspector_row(
@@ -2531,14 +2349,9 @@ impl Workspace {
         let theme = &self.theme;
         if !vault_unlocked {
             return div()
-                .p(px(24.0))
-                .rounded(px(14.0))
-                .bg(theme.card_bg)
-                .border_1()
-                .border_color(theme.border_subtle)
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
+                .gap(px(16.0))
                 .child(
                     div()
                         .flex()
@@ -2546,7 +2359,7 @@ impl Workspace {
                         .gap(px(4.0))
                         .child(
                             div()
-                                .text_size(px(16.0))
+                                .text_size(px(17.0))
                                 .text_color(theme.text_primary)
                                 .child(if vault_exists {
                                     "Encrypted vault is locked"
@@ -2572,14 +2385,14 @@ impl Workspace {
                         .child(
                             div()
                                 .id("home-vault-unlock-btn")
-                                .h(px(34.0))
-                                .px(px(16.0))
-                                .rounded(px(9.0))
-                                .bg(theme.accent)
+                                .h(px(31.0))
+                                .px(px(14.0))
+                                .rounded(px(7.0))
+                                .bg(theme.primary_btn_bg)
                                 .flex()
                                 .items_center()
                                 .text_size(px(12.5))
-                                .text_color(theme.accent_fg)
+                                .text_color(theme.primary_btn_fg)
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_vault_modal(window, cx);
@@ -2589,10 +2402,10 @@ impl Workspace {
                         .child(
                             div()
                                 .id("home-vault-switch-btn")
-                                .h(px(34.0))
-                                .px(px(14.0))
-                                .rounded(px(9.0))
-                                .bg(theme.surface_bg)
+                                .h(px(31.0))
+                                .px(px(12.0))
+                                .rounded(px(7.0))
+                                .bg(theme.card_bg)
                                 .border_1()
                                 .border_color(theme.border)
                                 .flex()
@@ -2614,14 +2427,14 @@ impl Workspace {
                         .child(
                             div()
                                 .id("home-vault-open-existing-btn")
-                                .h(px(34.0))
-                                .px(px(16.0))
-                                .rounded(px(9.0))
-                                .bg(theme.accent)
+                                .h(px(31.0))
+                                .px(px(14.0))
+                                .rounded(px(7.0))
+                                .bg(theme.primary_btn_bg)
                                 .flex()
                                 .items_center()
                                 .text_size(px(12.5))
-                                .text_color(theme.accent_fg)
+                                .text_color(theme.primary_btn_fg)
                                 .cursor_pointer()
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.browse_for_existing_vault(window, cx);
@@ -2940,25 +2753,19 @@ where
     F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 {
     let color = if active {
-        theme.accent
+        theme.text_primary
     } else {
         theme.text_secondary
     };
     div()
         .id(id)
         .relative()
-        .w(px(64.0))
+        .w(px(62.0))
         .px(px(4.0))
-        .py(px(6.0))
-        .rounded(px(10.0))
+        .py(px(7.0))
+        .rounded(px(8.0))
         .bg(if active {
             theme.tab_active_bg
-        } else {
-            gpui::transparent_black()
-        })
-        .border_1()
-        .border_color(if active {
-            theme.border
         } else {
             gpui::transparent_black()
         })
@@ -2969,18 +2776,6 @@ where
         .cursor_pointer()
         .hover(|s| s.bg(theme.tab_hover_bg))
         .on_click(on_click)
-        .when(active, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .left(px(-6.0))
-                    .top(px(10.0))
-                    .bottom(px(10.0))
-                    .w(px(3.0))
-                    .rounded_r(px(3.0))
-                    .bg(theme.accent),
-            )
-        })
         .child(render_icon(icon, 18.0, color))
         .child(
             div()
@@ -2988,7 +2783,7 @@ where
                 .overflow_hidden()
                 .whitespace_nowrap()
                 .truncate()
-                .text_size(px(10.0))
+                .text_size(px(10.5))
                 .text_color(color)
                 .child(label),
         )
@@ -3003,8 +2798,7 @@ fn inspector_row(
 ) -> impl IntoElement {
     let desc = description.map(|s| SharedString::from(s.to_owned()));
     div()
-        .px(px(16.0))
-        .py(px(13.0))
+        .py(px(12.0))
         .when(bottom_border, |el| {
             el.border_b_1().border_color(theme.border_subtle)
         })
@@ -3028,7 +2822,7 @@ fn inspector_row(
                 .when_some(desc, |el, d| {
                     el.child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(px(12.0))
                             .text_color(theme.text_muted)
                             .child(d),
                     )
@@ -3046,21 +2840,29 @@ fn inspector_toggle<F>(
 where
     F: Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 {
+    let off_bg: Hsla = if theme.is_dark {
+        rgb(0x323640).into()
+    } else {
+        rgb(0xd5d9e2).into()
+    };
+    let thumb_bg: Hsla = if on && theme.is_dark {
+        rgb(0x14161a).into()
+    } else {
+        gpui::white()
+    };
     div()
         .id(id)
-        .w(px(38.0))
-        .h(px(22.0))
+        .w(px(34.0))
+        .h(px(19.0))
         .p(px(2.0))
         .rounded_full()
-        .bg(if on { theme.accent } else { theme.surface_bg })
-        .border_1()
-        .border_color(if on { theme.accent } else { theme.border })
+        .bg(if on { theme.primary_btn_bg } else { off_bg })
         .flex()
         .items_center()
         .when(on, |el| el.justify_end())
         .cursor_pointer()
         .on_click(on_click)
-        .child(div().w(px(16.0)).h(px(16.0)).rounded_full().bg(gpui::white()))
+        .child(div().w(px(15.0)).h(px(15.0)).rounded_full().bg(thumb_bg))
 }
 
 fn render_windows_caption_controls(theme: &Theme, window: &Window) -> impl IntoElement {
